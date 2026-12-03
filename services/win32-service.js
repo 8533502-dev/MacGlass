@@ -1,0 +1,1082 @@
+const { execFile, spawn } = require('child_process');
+const path = require('path');
+const fs = require('fs');
+const os = require('os');
+const { pathToFileURL } = require('url');
+const { shell } = require('electron');
+const { buildCatalog } = require('./app-catalog');
+
+const BRIDGE_PATH = path.join(__dirname, 'win32-bridge.exe');
+const SMTC_SCRIPT = path.join(__dirname, 'smtc-reader.ps1');
+let watchdogProc = null;
+let quickLookProc = null;
+let taskbarHidden = false;
+
+const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.svg', '.ico', '.avif']);
+const VIDEO_EXTS = new Set(['.mp4', '.webm', '.mov', '.mkv', '.m4v']);
+const AUDIO_EXTS = new Set(['.mp3', '.wav', '.flac', '.m4a', '.ogg', '.aac']);
+const TEXT_EXTS = new Set([
+  '.txt', '.md', '.markdown', '.json', '.js', '.ts', '.tsx', '.jsx', '.py', '.cs', '.c', '.cpp', '.h',
+  '.html', '.css', '.scss', '.xml', '.yml', '.yaml', '.toml', '.ini', '.env', '.log', '.sh', '.ps1', '.bat', '.csv', '.sql', '.rs', '.go', '.java',
+]);
+
+function runBridge(args, timeoutMs = 4000) {
+  return new Promise((resolve) => {
+    if (!fs.existsSync(BRIDGE_PATH)) {
+      return resolve({ error: 'win32-bridge.exe not found' });
+    }
+    execFile(BRIDGE_PATH, args, { timeout: timeoutMs, maxBuffer: 10 * 1024 * 1024, windowsHide: true }, (err, stdout) => {
+      if (err) {
+        return resolve({ error: err.message });
+      }
+      try {
+        resolve(JSON.parse((stdout || '').trim() || '{}'));
+      } catch {
+        resolve({ raw: stdout });
+      }
+    });
+  });
+}
+
+// 常驻 bridge（bridge serve）：系统信息每 0.5 秒、窗口列表每秒都要查，常驻一个进程按行收发，不用每次启动新进程。
+// 出错/超时就杀掉重开；启动不了（老版本 exe）就退回每次 execFile。
+function createBridgeServer(name) {
+  let proc = null;
+  let buf = '';
+  let current = null; // { resolve, timer }
+  const queue = [];
+  let broken = 0;
+
+  function start() {
+    if (proc || !fs.existsSync(BRIDGE_PATH)) return;
+    try {
+      proc = spawn(BRIDGE_PATH, ['serve'], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
+    } catch {
+      proc = null;
+      return;
+    }
+    buf = '';
+    proc.stdout.setEncoding('utf8');
+    proc.stdout.on('data', (chunk) => {
+      buf += chunk;
+      let idx;
+      while ((idx = buf.indexOf('\u0001END')) >= 0) {
+        const text = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 4).replace(/^\r?\n/, '');
+        finish(text);
+      }
+    });
+    proc.on('error', () => reset());
+    proc.on('exit', () => { proc = null; if (current) { broken++; finish(null); } });
+    proc.stdin.on('error', () => { });
+  }
+
+  function reset() {
+    if (proc) { try { proc.kill(); } catch { } }
+    proc = null;
+    broken++;
+  }
+
+  function finish(text) {
+    const job = current;
+    current = null;
+    if (!job) return;
+    clearTimeout(job.timer);
+    let val = null;
+    if (text) {
+      try { val = JSON.parse(text); broken = 0; } catch { val = null; }
+    }
+    job.resolve(val);
+    pump();
+  }
+
+  function pump() {
+    if (current || queue.length === 0) return;
+    if (broken >= 3) {
+      // 常驻模式不行就退回老办法
+      const job = queue.shift();
+      runBridge(job.args, job.timeoutMs).then((v) => { job.resolve(v); pump(); });
+      return;
+    }
+    start();
+    if (!proc) { broken = 3; pump(); return; }
+    const job = queue.shift();
+    current = job;
+    job.timer = setTimeout(() => {
+      // 卡住了：重开进程，这一次返回 error
+      reset();
+      finish(null);
+    }, job.timeoutMs);
+    try {
+      proc.stdin.write(JSON.stringify(job.args) + '\n');
+    } catch {
+      reset();
+      finish(null);
+    }
+  }
+
+  return {
+    request(args, timeoutMs = 4000) {
+      return new Promise((resolve) => {
+        queue.push({ args, timeoutMs, resolve: (v) => resolve(v == null ? { error: `${name} bridge failed` } : v) });
+        pump();
+      });
+    },
+    stop() { if (proc) { try { proc.stdin.end(); } catch { } } },
+  };
+}
+const sysInfoServer = createBridgeServer('system-info');
+const windowsServer = createBridgeServer('windows');
+// 跟着菜单栏挪窗口的动画单独一个常驻进程：不和系统信息查询排队，碰顶时窗口和菜单栏同时动
+const motionServer = createBridgeServer('motion');
+function shiftWindow(hwnd, dy, ms = 280) {
+  return motionServer.request(['window-shift', String(hwnd), String(Math.round(dy)), String(ms)], 2000);
+}
+
+// 先让守护进程自己收尾（注销顶部 appbar、恢复任务栏和自动隐藏设置），1.5 秒还没退再强杀
+async function stopWatchdog() {
+  const p = watchdogProc;
+  watchdogProc = null;
+  if (!p) return;
+  await runBridge(['watchdog-stop'], 3000).catch(() => null);
+  setTimeout(() => { try { p.kill(); } catch { } }, 1500);
+}
+
+// origAutoHide：任务栏原来是不是「自动隐藏」（1/0，-1 不知道），守护进程退出时按它恢复
+function startWatchdog(topBarPhysicalPx = 30, origAutoHide = -1) {
+  if (watchdogProc || !fs.existsSync(BRIDGE_PATH)) return;
+  try {
+    watchdogProc = spawn(BRIDGE_PATH, ['watchdog', String(process.pid), String(Math.round(topBarPhysicalPx)), String(origAutoHide)], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+    });
+    watchdogProc.on('error', () => { watchdogProc = null; });
+    watchdogProc.on('exit', () => { watchdogProc = null; });
+    watchdogProc.unref();
+  } catch {
+    watchdogProc = null;
+  }
+}
+
+async function setWorkArea(topMargin, bottomMargin) {
+  return runBridge(['workarea', String(topMargin), String(bottomMargin)]);
+}
+
+let taskbarQueue = Promise.resolve();
+
+function setTaskbarVisible(visible, scaleFactor = 1, bottomReserveLogicalPx = 0) {
+  taskbarHidden = !visible;
+  const run = () => applyTaskbarVisible(visible, scaleFactor, bottomReserveLogicalPx);
+  taskbarQueue = taskbarQueue.then(run, run);
+  return taskbarQueue;
+}
+
+// 原生任务栏占的位置（逻辑像素）。启动时由 main.js 按真实工作区填进来；默认底部 48（Win11）
+let nativeInsets = { top: 0, bottom: 48 };
+function setNativeInsets(insets) {
+  if (!insets) return;
+  const top = Math.max(0, Math.min(200, Math.round(Number(insets.top) || 0)));
+  const bottom = Math.max(0, Math.min(200, Math.round(Number(insets.bottom) || 0)));
+  if (top || bottom) nativeInsets = { top, bottom };
+}
+
+let autoHideOrig = -1;       // 这次运行里第一次打开自动隐藏前，任务栏原来的状态
+let storedAutoHideOrig = -1; // 上次运行记下的（上次被强杀没来得及恢复时，以它为准）
+function setStoredAutoHideOrig(v) { storedAutoHideOrig = typeof v === 'number' ? v : -1; }
+function getTaskbarAutoHideOrig() { return autoHideOrig; }
+
+// 菜单栏这一条要不要让出来：
+//   false（默认，和 macOS 全屏一样）：最大化的窗口铺满整个屏幕，菜单栏自动隐藏，鼠标碰到最上沿才滑下来
+//   true：菜单栏一直占着最上面一条，最大化的窗口停在它下面
+let reserveTop = false;
+let watchdogTop = -1;
+function setReserveTop(v) { reserveTop = Boolean(v); }
+
+async function applyTaskbarVisible(visible, scaleFactor = 1, bottomReserveLogicalPx = 0) {
+  const sf = Number(scaleFactor) > 0 ? Number(scaleFactor) : 1;
+  const topPx = reserveTop ? Math.round(24 * sf) : 0; // 菜单栏 24pt（和 main.js 的 MENUBAR_H 一致）
+  if (!visible) {
+    if (watchdogProc && watchdogTop !== topPx) await stopWatchdog(); // 换了模式：守护进程按新的方式重开
+    watchdogTop = topPx;
+    // 1. 任务栏设成「自动隐藏」：资源管理器就不再给它留底部那一条（以前全屏/最大化底下总空一条）
+    // 2. 再把任务栏窗口藏起来
+    // 3. 守护进程把菜单栏这一条登记成顶部 appbar：最大化窗口停在菜单栏下面，系统也不会再把工作区改回去
+    const r = await runBridge(['taskbar-autohide', 'on']);
+    if (autoHideOrig < 0) autoHideOrig = storedAutoHideOrig >= 0 ? storedAutoHideOrig : (r && typeof r.prev === 'number' ? r.prev : -1);
+    await runBridge(['taskbar', 'hide']);
+    startWatchdog(topPx, autoHideOrig);
+    // 程序坞设成「不自动隐藏」时，最大化窗口要停在程序坞上面：底部再留出程序坞的高度（默认自动隐藏，不走这里）
+    if (bottomReserveLogicalPx > 0) setTimeout(() => { setWorkArea(topPx, Math.round(bottomReserveLogicalPx * sf)).catch(() => {}); }, 1500);
+  } else {
+    await stopWatchdog();
+    // 撤掉的「自动隐藏栏」登记还回去（守护进程被强制结束时它自己来不及还）
+    if (autoHideOrig === 0) await runBridge(['taskbar-autohide', 'off']);
+    else await runBridge(['taskbar-autohide', 'restore-edges']);
+    await runBridge(['taskbar', 'show']);
+    if (autoHideOrig !== 1) await setWorkArea(Math.round(nativeInsets.top * sf), Math.round(nativeInsets.bottom * sf));
+  }
+  return { ok: true, hidden: taskbarHidden };
+}
+
+async function enforceTaskbarHidden() {
+  if (taskbarHidden) {
+    await runBridge(['taskbar', 'hide']);
+  }
+}
+
+function cleanupTempCaches(maxAgeMs = 6 * 3600 * 1000) {
+  const now = Date.now();
+  for (const name of ['mac-glass-thumbs', 'mac-glass-icons']) {
+    const dir = path.join(os.tmpdir(), name);
+    let entries = [];
+    try { entries = fs.readdirSync(dir); } catch { continue; }
+    // 图标缓存可以留久一点，缩略图 6 小时没更新就是已经关掉的窗口
+    const limit = name === 'mac-glass-icons' ? 7 * 24 * 3600 * 1000 : maxAgeMs;
+    for (const e of entries) {
+      const full = path.join(dir, e);
+      try {
+        if (now - fs.statSync(full).mtimeMs > limit) fs.unlinkSync(full);
+      } catch { }
+    }
+  }
+}
+
+// 神奇效果期间关掉 Windows 自带的最小化动画。bridge 进程守着：标准输入关闭或 MacGlass 退出/崩溃时恢复原设置
+function startAnimGuard(restoreTo = -1, onOrig = null) {
+  if (!fs.existsSync(BRIDGE_PATH)) return null;
+  try {
+    const proc = spawn(BRIDGE_PATH, ['anim-guard', String(process.pid), String(restoreTo)], {
+      stdio: ['pipe', 'pipe', 'ignore'],
+      windowsHide: true,
+    });
+    proc.on('error', () => { });
+    proc.stdout.setEncoding('utf8');
+    proc.stdout.once('data', (line) => {
+      try {
+        const msg = JSON.parse(String(line).trim().split(/\r?\n/)[0]);
+        if (onOrig && typeof msg.orig === 'number') onOrig(msg.orig);
+      } catch { }
+    });
+    if (proc.stdin) proc.stdin.on('error', () => { });
+    return proc;
+  } catch {
+    return null;
+  }
+}
+
+// 神奇效果播放期间临时关掉系统的最小化/还原动画（不然两个动画叠在一起）
+function pauseAnimGuard(proc) {
+  if (!proc) return;
+  try { proc.stdin.write('pause\n'); } catch { }
+}
+function resumeAnimGuard(proc) {
+  if (!proc) return;
+  try { proc.stdin.write('resume\n'); } catch { }
+}
+
+function stopAnimGuard(proc) {
+  if (!proc) return;
+  try { proc.stdin.end('restore\n'); } catch { }
+}
+
+function isTaskbarHidden() {
+  return taskbarHidden;
+}
+
+function startQuickLookDaemon(onTrigger, onMinimizeStart, onForeground) {
+  stopQuickLookDaemon();
+  if (!fs.existsSync(BRIDGE_PATH)) return;
+  try {
+    quickLookProc = spawn(BRIDGE_PATH, ['quicklook-daemon', String(process.pid)], {
+      stdio: ['ignore', 'pipe', 'ignore'],
+      windowsHide: true,
+    });
+    let buffer = '';
+    quickLookProc.stdout.setEncoding('utf8');
+    quickLookProc.stdout.on('data', (chunk) => {
+      buffer += chunk;
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() || '';
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        try {
+          const msg = JSON.parse(trimmed);
+          if (msg && msg.event === 'quicklook' && msg.path && onTrigger) {
+            onTrigger(msg.path, msg.origin || null);
+          } else if (msg && msg.event === 'minimize-start' && msg.hwnd && onMinimizeStart) {
+            onMinimizeStart(String(msg.hwnd));
+          } else if (msg && msg.event === 'foreground' && onForeground) {
+            onForeground(String(msg.hwnd || ''), Boolean(msg.overlay));
+          }
+        } catch {
+          // ignore
+        }
+      }
+    });
+    quickLookProc.on('error', () => {
+      quickLookProc = null;
+    });
+    quickLookProc.on('exit', () => {
+      quickLookProc = null;
+    });
+  } catch {
+    quickLookProc = null;
+  }
+}
+
+// 桌面鼠标：单击桌面空白处 / 右键桌面空白处（右键会被拦下来，改弹我们的 Mac 样式菜单）
+let desktopMouseProc = null;
+function startDesktopMouse(onEvent) {
+  stopDesktopMouse();
+  if (!fs.existsSync(BRIDGE_PATH)) return;
+  try {
+    const proc = spawn(BRIDGE_PATH, ['desktop-mouse', String(process.pid)], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
+    desktopMouseProc = proc;
+    let buf = '';
+    proc.stdout.setEncoding('utf8');
+    proc.stdout.on('data', (chunk) => {
+      buf += chunk;
+      const lines = buf.split(/\r?\n/);
+      buf = lines.pop() || '';
+      for (const line of lines) {
+        try {
+          const msg = JSON.parse(line.trim());
+          if (msg && msg.event && onEvent) onEvent(msg);
+        } catch { }
+      }
+    });
+    proc.on('error', () => { if (desktopMouseProc === proc) desktopMouseProc = null; });
+    proc.on('exit', () => { if (desktopMouseProc === proc) desktopMouseProc = null; });
+  } catch {
+    desktopMouseProc = null;
+  }
+}
+function stopDesktopMouse() {
+  if (desktopMouseProc) {
+    try { desktopMouseProc.stdin.end(); } catch { }
+    try { desktopMouseProc.kill(); } catch { }
+    desktopMouseProc = null;
+  }
+}
+function desktopNativeMenu(x, y) {
+  return runBridge(['desktop-native-menu', String(Math.round(x)), String(Math.round(y))]);
+}
+
+function stopQuickLookDaemon() {
+  if (quickLookProc) {
+    try { quickLookProc.kill(); } catch { }
+    quickLookProc = null;
+  }
+}
+
+function buildQuickLookPayload(filePath) {
+  try {
+    const stat = fs.statSync(filePath);
+    const name = path.basename(filePath);
+    const ext = path.extname(filePath).toLowerCase();
+    const isDir = stat.isDirectory();
+
+    let kind = 'other';
+    let textContent = '';
+    let dirEntries = [];
+
+    if (isDir) {
+      kind = 'folder';
+      try {
+        dirEntries = fs.readdirSync(filePath).slice(0, 40).map((entry) => {
+          const full = path.join(filePath, entry);
+          let entryIsDir = false;
+          try { entryIsDir = fs.statSync(full).isDirectory(); } catch { }
+          return { name: entry, isDir: entryIsDir };
+        });
+      } catch { }
+    } else if (IMAGE_EXTS.has(ext)) {
+      kind = 'image';
+    } else if (VIDEO_EXTS.has(ext)) {
+      kind = 'video';
+    } else if (AUDIO_EXTS.has(ext)) {
+      kind = 'audio';
+    } else if (ext === '.pdf') {
+      kind = 'pdf';
+    } else if (TEXT_EXTS.has(ext) || stat.size < 64 * 1024) {
+      try {
+        const buf = Buffer.alloc(Math.min(stat.size, 128 * 1024));
+        const fd = fs.openSync(filePath, 'r');
+        const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
+        fs.closeSync(fd);
+        const slice = buf.slice(0, bytesRead);
+        // Check if binary (contains NUL bytes)
+        if (!slice.includes(0)) {
+          kind = 'text';
+          textContent = slice.toString('utf8');
+        }
+      } catch { }
+    }
+
+    return {
+      ok: true,
+      path: filePath,
+      fileUrl: pathToFileURL(filePath).href,
+      name,
+      ext,
+      kind,
+      size: stat.size,
+      mtime: stat.mtimeMs,
+      textContent,
+      dirEntries,
+    };
+  } catch (e) {
+    return { ok: false, error: e.message, path: filePath };
+  }
+}
+
+async function listWindows() {
+  const res = await windowsServer.request(['windows', String(process.pid)], 6000);
+  return Array.isArray(res) ? res : [];
+}
+
+async function listTrayApps() {
+  const res = await runBridge(['tray-apps', String(process.pid)]);
+  return Array.isArray(res) ? res : [];
+}
+
+async function wakeApp(pid, name, exePath, hwnd = 0) {
+  return runBridge(['wake-app', String(pid || 0), String(name || ''), String(exePath || ''), String(hwnd || 0)]);
+}
+
+async function extractIcon(filePath) {
+  if (!filePath) return { iconPath: '', iconDataUrl: '' };
+  const res = await runBridge(['extract-icon', String(filePath)]);
+  return res && !res.error ? res : { iconPath: '', iconDataUrl: '' };
+}
+
+async function killPid(pid) {
+  return runBridge(['kill-pid', String(pid)]);
+}
+
+async function arrangeDesktop(mode = 'mac') {
+  const valid = ['mac', 'mac-grouped', 'win'].includes(mode) ? mode : 'mac';
+  return runBridge(['arrange-desktop', valid]);
+}
+
+async function getSystemInfo() {
+  const res = await sysInfoServer.request(['system-info', String(process.pid)], 4000);
+  return res && !res.error
+    ? res
+    : { batteryPercent: 100, isCharging: true, hasBattery: false, memoryLoad: 0, recycleCount: 0, foregroundApp: '访达', foregroundTitle: '', foregroundHwnd: '', isFullscreen: false, fgMaximized: false };
+}
+
+async function focusWindow(hwnd) {
+  return runBridge(['focus', String(hwnd)]);
+}
+
+async function minimizeWindow(hwnd) {
+  return runBridge(['minimize', String(hwnd)]);
+}
+
+async function toggleMaximizeWindow(hwnd) {
+  return runBridge(['maximize-toggle', String(hwnd)]);
+}
+
+async function triggerScreenshot() {
+  return runBridge(['screenshot']);
+}
+
+async function getAboutInfo() {
+  return runBridge(['about-info']);
+}
+
+async function closeWindow(hwnd) {
+  return runBridge(['close', String(hwnd)]);
+}
+
+async function stripOverlayFrame(hwnd, noActivate = true) {
+  if (!hwnd) return { ok: false };
+  return runBridge(['strip-frame', String(hwnd), noActivate ? 'noactivate' : 'normal']);
+}
+
+async function pinTopmostBounds(hwnd, x, y, w, h) {
+  if (!hwnd) return { ok: false };
+  return runBridge(['pin-bounds', String(hwnd), String(Math.round(x)), String(Math.round(y)), String(Math.round(w)), String(Math.round(h))]);
+}
+
+async function sendMediaKey(action) {
+  return runBridge(['media', String(action)]);
+}
+
+async function getVolume() {
+  const res = await runBridge(['volume-get']);
+  return res && typeof res.volume === 'number' ? res : { ok: false, volume: 50, muted: false };
+}
+
+async function setVolume(pct) {
+  return runBridge(['volume-set', String(Math.max(0, Math.min(100, Math.round(pct))))]);
+}
+
+async function toggleMute() {
+  return runBridge(['volume-mute-toggle']);
+}
+
+async function getBrightness() {
+  const res = await runBridge(['brightness-get']);
+  return res && typeof res.brightness === 'number' ? res : { ok: false, supported: false, brightness: 80 };
+}
+
+async function setBrightness(pct) {
+  return runBridge(['brightness-set', String(Math.max(5, Math.min(100, Math.round(pct))))]);
+}
+
+// 正在播放：常驻一个 PowerShell（smtc-reader.ps1 -Loop），每次要数据写一行、读回一行 JSON。
+// 以前每 4 秒新开一个 PowerShell，每次 1 秒多 CPU，电脑会周期性地卡一下；现在每次 2ms
+let smtcProc = null;
+let smtcBuf = '';
+let smtcWaiters = [];
+function stopSmtcReader() {
+  const p = smtcProc;
+  smtcProc = null;
+  smtcBuf = '';
+  smtcWaiters.splice(0).forEach((w) => w({ hasSession: false }));
+  if (p) { try { p.stdin.end(); } catch { } try { p.kill(); } catch { } }
+}
+function ensureSmtcReader() {
+  if (smtcProc) return smtcProc;
+  if (!fs.existsSync(SMTC_SCRIPT)) return null;
+  try {
+    const p = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', SMTC_SCRIPT, '-Loop'], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
+    smtcProc = p;
+    p.stdout.setEncoding('utf8');
+    p.stdout.on('data', (chunk) => {
+      smtcBuf += chunk;
+      let i;
+      while ((i = smtcBuf.indexOf('\n')) >= 0) {
+        const line = smtcBuf.slice(0, i).trim();
+        smtcBuf = smtcBuf.slice(i + 1);
+        const w = smtcWaiters.shift();
+        if (!w) continue;
+        try { w(JSON.parse(line.replace(/^\uFEFF/, '') || '{"hasSession":false}')); } catch { w({ hasSession: false }); }
+      }
+    });
+    const gone = () => { if (smtcProc === p) stopSmtcReader(); };
+    p.on('error', gone);
+    p.on('exit', gone);
+    return p;
+  } catch {
+    smtcProc = null;
+    return null;
+  }
+}
+function getNowPlaying() {
+  return new Promise((resolve) => {
+    const p = ensureSmtcReader();
+    if (!p) return resolve({ hasSession: false });
+    let done = false;
+    const finish = (v) => { if (!done) { done = true; clearTimeout(t); resolve(v); } };
+    // 第一次要加载 WinRT（约 1 秒）；之后卡住超过 4 秒就重开
+    const t = setTimeout(() => {
+      const idx = smtcWaiters.indexOf(finish);
+      if (idx >= 0) smtcWaiters.splice(idx, 1);
+      stopSmtcReader();
+      finish({ hasSession: false });
+    }, 4000);
+    smtcWaiters.push(finish);
+    try { p.stdin.write('q\n'); } catch { finish({ hasSession: false }); }
+  });
+}
+
+function scanLocalFiles() {
+  const home = os.homedir();
+  const roots = [
+    { dir: path.join(home, 'Desktop'), label: '桌面' },
+    { dir: path.join(home, 'Downloads'), label: '下载' },
+    { dir: path.join(home, 'Documents'), label: '文档' },
+  ];
+  const results = [];
+  for (const r of roots) {
+    if (!fs.existsSync(r.dir)) continue;
+    try {
+      const entries = fs.readdirSync(r.dir, { withFileTypes: true });
+      for (const en of entries) {
+        if (en.name.startsWith('.') || en.name === 'desktop.ini') continue;
+        const full = path.join(r.dir, en.name);
+        let mtime = 0;
+        try { mtime = fs.statSync(full).mtimeMs; } catch { }
+        results.push({ name: en.name, path: full, folder: r.label, isDir: en.isDirectory(), mtime });
+        // 1-level nested scan for quick lookup
+        if (en.isDirectory() && results.length < 400) {
+          try {
+            const sub = fs.readdirSync(full, { withFileTypes: true }).slice(0, 25);
+            for (const s of sub) {
+              if (s.name.startsWith('.') || s.name === 'desktop.ini') continue;
+              const sFull = path.join(full, s.name);
+              results.push({ name: s.name, path: sFull, folder: `${r.label}/${en.name}`, isDir: s.isDirectory(), mtime });
+            }
+          } catch { }
+        }
+        if (results.length >= 420) break;
+      }
+    } catch { }
+  }
+  results.sort((a, b) => (b.mtime || 0) - (a.mtime || 0));
+  return results.slice(0, 350);
+}
+
+async function lockScreen() {
+  return runBridge(['lock']);
+}
+
+async function showDesktop() {
+  return runBridge(['show-desktop']);
+}
+
+// macOS「点按墙纸以显示桌面」：on 把窗口推到屏幕两边，off 滑回原位（原位置 bridge 记在临时文件里）
+async function revealDesktop(mode) {
+  return runBridge(['reveal-desktop', mode === 'on' ? 'on' : 'off']);
+}
+function revealDesktopOffSync() {
+  if (!fs.existsSync(BRIDGE_PATH)) return;
+  try { require('child_process').spawnSync(BRIDGE_PATH, ['reveal-desktop', 'off'], { timeout: 3000, windowsHide: true, stdio: 'ignore' }); } catch { }
+}
+
+async function missionControl() {
+  return runBridge(['mission-control']);
+}
+
+async function switchSpace(dir) {
+  return runBridge([dir === 'left' ? 'space-left' : 'space-right']);
+}
+
+// 开始菜单快捷方式 + 商店应用，整理成干净的清单（见 app-catalog.js）；新 bridge 不可用时退回老接口
+async function listInstalledApps() {
+  const res = await runBridge(['apps2'], 20000);
+  if (Array.isArray(res) && res.length) return buildCatalog(res);
+  const old = await runBridge(['apps'], 8000);
+  return Array.isArray(old) ? buildCatalog(old.map((a) => ({ ...a, source: 'startmenu' }))) : [];
+}
+
+async function getWallpaperInfo() {
+  const res = await sysInfoServer.request(['wallpaper'], 3000);
+  return res && res.path ? res : null;
+}
+
+// 桌面图标按 macOS 排（右上角、菜单栏正下方开始，从右往左一列列排）。lastCount=-1 强制重排
+// avoid：桌面小组件占的位置（物理像素 "l,t,r,b;l,t,r,b"），图标排的时候跳过
+async function desktopMacLayout(topPx, bottomPx, lastCount = -1, sortBy = '', avoid = '') {
+  const args = ['desktop-mac-layout', String(Math.round(topPx)), String(Math.round(bottomPx)), String(lastCount)];
+  if (sortBy || avoid) args.push(String(sortBy || '-'));
+  if (avoid) args.push(String(avoid));
+  return runBridge(args, 10000);
+}
+
+async function desktopClearTop(px) {
+  return sysInfoServer.request(['desktop-clear-top', String(Math.round(px))], 4000);
+}
+
+// Mac 键位（Alt 当 ⌘）：bridge 的 keys 守护进程装键盘钩子；挂了自动重启（最多 5 次）
+let macKeysProc = null;
+let macKeysWanted = false;
+let macKeysRestarts = 0;
+function startMacKeys(onEvent) {
+  macKeysWanted = true;
+  if (macKeysProc || !fs.existsSync(BRIDGE_PATH)) return;
+  try {
+    const proc = spawn(BRIDGE_PATH, ['keys', String(process.pid)], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
+    macKeysProc = proc;
+    let buf = '';
+    proc.stdout.setEncoding('utf8');
+    proc.stdout.on('data', (chunk) => {
+      buf += chunk;
+      let i;
+      while ((i = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, i).trim();
+        buf = buf.slice(i + 1);
+        if (!line) continue;
+        try {
+          const msg = JSON.parse(line);
+          if (msg.event === 'key' && onEvent) onEvent(msg.action);
+        } catch { }
+      }
+    });
+    proc.on('error', () => { });
+    if (proc.stdin) proc.stdin.on('error', () => { });
+    proc.on('exit', () => {
+      if (macKeysProc === proc) macKeysProc = null;
+      if (macKeysWanted && macKeysRestarts < 5) {
+        macKeysRestarts++;
+        setTimeout(() => { if (macKeysWanted) startMacKeys(onEvent); }, 2000);
+      }
+    });
+  } catch { macKeysProc = null; }
+}
+function stopMacKeys() {
+  macKeysWanted = false;
+  const p = macKeysProc;
+  macKeysProc = null;
+  if (p) { try { p.stdin.end(); } catch { } try { p.kill(); } catch { } }
+}
+
+// 睡眠 / 重新启动 / 关机 / 退出登录
+async function systemPower(action) {
+  if (action === 'sleep') return runBridge(['sleep'], 8000);
+  const flag = { restart: '/r', shutdown: '/s', logout: '/l' }[action];
+  if (!flag) return { ok: false };
+  const args = flag === '/l' ? ['/l'] : [flag, '/t', '0'];
+  spawn('shutdown.exe', args, { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+  return { ok: true };
+}
+
+async function openRecycleBin() {
+  await shell.openExternal('shell:RecycleBinFolder');
+  return { ok: true };
+}
+
+async function emptyRecycleBin() {
+  return runBridge(['recycle-empty']);
+}
+
+async function launchTarget(target) {
+  if (!target) return { ok: false };
+  try {
+    if (target === 'explorer') {
+      spawn('explorer.exe', [], { detached: true, stdio: 'ignore' }).unref();
+      return { ok: true };
+    }
+    // 商店应用：shell:AppsFolder\<AUMID>
+    if (/^shell:/i.test(target)) {
+      spawn('explorer.exe', [target], { detached: true, stdio: 'ignore' }).unref();
+      return { ok: true };
+    }
+    if (target === 'ms-settings:') {
+      await shell.openExternal('ms-settings:');
+      return { ok: true };
+    }
+    if (target.startsWith('http://') || target.startsWith('https://') || target.startsWith('ms-')) {
+      await shell.openExternal(target);
+      return { ok: true };
+    }
+    const err = await shell.openPath(target);
+    if (err) {
+      spawn(target, [], { detached: true, stdio: 'ignore', shell: true }).unref();
+    }
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, error: e.message };
+  }
+}
+
+function listDownloadsStack() {
+  const dlDir = path.join(os.homedir(), 'Downloads');
+  if (!fs.existsSync(dlDir)) return { dir: dlDir, items: [] };
+  try {
+    const items = fs.readdirSync(dlDir, { withFileTypes: true })
+      .filter((en) => !en.name.startsWith('.') && en.name !== 'desktop.ini')
+      .map((en) => {
+        const full = path.join(dlDir, en.name);
+        let mtime = 0;
+        let size = 0;
+        try {
+          const st = fs.statSync(full);
+          mtime = st.mtimeMs;
+          size = st.size;
+        } catch { }
+        return { name: en.name, path: full, isDir: en.isDirectory(), mtime, size };
+      })
+      .sort((a, b) => b.mtime - a.mtime)
+      .slice(0, 14);
+    return { dir: dlDir, items };
+  } catch {
+    return { dir: dlDir, items: [] };
+  }
+}
+
+async function tileWindow(hwnd, mode) {
+  return runBridge(['tile-window', String(hwnd), String(mode || 'fill')]);
+}
+
+async function captureWindow(hwnd) {
+  const res = await runBridge(['capture-window', String(hwnd)]);
+  return res && res.ok ? res : null;
+}
+
+function stopBridgeServers() {
+  sysInfoServer.stop();
+  windowsServer.stop();
+  motionServer.stop();
+}
+
+// 调度中心：一次截好多个窗口（一个进程、并行截），返回 [{hwnd, ok, path, rect}]（rect 是物理像素的可见区域）
+async function captureMany(hwnds, maxW = 1280) {
+  const ids = (hwnds || []).map((h) => String(h)).filter((h) => /^\d+$/.test(h) && h !== '0');
+  if (!ids.length) return [];
+  const res = await runBridge(['capture-many', String(Math.round(maxW) || 1280), ...ids], 6000);
+  return Array.isArray(res) ? res : [];
+}
+
+// 调度中心：只取窗口的可见区域（不截图，很快），先把界面摆出来
+async function windowRects(hwnds) {
+  const ids = (hwnds || []).map((h) => String(h)).filter((h) => /^\d+$/.test(h) && h !== '0');
+  if (!ids.length) return [];
+  const res = await runBridge(['window-rects', ...ids], 2500);
+  return Array.isArray(res) ? res : [];
+}
+
+module.exports = {
+  setReserveTop,
+  stopSmtcReader,
+  startDesktopMouse,
+  stopDesktopMouse,
+  desktopNativeMenu,
+  setStoredAutoHideOrig,
+  getTaskbarAutoHideOrig,
+  runBridge,
+  startMacKeys,
+  stopMacKeys,
+  stopBridgeServers,
+  getWallpaperInfo,
+  desktopClearTop,
+  desktopMacLayout,
+  systemPower,
+  setTaskbarVisible,
+  enforceTaskbarHidden,
+  cleanupTempCaches,
+  setNativeInsets,
+  startAnimGuard,
+  stopAnimGuard,
+  pauseAnimGuard,
+  resumeAnimGuard,
+  isTaskbarHidden,
+  setWorkArea,
+  startQuickLookDaemon,
+  stopQuickLookDaemon,
+  buildQuickLookPayload,
+  listWindows,
+  listTrayApps,
+  wakeApp,
+  extractIcon,
+  killPid,
+  arrangeDesktop,
+  getSystemInfo,
+  focusWindow,
+  minimizeWindow,
+  toggleMaximizeWindow,
+  tileWindow,
+  captureWindow,
+  triggerScreenshot,
+  getAboutInfo,
+  closeWindow,
+  stripOverlayFrame,
+  pinTopmostBounds,
+  sendMediaKey,
+  getVolume,
+  setVolume,
+  toggleMute,
+  getBrightness,
+  setBrightness,
+  getNowPlaying,
+  scanLocalFiles,
+  listDownloadsStack,
+  lockScreen,
+  showDesktop,
+  revealDesktop,
+  shiftWindow,
+  revealDesktopOffSync,
+  missionControl,
+  switchSpace,
+  listInstalledApps,
+  openRecycleBin,
+  emptyRecycleBin,
+  launchTarget,
+  captureMany,
+  windowRects,
+};
+
+// 桌面小组件窗口压回最底层（在所有应用窗口后面，桌面之上）。hwnd 是十进制字符串
+async function zBottom(hwnd) {
+  if (!hwnd || hwnd === '0') return { ok: false };
+  return runBridge(['z-bottom', String(hwnd)], 3000);
+}
+module.exports.zBottom = zBottom;
+
+// ───────────── 菜单栏的真托盘图标：win32-bridge.exe tray-host（见 win32-bridge-tray.cs） ─────────────
+// 常驻进程自己当 Shell_TrayWnd 收应用的 Shell_NotifyIcon，再原样转给资源管理器；点菜单栏图标时把点击转给应用
+let trayHostProc = null;
+let trayHostReady = false;
+let trayHostWanted = false;
+let trayHostRestarts = 0;
+let trayHostOnIcons = null;
+let trayHostIcons = [];
+let trayHostLastBounds = null;
+let trayHostLastRects = null;
+let trayHostOnEvent = null;
+let trayHostMenuSkin = false;
+
+function trayHostSend(obj) {
+  if (!trayHostProc || !trayHostProc.stdin || trayHostProc.stdin.destroyed) return false;
+  try {
+    trayHostProc.stdin.write(JSON.stringify(obj) + '\n');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function spawnTrayHost() {
+  if (!trayHostWanted || trayHostProc || !fs.existsSync(BRIDGE_PATH)) return;
+  let proc;
+  try {
+    proc = spawn(BRIDGE_PATH, ['tray-host', String(process.pid)], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true, detached: false });
+  } catch {
+    return;
+  }
+  trayHostProc = proc;
+  const startedAt = Date.now();
+  let buffer = '';
+  proc.stdout.setEncoding('utf8');
+  proc.stdout.on('data', (chunk) => {
+    buffer += chunk;
+    const lines = buffer.split(/\r?\n/);
+    buffer = lines.pop() || '';
+    for (const line of lines) {
+      const t = line.trim();
+      if (!t) continue;
+      let msg = null;
+      try { msg = JSON.parse(t); } catch { continue; }
+      if (!msg) continue;
+      if (msg.event === 'ready') {
+        trayHostReady = true;
+        if (trayHostLastBounds) trayHostSend({ cmd: 'bounds', ...trayHostLastBounds });
+        if (trayHostLastRects) trayHostSend({ cmd: 'rects', rects: trayHostLastRects });
+        if (trayHostMenuSkin) trayHostSend({ cmd: 'menu-skin', on: true });
+      } else if (msg.event === 'icons' && Array.isArray(msg.icons)) {
+        trayHostReady = true;
+        trayHostIcons = msg.icons;
+        if (trayHostOnIcons) {
+          try { trayHostOnIcons(trayHostIcons); } catch { }
+        }
+      } else if (msg.event && trayHostOnEvent) {
+        // 点击之后的菜单/弹窗事件：menu / menu-hilite / menu-pop / popup / menu-none / menu-closed / hover
+        try { trayHostOnEvent(msg); } catch { }
+      }
+    }
+  });
+  proc.on('error', () => { });
+  if (proc.stdin) proc.stdin.on('error', () => { });
+  proc.on('exit', () => {
+    if (trayHostProc === proc) trayHostProc = null;
+    trayHostReady = false;
+    if (!trayHostWanted) return;
+    // 崩了就重开，退避；连续很快崩 5 次就放弃（退回老的进程猜测法）
+    if (Date.now() - startedAt > 60000) trayHostRestarts = 0;
+    trayHostRestarts += 1;
+    if (trayHostRestarts > 5) {
+      trayHostWanted = false;
+      trayHostIcons = [];
+      if (trayHostOnIcons) {
+        try { trayHostOnIcons(null); } catch { }
+      }
+      return;
+    }
+    setTimeout(spawnTrayHost, Math.min(15000, 1000 * 2 ** (trayHostRestarts - 1)));
+  });
+}
+
+// onIcons(icons)：图标有变化时调用；icons 为 null 表示托盘宿主不可用了（改用 listTrayApps）
+function startTrayHost(onIcons) {
+  trayHostOnIcons = onIcons || null;
+  trayHostWanted = true;
+  trayHostRestarts = 0;
+  spawnTrayHost();
+}
+
+// 退出时先停它，等进程真的退了再去显示任务栏（否则 FindWindow 找到的是它的窗口）
+function stopTrayHost() {
+  trayHostWanted = false;
+  trayHostReady = false;
+  const proc = trayHostProc;
+  trayHostProc = null;
+  if (!proc) return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = () => resolve();
+    proc.once('exit', done);
+    try { proc.stdin.end(); } catch { }
+    setTimeout(() => {
+      try { proc.kill(); } catch { }
+    }, 600);
+    setTimeout(done, 1500);
+  });
+}
+
+function trayHostActive() {
+  return Boolean(trayHostProc && trayHostReady);
+}
+
+function getTrayIcons() {
+  return trayHostIcons.slice();
+}
+
+// x, y：图标底边中点的屏幕物理像素；ax：图标左边（菜单左对齐用）
+function trayClick(id, button, x, y, ax) {
+  const px = Math.round(Number(x) || 0);
+  return trayHostSend({ cmd: 'click', id: String(id), button: String(button || 'left'), x: px, y: Math.round(Number(y) || 0), ax: ax == null ? px : Math.round(Number(ax) || 0) });
+}
+
+function setTrayHostEventHandler(fn) {
+  trayHostOnEvent = fn || null;
+}
+
+// 关掉应用的托盘菜单（菜单栏那边点了别处 / 换到别的图标）
+function trayMenuCancel() {
+  return trayHostSend({ cmd: 'menu-cancel' });
+}
+
+// 「退出」：给托盘应用的窗口发 WM_CLOSE（不强制结束）
+function trayQuitApp(id) {
+  return trayHostSend({ cmd: 'quit-app', id: String(id) });
+}
+
+// 菜单栏里每个图标的屏幕物理像素矩形 { id: [l, t, r, b] }，回答应用的 Shell_NotifyIconGetRect
+function trayRects(rects) {
+  trayHostLastRects = rects || {};
+  return trayHostSend({ cmd: 'rects', rects: trayHostLastRects });
+}
+
+// 我们那个隐藏 Shell_TrayWnd 的位置（物理像素），用菜单栏那一条，让按任务栏位置摆弹窗的程序摆到顶部
+function trayBounds(l, t, r, b) {
+  trayHostLastBounds = { l: Math.round(l), t: Math.round(t), r: Math.round(r), b: Math.round(b) };
+  return trayHostSend({ cmd: 'bounds', ...trayHostLastBounds });
+}
+
+module.exports.startTrayHost = startTrayHost;
+module.exports.stopTrayHost = stopTrayHost;
+module.exports.trayHostActive = trayHostActive;
+module.exports.getTrayIcons = getTrayIcons;
+module.exports.trayClick = trayClick;
+module.exports.trayRects = trayRects;
+module.exports.trayBounds = trayBounds;
+module.exports.setTrayHostEventHandler = setTrayHostEventHandler;
+module.exports.trayMenuCancel = trayMenuCancel;
+module.exports.trayQuitApp = trayQuitApp;
+
+// 菜单栏能画托盘菜单了（新菜单栏加载完成）才打开换皮；tray-host 重启后自动再发
+function trayMenuSkin(on) {
+  trayHostMenuSkin = Boolean(on);
+  return trayHostSend({ cmd: 'menu-skin', on: trayHostMenuSkin });
+}
+module.exports.trayMenuSkin = trayMenuSkin;
+
+// 菜单栏画出来的托盘菜单（和子菜单）在屏幕上的位置（物理像素 [[l,t,r,b], ...]）：在里面的点击由 tray-host 吞掉并转成选择
+function trayMenuRects(rects) {
+  return trayHostSend({ cmd: 'menu-rects', rects: Array.isArray(rects) ? rects : [] });
+}
+// 选中托盘菜单里的一项：path = [第一层序号, 子菜单序号, ...]（序号含分隔线，和 menu 事件里 items 的顺序一致）
+function trayMenuSelect(path) {
+  return trayHostSend({ cmd: 'menu-select', path: (path || []).map((n) => Math.round(Number(n) || 0)) });
+}
+// UI Automation 读到的子菜单要先展开才知道里面有什么
+function trayMenuExpand(path) {
+  return trayHostSend({ cmd: 'menu-expand', path: (path || []).map((n) => Math.round(Number(n) || 0)) });
+}
+module.exports.trayMenuRects = trayMenuRects;
+module.exports.trayMenuSelect = trayMenuSelect;
+module.exports.trayMenuExpand = trayMenuExpand;

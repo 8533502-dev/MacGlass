@@ -1,0 +1,274 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title></title>
+  <link rel="stylesheet" href="./styles/liquid-glass.css" />
+  <style>
+    /* macOS「强制退出应用程序」窗口：红绿灯标题栏、说明文字、应用列表、底部提示 + 「强制退出」按钮，确认用窗口内的提示框 */
+    body {
+      --fq-win: rgba(40, 40, 43, 0.96);
+      --fq-sheen: linear-gradient(180deg, rgba(255, 255, 255, 0.06) 0%, rgba(255, 255, 255, 0) 60px);
+      --fq-hair: rgba(255, 255, 255, 0.14);
+      --fq-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.14);
+      --fq-shadow: 0 18px 44px rgba(0, 0, 0, 0.5), 0 2px 8px rgba(0, 0, 0, 0.3);
+      --fq-text: rgba(255, 255, 255, 0.9);
+      --fq-text-2: rgba(235, 235, 245, 0.6);
+      --fq-list: rgba(22, 22, 24, 0.7);
+      --fq-list-border: rgba(255, 255, 255, 0.1);
+      --fq-sel: #0058d0;
+      --fq-btn: rgba(255, 255, 255, 0.14);
+      --fq-btn-hover: rgba(255, 255, 255, 0.2);
+      --fq-red: #ff453a;
+      --fq-disabled-light: rgba(255, 255, 255, 0.16);
+      padding: 12px;
+    }
+    body.theme-light {
+      --fq-win: rgba(242, 242, 244, 0.97);
+      --fq-sheen: linear-gradient(180deg, rgba(255, 255, 255, 0.6) 0%, rgba(255, 255, 255, 0) 60px);
+      --fq-hair: rgba(0, 0, 0, 0.12);
+      --fq-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.9);
+      --fq-shadow: 0 18px 44px rgba(0, 0, 0, 0.2), 0 2px 8px rgba(0, 0, 0, 0.1);
+      --fq-text: rgba(0, 0, 0, 0.85);
+      --fq-text-2: rgba(60, 60, 67, 0.65);
+      --fq-list: #ffffff;
+      --fq-list-border: rgba(0, 0, 0, 0.12);
+      --fq-sel: #0064e1;
+      --fq-btn: rgba(0, 0, 0, 0.06);
+      --fq-btn-hover: rgba(0, 0, 0, 0.1);
+      --fq-red: #e0352b;
+      --fq-disabled-light: rgba(0, 0, 0, 0.12);
+    }
+    .fq-win {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      border-radius: 16px;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      color: var(--fq-text);
+      background: var(--fq-sheen), var(--fq-win);
+      border: 1px solid var(--fq-hair);
+      box-shadow: var(--fq-highlight), var(--fq-shadow);
+      animation: fqIn 0.2s var(--smooth) both;
+    }
+    @keyframes fqIn {
+      from { opacity: 0; transform: scale(0.97); }
+      to { opacity: 1; transform: scale(1); }
+    }
+    .fq-titlebar {
+      height: 38px;
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      position: relative;
+      -webkit-app-region: drag;
+    }
+    .fq-lights {
+      position: absolute;
+      left: 14px;
+      top: 13px;
+      display: flex;
+      gap: 8px;
+      -webkit-app-region: no-drag;
+    }
+    .fq-light {
+      width: 12px;
+      height: 12px;
+      border-radius: 50%;
+      box-shadow: inset 0 0 0 0.5px rgba(0, 0, 0, 0.18);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .fq-light.close { background: #ff5f57; cursor: default; }
+    .fq-light.off { background: var(--fq-disabled-light); }
+    .fq-light svg { width: 8px; height: 8px; opacity: 0; }
+    .fq-lights:hover .fq-light.close svg { opacity: 1; }
+    .fq-title {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--fq-text);
+    }
+    .fq-sub {
+      padding: 2px 20px 10px;
+      font-size: 12px;
+      line-height: 1.5;
+      color: var(--fq-text);
+    }
+    #fq-list {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      margin: 0 20px;
+      padding: 4px;
+      border-radius: 9px;
+      background: var(--fq-list);
+      border: 1px solid var(--fq-list-border);
+      outline: none;
+    }
+    .fq-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      height: 26px;
+      padding: 0 8px;
+      border-radius: 6px;
+      cursor: default;
+    }
+    .fq-row.selected { background: var(--fq-sel); color: #fff; }
+    .fq-ico {
+      width: 20px;
+      height: 20px;
+      flex-shrink: 0;
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .fq-ico > img { width: 100%; height: 100%; object-fit: contain; }
+    .fq-ico.plate::before {
+      content: '';
+      position: absolute;
+      inset: 1px;
+      border-radius: 23%;
+      background: linear-gradient(180deg, #ffffff 0%, #e9e9ee 100%);
+      box-shadow: inset 0 0 0 0.5px rgba(0, 0, 0, 0.14);
+    }
+    .fq-ico.plate > img { position: relative; width: 70%; height: 70%; }
+    .fq-ico.letter::before {
+      content: '';
+      position: absolute;
+      inset: 1px;
+      border-radius: 23%;
+      background: linear-gradient(180deg, #a1a1aa, #74747c);
+    }
+    .fq-ico.letter span { position: relative; font-size: 10px; font-weight: 700; color: #fff; }
+    .fq-row-name {
+      font-size: 13px;
+      flex: 1;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .fq-hung { color: var(--fq-red); }
+    .fq-row.selected .fq-hung { color: #fff; }
+    .fq-empty {
+      padding: 28px 0;
+      text-align: center;
+      font-size: 12px;
+      color: var(--fq-text-2);
+    }
+    .fq-footer {
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 12px 20px 16px;
+    }
+    .fq-hint {
+      flex: 1;
+      font-size: 11px;
+      line-height: 1.4;
+      color: var(--fq-text-2);
+    }
+    .fq-btn {
+      appearance: none;
+      border: none;
+      height: 28px;
+      padding: 0 16px;
+      border-radius: 14px;
+      font-family: var(--font-ui);
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--fq-text);
+      background: var(--fq-btn);
+      box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.18), 0 0.5px 1.5px rgba(0, 0, 0, 0.2);
+      cursor: default;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .fq-btn:hover { background: var(--fq-btn-hover); }
+    .fq-btn.primary {
+      color: #fff;
+      background: linear-gradient(180deg, #2f8bff 0%, #0a6cf0 100%);
+      box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.35), 0 1px 3px rgba(0, 90, 220, 0.35);
+    }
+    .fq-btn.primary:hover { filter: brightness(1.06); }
+    .fq-btn.primary:active { filter: brightness(0.9); }
+    .fq-btn:disabled { opacity: 0.45; filter: none; }
+
+    /* ---------- 确认提示框（macOS 26 样式的提醒） ---------- */
+    .fq-sheet-bg {
+      position: absolute;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.22);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 20;
+    }
+    .fq-sheet-bg.show { display: flex; }
+    .fq-sheet {
+      width: 262px;
+      padding: 20px 16px 16px;
+      border-radius: 22px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      text-align: center;
+      background: var(--fq-sheen), var(--fq-win);
+      border: 1px solid var(--fq-hair);
+      box-shadow: var(--fq-highlight), 0 16px 40px rgba(0, 0, 0, 0.4);
+      animation: fqSheet 0.22s var(--spring) both;
+    }
+    @keyframes fqSheet {
+      from { opacity: 0; transform: scale(0.92); }
+      to { opacity: 1; transform: scale(1); }
+    }
+    .fq-sheet .fq-ico { width: 56px; height: 56px; margin-bottom: 12px; }
+    .fq-sheet .fq-ico.letter span { font-size: 22px; }
+    .fq-sheet .fq-ico.plate::before { inset: 9%; }
+    .fq-sheet .fq-ico.plate > img { width: 52%; height: 52%; }
+    .fq-sheet-title { font-size: 13px; font-weight: 700; line-height: 1.4; margin-bottom: 6px; word-break: break-all; }
+    .fq-sheet-msg { font-size: 11.5px; line-height: 1.45; color: var(--fq-text); margin-bottom: 16px; }
+    .fq-sheet-btns { display: flex; gap: 8px; width: 100%; }
+    .fq-sheet-btns .fq-btn { flex: 1; }
+  </style>
+</head>
+<body>
+  <div class="fq-win">
+    <div class="fq-titlebar">
+      <div class="fq-lights">
+        <div id="fq-close-dot" class="fq-light close" title="关闭">
+          <svg viewBox="0 0 8 8"><path d="M1.6 1.6l4.8 4.8M6.4 1.6 1.6 6.4" stroke="rgba(80,0,0,0.75)" stroke-width="1.2" stroke-linecap="round"/></svg>
+        </div>
+        <div class="fq-light off"></div>
+        <div class="fq-light off"></div>
+      </div>
+      <div class="fq-title">强制退出应用程序</div>
+    </div>
+    <div class="fq-sub">如果某个应用长时间没有响应，<br />请选择它的名称并点按“强制退出”。</div>
+    <div id="fq-list" tabindex="0"></div>
+    <div class="fq-footer">
+      <div class="fq-hint">你也可以按下 Ctrl + Alt + Esc 键打开此窗口。</div>
+      <button id="fq-kill" class="fq-btn primary">强制退出</button>
+    </div>
+    <div class="fq-sheet-bg" id="fq-sheet-bg">
+      <div class="fq-sheet">
+        <div class="fq-ico" id="fq-sheet-icon"></div>
+        <div class="fq-sheet-title" id="fq-sheet-title"></div>
+        <div class="fq-sheet-msg">你将会丢失所有未存储的更改。</div>
+        <div class="fq-sheet-btns">
+          <button class="fq-btn" id="fq-sheet-cancel">取消</button>
+          <button class="fq-btn primary" id="fq-sheet-ok">强制退出</button>
+        </div>
+      </div>
+    </div>
+  </div>
+  <script src="./force-quit.js"></script>
+</body>
+</html>

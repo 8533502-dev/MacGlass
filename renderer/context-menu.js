@@ -1,0 +1,161 @@
+// 桌面右键菜单（访达桌面的那一个）。主程序发来菜单内容，这里量好尺寸告诉主程序，主程序摆好窗口再显示。
+// 选中一项：高亮闪一下再淡出（和 macOS 一样），然后把这一项的 id 交回主程序去做。
+const menuEl = document.getElementById('menu');
+const subEl = document.getElementById('sub');
+let items = [];
+let subOwner = null;
+let layout = null; // { menuLeft, menuTop, subOnRight }
+let closing = false;
+let subTimer = null;
+
+const CHECK = '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12.5l5 5L20 6.5"/></svg>';
+const CHEV = '<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M9 5l7 7-7 7"/></svg>';
+
+function fill(container, list, level) {
+  container.innerHTML = '';
+  container.classList.toggle('has-checks', list.some((it) => typeof it.checked === 'boolean'));
+  list.forEach((it) => {
+    if (it.sep) {
+      const s = document.createElement('div');
+      s.className = 'sep';
+      container.appendChild(s);
+      return;
+    }
+    const row = document.createElement('div');
+    row.className = 'row' + (it.disabled ? ' disabled' : '');
+    row.innerHTML = `<span class="check">${it.checked ? CHECK : ''}</span><span class="label"></span>${it.submenu ? `<span class="chev">${CHEV}</span>` : ''}`;
+    row.querySelector('.label').textContent = it.label;
+    row._item = it;
+    row._level = level;
+    row.addEventListener('mouseenter', () => onHover(row));
+    row.addEventListener('mouseup', (e) => { if (e.button === 0 || e.button === 2) choose(row); });
+    container.appendChild(row);
+  });
+}
+
+function setActive(container, row) {
+  container.querySelectorAll('.row.active').forEach((r) => { if (r !== row && r !== subOwner) r.classList.remove('active'); });
+  if (row && !row.classList.contains('disabled')) row.classList.add('active');
+}
+
+function onHover(row) {
+  if (closing) return;
+  if (row._level === 0) {
+    clearTimeout(subTimer);
+    if (subOwner && subOwner !== row) closeSub();
+    setActive(menuEl, row);
+    if (row._item.submenu && !row.classList.contains('disabled')) subTimer = setTimeout(() => openSub(row), 90);
+  } else {
+    setActive(subEl, row);
+  }
+}
+
+function openSub(row) {
+  if (subOwner === row) return;
+  closeSub();
+  subOwner = row;
+  row.classList.add('active');
+  fill(subEl, row._item.submenu, 1);
+  subEl.classList.add('visible');
+  const r = row.getBoundingClientRect();
+  const w = subEl.offsetWidth;
+  const left = layout && layout.subOnRight ? r.right + 1 : r.left - w - 1;
+  const top = Math.max(2, Math.min(r.top - 5, window.innerHeight - subEl.offsetHeight - 2));
+  subEl.style.left = `${Math.max(0, left)}px`;
+  subEl.style.top = `${top}px`;
+}
+
+function closeSub() {
+  if (subOwner) subOwner.classList.remove('active');
+  subOwner = null;
+  subEl.classList.remove('visible');
+}
+
+function choose(row) {
+  const it = row._item;
+  if (closing || it.disabled) return;
+  if (it.submenu) { openSub(row); return; }
+  closing = true;
+  // macOS：选中项闪一下（灭 → 亮），再整个菜单淡出
+  row.classList.remove('active');
+  setTimeout(() => row.classList.add('active'), 55);
+  setTimeout(() => {
+    menuEl.classList.add('fade-out');
+    subEl.classList.add('fade-out');
+  }, 110);
+  setTimeout(() => window.macShell.desktopMenuChoose(it.id), 270);
+}
+
+function closeNow() {
+  if (closing) return;
+  closing = true;
+  menuEl.classList.add('fade-out');
+  subEl.classList.add('fade-out');
+  setTimeout(() => window.macShell.desktopMenuChoose(null), 140);
+}
+
+// 量尺寸：主菜单、子菜单（取最宽的那个）、子菜单所在行的位置
+function measure() {
+  menuEl.style.left = '0px';
+  menuEl.style.top = '0px';
+  menuEl.classList.add('visible');
+  const mw = menuEl.offsetWidth;
+  const mh = menuEl.offsetHeight;
+  let sw = 0, sh = 0, rowY = 0;
+  const owner = [...menuEl.querySelectorAll('.row')].find((r) => r._item.submenu);
+  if (owner) {
+    rowY = owner.offsetTop;
+    fill(subEl, owner._item.submenu, 1);
+    subEl.classList.add('visible');
+    sw = subEl.offsetWidth;
+    sh = subEl.offsetHeight;
+    subEl.classList.remove('visible');
+  }
+  menuEl.classList.remove('visible');
+  return { mw, mh, sw, sh, rowY };
+}
+
+window.macShell.onDesktopMenuOpen(async (payload) => {
+  closing = false;
+  closeSub();
+  menuEl.classList.remove('fade-out', 'anim-in', 'visible');
+  subEl.classList.remove('fade-out');
+  document.body.classList.toggle('theme-light', payload.theme === 'light');
+  items = payload.items || [];
+  fill(menuEl, items, 0);
+  layout = await window.macShell.desktopMenuLayout(measure());
+  if (!layout) return;
+  menuEl.style.left = `${layout.menuLeft}px`;
+  menuEl.style.top = `${layout.menuTop}px`;
+  void menuEl.offsetWidth;
+  menuEl.classList.add('visible', 'anim-in');
+});
+
+window.macShell.onDesktopMenuClose(() => closeNow());
+
+document.addEventListener('mousedown', (e) => {
+  if (!e.target.closest('.menu')) closeNow();
+});
+document.addEventListener('contextmenu', (e) => e.preventDefault());
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') { closeNow(); return; }
+  const container = subOwner ? subEl : menuEl;
+  const rows = [...container.querySelectorAll('.row:not(.disabled)')];
+  const cur = rows.findIndex((r) => r.classList.contains('active') && r !== subOwner);
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    const n = rows.length;
+    if (!n) return;
+    const i = cur < 0 ? (e.key === 'ArrowDown' ? 0 : n - 1) : (cur + (e.key === 'ArrowDown' ? 1 : n - 1)) % n;
+    setActive(container, rows[i]);
+  } else if (e.key === 'ArrowRight' && !subOwner && cur >= 0 && rows[cur]._item.submenu) {
+    openSub(rows[cur]);
+    const first = subEl.querySelector('.row:not(.disabled)');
+    if (first) setActive(subEl, first);
+  } else if (e.key === 'ArrowLeft' && subOwner) {
+    const owner = subOwner;
+    closeSub();
+    setActive(menuEl, owner);
+  } else if (e.key === 'Enter' && cur >= 0) {
+    choose(rows[cur]);
+  }
+});

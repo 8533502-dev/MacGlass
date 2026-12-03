@@ -1,0 +1,316 @@
+const fs = require('fs');
+const path = require('path');
+const { app } = require('electron');
+
+const DEFAULT_PINNED_APPS = [
+  { id: 'finder', name: '访达', icon: 'finder', target: 'explorer', processMatch: 'explorer' },
+  { id: 'launchpad', name: '启动台', icon: 'launchpad', target: '__spotlight__', processMatch: '' },
+  { id: 'browser', name: '浏览器', icon: 'browser', target: 'msedge', processMatch: 'msedge' },
+  { id: 'terminal', name: '终端', icon: 'terminal', target: 'wt', processMatch: 'windowsterminal' },
+  { id: 'notes', name: '备忘录', icon: 'notes', target: 'notepad', processMatch: 'notepad' },
+  { id: 'calc', name: '计算器', icon: 'calc', target: 'calc', processMatch: 'calculatorapp' },
+  { id: 'settings', name: '系统设置', icon: 'settings', target: 'ms-settings:', processMatch: 'systemsettings' },
+];
+
+const DEFAULT_UPDATE_URL = 'https://github.com/8533502-dev/MacGlass/releases/latest/download/manifest.json';
+
+const DEFAULT_STATE = {
+  schemaVersion: 3,
+  settings: {
+    hideWindowsTaskbar: true,
+    quickLookEnabled: true,
+    clickWallpaperReveal: true,
+    maximizeCoversMenubar: true,
+    desktopMacMenu: true,
+    dockAutoHide: true,
+    hotCornersEnabled: true,
+    fullscreenAutoHide: true,
+    autoStart: false,
+    themeMode: 'dark',
+    stageManagerEnabled: false,
+    trafficLightsEnabled: false,
+    widgetsEnabled: false,
+    dockScale: 1,
+    dockMagnification: true,
+    glassOpacity: 0.72,
+    islandEnabled: true,
+    clipboardEnabled: true,
+    autoCheckUpdates: true,
+    minimizeEffect: 'genie',
+    macStyleNotifications: true, // 用 Mac 样式显示 Windows 应用通知（并隐藏 Windows 自带的弹窗）
+    doNotDisturb: false, // 勿扰模式：通知只进通知中心，不弹横幅
+    updateManifestUrl: DEFAULT_UPDATE_URL,
+    updateToken: '',
+  },
+  pinnedTrayApps: [],
+  hiddenTrayApps: [],
+  desktopStickyNote: '点击这里直接在桌面记录今日灵感 ✨',
+  pinnedApps: DEFAULT_PINNED_APPS,
+  todos: [
+    { id: 't-welcome-1', text: '在资源管理器或桌面选中图片，按空格键体验 Quick Look', category: 'P0', done: false, createdAt: Date.now() },
+    { id: 't-welcome-2', text: '按 Alt+Space 呼出 Spotlight 搜索应用与剪贴板历史', category: 'P1', done: false, createdAt: Date.now() },
+    { id: 't-welcome-3', text: '拖拽文件到顶部灵动岛，体验临时文件暂存架', category: 'P2', done: false, createdAt: Date.now() },
+  ],
+  quickNote: '# 随笔记\n\n点击顶部灵动岛随时记录想法，内容自动保存在本地。',
+  shelfFiles: [],
+  clipboardHistory: [],
+  recentAlerts: [],
+};
+
+class LocalStore {
+  constructor() {
+    this.dataDir = path.join(app.getPath('userData'), 'workspace');
+    this.filePath = path.join(this.dataDir, 'state.json');
+    this.inboxDir = path.join(this.dataDir, 'todo-inbox');
+    this.processedDir = path.join(this.inboxDir, 'processed');
+    this.state = JSON.parse(JSON.stringify(DEFAULT_STATE));
+    this.ensureDirs();
+    this.load();
+  }
+
+  ensureDirs() {
+    fs.mkdirSync(this.dataDir, { recursive: true });
+    fs.mkdirSync(this.inboxDir, { recursive: true });
+    fs.mkdirSync(this.processedDir, { recursive: true });
+  }
+
+  readStateFile() {
+    for (const file of [this.filePath, `${this.filePath}.bak`]) {
+      try {
+        if (fs.existsSync(file)) return JSON.parse(fs.readFileSync(file, 'utf8'));
+      } catch {
+        // 写到一半断电留下的半截文件：挪到一边留着，再试备份
+        try { fs.renameSync(file, `${file}.broken-${Date.now()}`); } catch { }
+      }
+    }
+    return null;
+  }
+
+  load() {
+    try {
+      const parsed = this.readStateFile();
+      if (parsed) {
+        const mergedSettings = { ...DEFAULT_STATE.settings, ...(parsed.settings || {}) };
+        // Migrate v1 -> v2: auto-hide native Windows taskbar so user doesn't see two docks
+        if (!parsed.schemaVersion || parsed.schemaVersion < 2) {
+          mergedSettings.hideWindowsTaskbar = true;
+          mergedSettings.quickLookEnabled = true;
+        }
+        // 没填过更新地址的，用默认地址（GitHub Releases）
+        if (!String(mergedSettings.updateManifestUrl || '').trim()) {
+          mergedSettings.updateManifestUrl = DEFAULT_UPDATE_URL;
+        }
+        this.state = {
+          ...DEFAULT_STATE,
+          ...parsed,
+          schemaVersion: DEFAULT_STATE.schemaVersion,
+          settings: mergedSettings,
+        };
+        this.save();
+      }
+    } catch {
+      this.state = JSON.parse(JSON.stringify(DEFAULT_STATE));
+    }
+  }
+
+  save() {
+    try {
+      this.ensureDirs();
+      const tmp = `${this.filePath}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(this.state, null, 2), 'utf8');
+      if (fs.existsSync(this.filePath)) {
+        try { fs.copyFileSync(this.filePath, `${this.filePath}.bak`); } catch { }
+      }
+      fs.renameSync(tmp, this.filePath);
+    } catch {
+      // ignore disk write error
+    }
+  }
+
+  getState() {
+    return this.state;
+  }
+
+  updateSettings(patch) {
+    this.state.settings = { ...this.state.settings, ...patch };
+    this.save();
+    return this.state.settings;
+  }
+
+  pinApp(appObj) {
+    if (!appObj || !appObj.target) return this.state.pinnedApps;
+    const exists = this.state.pinnedApps.some(
+      (a) => (a.processMatch && appObj.processMatch && a.processMatch.toLowerCase() === appObj.processMatch.toLowerCase()) ||
+             a.target === appObj.target
+    );
+    if (!exists) {
+      this.state.pinnedApps.push({
+        id: `pin-${Date.now()}`,
+        name: appObj.name || appObj.processName || '应用',
+        icon: appObj.icon || '',
+        iconPath: appObj.iconPath || '',
+        iconDataUrl: appObj.iconDataUrl || '',
+        target: appObj.target,
+        processMatch: (appObj.processMatch || appObj.processName || '').toLowerCase(),
+      });
+      this.save();
+    }
+    return this.state.pinnedApps;
+  }
+
+  unpinApp(id) {
+    // Keep Finder & Launchpad always available
+    if (id === 'finder' || id === 'launchpad') return this.state.pinnedApps;
+    this.state.pinnedApps = this.state.pinnedApps.filter((a) => a.id !== id);
+    this.save();
+    return this.state.pinnedApps;
+  }
+
+  reorderPinnedApps(fromIdx, toIdx) {
+    const arr = this.state.pinnedApps;
+    if (fromIdx < 0 || toIdx < 0 || fromIdx >= arr.length || toIdx >= arr.length || fromIdx === toIdx) {
+      return arr;
+    }
+    const [moved] = arr.splice(fromIdx, 1);
+    arr.splice(toIdx, 0, moved);
+    this.save();
+    return arr;
+  }
+
+  addTodo(text, category = 'P1') {
+    const clean = String(text || '').trim().slice(0, 80);
+    if (!clean) return null;
+    const item = {
+      id: `t-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      text: clean,
+      category: ['P0', 'P1', 'P2', 'P3'].includes(category) ? category : 'P1',
+      done: false,
+      createdAt: Date.now(),
+    };
+    this.state.todos.unshift(item);
+    this.save();
+    return item;
+  }
+
+  toggleTodo(id) {
+    const t = this.state.todos.find((x) => x.id === id);
+    if (t) {
+      t.done = !t.done;
+      this.save();
+    }
+    return this.state.todos;
+  }
+
+  deleteTodo(id) {
+    this.state.todos = this.state.todos.filter((x) => x.id !== id);
+    this.save();
+    return this.state.todos;
+  }
+
+  setQuickNote(text) {
+    this.state.quickNote = String(text || '');
+    this.save();
+    return this.state.quickNote;
+  }
+
+  setDesktopStickyNote(text) {
+    this.state.desktopStickyNote = String(text || '');
+    this.save();
+    return this.state.desktopStickyNote;
+  }
+
+  setTrayAppVisibility(procName, mode) {
+    const key = String(procName || '').toLowerCase();
+    if (!key) return;
+    this.state.pinnedTrayApps = (this.state.pinnedTrayApps || []).filter((x) => x !== key);
+    this.state.hiddenTrayApps = (this.state.hiddenTrayApps || []).filter((x) => x !== key);
+    if (mode === 'pin') this.state.pinnedTrayApps.push(key);
+    else if (mode === 'hide') this.state.hiddenTrayApps.push(key);
+    this.save();
+  }
+
+  addShelfFiles(files) {
+    const existing = new Set(this.state.shelfFiles.map((f) => f.path));
+    for (const f of files) {
+      if (f && f.path && !existing.has(f.path)) {
+        this.state.shelfFiles.unshift({
+          name: f.name || path.basename(f.path),
+          path: f.path,
+          addedAt: Date.now(),
+        });
+        existing.add(f.path);
+      }
+    }
+    this.state.shelfFiles = this.state.shelfFiles.slice(0, 20);
+    this.save();
+    return this.state.shelfFiles;
+  }
+
+  removeShelfFile(filePath) {
+    this.state.shelfFiles = this.state.shelfFiles.filter((f) => f.path !== filePath);
+    this.save();
+    return this.state.shelfFiles;
+  }
+
+  pushClipboard(text) {
+    const clean = String(text || '').trim();
+    if (!clean) return false;
+    if (this.state.clipboardHistory[0] && this.state.clipboardHistory[0].text === clean) return false;
+    this.state.clipboardHistory = [
+      { id: `cb-${Date.now()}`, text: clean.slice(0, 1000), time: Date.now() },
+      ...this.state.clipboardHistory.filter((c) => c.text !== clean),
+    ].slice(0, 30);
+    this.save();
+    return true;
+  }
+
+  pushAlert(alert) {
+    const item = {
+      id: `al-${Date.now()}`,
+      source: alert.source || 'system',
+      title: alert.title || '新提醒',
+      body: alert.body || alert.project || '',
+      time: Date.now(),
+    };
+    this.state.recentAlerts = [item, ...this.state.recentAlerts].slice(0, 20);
+    this.save();
+    return item;
+  }
+
+  scanTodoInbox() {
+    let importedCount = 0;
+    try {
+      const files = fs.readdirSync(this.inboxDir).filter((f) => f.endsWith('.json') && !f.startsWith('.'));
+      for (const file of files) {
+        const full = path.join(this.inboxDir, file);
+        const dest = path.join(this.processedDir, `${Date.now()}-${file}`);
+        try {
+          fs.renameSync(full, dest);
+        } catch {
+          continue;
+        }
+        try {
+          const raw = JSON.parse(fs.readFileSync(dest, 'utf8'));
+          const items = Array.isArray(raw) ? raw : Array.isArray(raw.todos) ? raw.todos : [];
+          for (const it of items.slice(0, 200)) {
+            if (it && it.text) {
+              this.addTodo(it.text, (it.category || 'P1').toUpperCase());
+              importedCount++;
+            }
+          }
+        } catch {
+          try {
+            const failedDir = path.join(this.inboxDir, 'failed');
+            fs.mkdirSync(failedDir, { recursive: true });
+            fs.renameSync(dest, path.join(failedDir, path.basename(dest)));
+          } catch { }
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return importedCount;
+  }
+}
+
+module.exports = { LocalStore };

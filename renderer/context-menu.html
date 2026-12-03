@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title></title>
+  <link rel="stylesheet" href="./styles/liquid-glass.css" />
+  <style>
+    /* 桌面右键菜单：和菜单栏的下拉菜单同一套样式（macOS 27：圆角面板、13px、蓝色圆角高亮） */
+    :root {
+      --ui: var(--font-ui, "Inter MG", "PingFang SC", "Microsoft YaHei UI", sans-serif);
+      --sel: #0a84ff;
+      --menu-solid: rgb(40, 40, 42);
+      --menu-ring: 0 0 0 0.5px rgba(0, 0, 0, 0.7);
+      --menu-edge: inset 0 0 0 1px rgba(255, 255, 255, 0.13), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+      --menu-shadow: 0 10px 28px rgba(0, 0, 0, 0.4), 0 2px 7px rgba(0, 0, 0, 0.2);
+      --fg: rgba(255, 255, 255, 0.9);
+      --fg2: rgba(255, 255, 255, 0.46);
+      --fg3: rgba(255, 255, 255, 0.26);
+      --sep: rgba(255, 255, 255, 0.11);
+    }
+    body.theme-light {
+      --sel: #007aff;
+      --menu-solid: rgb(242, 242, 244);
+      --menu-ring: 0 0 0 0.5px rgba(0, 0, 0, 0.2);
+      --menu-edge: inset 0 0 0 1px rgba(255, 255, 255, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+      --menu-shadow: 0 10px 26px rgba(0, 0, 0, 0.17), 0 2px 7px rgba(0, 0, 0, 0.08);
+      --fg: rgba(0, 0, 0, 0.85);
+      --fg2: rgba(0, 0, 0, 0.42);
+      --fg3: rgba(0, 0, 0, 0.25);
+      --sep: rgba(0, 0, 0, 0.1);
+    }
+    html, body { margin: 0; padding: 0; background: transparent; overflow: hidden; user-select: none; }
+    body { font-family: var(--ui); width: 100vw; height: 100vh; }
+    .menu {
+      position: fixed;
+      left: 0; top: 0;
+      min-width: 200px;
+      padding: 5px;
+      border-radius: 13px;
+      background: var(--menu-solid);
+      box-shadow: var(--menu-edge), var(--menu-ring), var(--menu-shadow);
+      color: var(--fg);
+      font-size: 13px; /* 和菜单栏下拉菜单同一规范（macOS 13pt） */
+      display: none;
+      flex-direction: column;
+      transform: translateZ(0);
+    }
+    .menu.visible { display: flex; }
+    .menu.anim-in { animation: menuIn 70ms ease-out; }
+    @keyframes menuIn { from { opacity: 0; } to { opacity: 1; } }
+    .menu.fade-out { transition: opacity 160ms ease; opacity: 0; }
+    @media (prefers-reduced-motion: reduce) { .menu.anim-in { animation: none; } .menu.fade-out { transition: none; } }
+    .row {
+      height: 24px;
+      padding: 0 9px 0 10px;
+      border-radius: 8px;
+      display: flex;
+      align-items: center;
+      white-space: nowrap;
+      cursor: default;
+    }
+    .row.active { background: var(--sel); color: #fff; }
+    .row.disabled { color: var(--fg3); }
+    .row .label { flex: 1; }
+    .row .chev { display: flex; margin: 0 -2px 0 30px; color: var(--fg2); }
+    .row.active .chev { color: rgba(255, 255, 255, 0.9); }
+    .row .check { width: 17px; margin-left: -3px; display: flex; }
+    .menu:not(.has-checks) .check { display: none; }
+    .sep { height: 1px; margin: 5px 10px; background: var(--sep); transform: scaleY(0.67); }
+  </style>
+</head>
+<body>
+  <div class="menu" id="menu"></div>
+  <div class="menu" id="sub"></div>
+  <script src="./context-menu.js"></script>
+</body>
+</html>

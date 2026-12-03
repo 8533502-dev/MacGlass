@@ -1,0 +1,200 @@
+const { contextBridge, ipcRenderer, webUtils } = require('electron');
+
+// Windows 路径 -> file:// 地址（文件名里的 # % ? 空格等都要编码，否则图片/视频打不开）
+function fileUrl(p, bust) {
+  if (!p) return '';
+  const parts = String(p).replace(/\\/g, '/').split('/');
+  const enc = parts.map((seg, i) => (i === 0 && /^[A-Za-z]:$/.test(seg) ? seg : encodeURIComponent(seg))).join('/');
+  const url = enc.startsWith('//') ? 'file:' + enc : 'file:///' + enc;
+  return bust ? `${url}?v=${bust}` : url;
+}
+
+contextBridge.exposeInMainWorld('macShell', {
+  // Electron 32 起 File.path 没了，拖进来的文件要这样取真实路径
+  getFilePath: (file) => {
+    try { return webUtils.getPathForFile(file) || ''; } catch { return ''; }
+  },
+  fileUrl,
+  // Window pointer pass-through & focus control
+  setIgnoreMouse: (windowName, ignore) => ipcRenderer.send('set-ignore-mouse', windowName, ignore),
+  setTopFocusable: (focusable) => ipcRenderer.send('set-top-focusable', focusable),
+
+  // State & Settings
+  getState: () => ipcRenderer.invoke('get-state'),
+  updateSettings: (patch) => ipcRenderer.invoke('update-settings', patch),
+  pinApp: (appObj) => ipcRenderer.invoke('pin-app', appObj),
+  unpinApp: (id) => ipcRenderer.invoke('unpin-app', id),
+  reorderPinnedApps: (fromIdx, toIdx) => ipcRenderer.invoke('reorder-pinned-apps', fromIdx, toIdx),
+
+  // System & Win32
+  getSystemInfo: () => ipcRenderer.invoke('get-system-info'),
+  listWindows: () => ipcRenderer.invoke('list-windows'),
+  listTrayApps: () => ipcRenderer.invoke('list-tray-apps'),
+  wakeApp: (pid, name, exePath, hwnd) => ipcRenderer.invoke('wake-app', pid, name, exePath, hwnd),
+  killPid: (pid) => ipcRenderer.invoke('kill-pid', pid),
+  arrangeDesktop: (mode) => ipcRenderer.invoke('arrange-desktop', mode),
+  onDesktopMenuOpen: (cb) => ipcRenderer.on('desktop-menu-open', (_, p) => cb(p)),
+  onDesktopMenuClose: (cb) => ipcRenderer.on('desktop-menu-close', () => cb()),
+  desktopMenuLayout: (size) => ipcRenderer.invoke('desktop-menu-layout', size),
+  desktopMenuChoose: (id) => ipcRenderer.send('desktop-menu-choose', id),
+  peekNativeTaskbar: () => ipcRenderer.invoke('peek-native-taskbar'),
+  listInstalledApps: () => ipcRenderer.invoke('list-installed-apps'),
+  extractIcon: (filePath) => ipcRenderer.invoke('extract-icon', filePath),
+  listLocalFiles: () => ipcRenderer.invoke('list-local-files'),
+  listDownloadsStack: () => ipcRenderer.invoke('list-downloads-stack'),
+  setTrayAppVisibility: (procName, mode) => ipcRenderer.invoke('set-tray-visibility', procName, mode),
+  setDesktopStickyNote: (text) => ipcRenderer.invoke('set-desktop-sticky-note', text),
+  getCurrentLyrics: () => ipcRenderer.invoke('get-current-lyrics'),
+  getVolume: () => ipcRenderer.invoke('get-volume'),
+  setVolume: (pct) => ipcRenderer.invoke('set-volume', pct),
+  toggleMute: () => ipcRenderer.invoke('toggle-mute'),
+  getBrightness: () => ipcRenderer.invoke('get-brightness'),
+  setBrightness: (pct) => ipcRenderer.invoke('set-brightness', pct),
+  getNowPlaying: () => ipcRenderer.invoke('get-now-playing'),
+  // 灵动岛：{ privacy: { mic, cam } }（麦克风 / 摄像头在用）
+  getIslandActivity: () => ipcRenderer.invoke('get-island-activity'),
+  onIslandActivity: (cb) => ipcRenderer.on('island-activity', (_, data) => cb(data)),
+  getResolvedTheme: () => ipcRenderer.invoke('get-resolved-theme'),
+  focusWindow: (hwnd, anchorX) => ipcRenderer.invoke('focus-window', hwnd, anchorX),
+  minimizeWindow: (hwnd, anchorX) => ipcRenderer.invoke('minimize-window', hwnd, anchorX),
+  toggleMaximizeWindow: (hwnd) => ipcRenderer.invoke('maximize-toggle', hwnd),
+  tileWindow: (hwnd, mode) => ipcRenderer.invoke('tile-window', hwnd, mode),
+  setTrafficLightsExpanded: (expanded) => ipcRenderer.send('tl-set-expanded', expanded),
+  genieDone: (id) => ipcRenderer.send('genie-done', id),
+  genieReady: (id) => ipcRenderer.send('genie-ready', id),
+  onGenieClear: (cb) => ipcRenderer.on('genie-clear', () => cb()),
+  onGenieStart: (cb) => ipcRenderer.on('genie-start', (_, m) => cb(m)),
+  // Dock 和神奇效果的配合
+  reportDockMetrics: (m) => ipcRenderer.send('dock-metrics', m),
+  dockTileShown: (hwnd) => ipcRenderer.send('dock-tile-shown', hwnd),
+  onGenieDock: (cb) => ipcRenderer.on('genie-dock', (_, data) => cb(data)),
+  triggerScreenshot: () => ipcRenderer.invoke('trigger-screenshot'),
+  getAboutInfo: () => ipcRenderer.invoke('get-about-info'),
+  closeWindow: (hwnd) => ipcRenderer.invoke('close-window', hwnd),
+  launchTarget: (target) => ipcRenderer.invoke('launch-target', target),
+  // 睡眠 / 重启 / 关机 / 退出登录：'sleep' | 'restart' | 'shutdown' | 'logout'
+  systemPower: (action) => ipcRenderer.invoke('system-power', action),
+  // 壁纸：{ dataUrl（720 宽 jpeg）, width, height, topLuma（顶部 4% 的亮度 0~1）, luma（整体亮度） }，可能为 null
+  getWallpaper: () => ipcRenderer.invoke('get-wallpaper'),
+  onWallpaperUpdate: (cb) => ipcRenderer.on('wallpaper-update', (_, data) => cb(data)),
+  // 鼠标已经离开 Dock（Dock 自己没收到 mouseleave 时由主进程补发）
+  onDockPointerOut: (cb) => ipcRenderer.on('dock-pointer-out', () => cb()),
+  onDockHop: (cb) => ipcRenderer.on('dock-hop', (_, phase) => cb(phase)),
+  onDockFgHere: (cb) => ipcRenderer.on('dock-fg-here', (_, here) => cb(here)),
+  dockBusy: (busy) => ipcRenderer.send('dock-busy', Boolean(busy)),
+  onDockPointerAt: (cb) => ipcRenderer.on('dock-pointer-at', (_, p) => cb(p)),
+  diagLog: (type, data) => ipcRenderer.send('diag-log', type, data),
+  sendDiagnostics: () => ipcRenderer.invoke('send-diagnostics'),
+  diagEnabled: () => ipcRenderer.invoke('diag-enabled'),
+  onOpenPowerDialog: (cb) => ipcRenderer.on('open-power-dialog', (_, action) => cb(action)),
+  sendMediaKey: (action) => ipcRenderer.invoke('send-media-key', action),
+  lockScreen: () => ipcRenderer.invoke('lock-screen'),
+  showDesktop: () => ipcRenderer.invoke('show-desktop'),
+  missionControl: () => ipcRenderer.invoke('mission-control'),
+  // 调度中心：mode 'all'（所有窗口）/ 'app'（只看前台应用的窗口）
+  toggleMissionControl: (mode) => ipcRenderer.send('toggle-mission-control', mode),
+  hideMissionControl: () => ipcRenderer.send('hide-mission-control'),
+  missionControlReady: (seq) => ipcRenderer.send('mission-control-ready', seq),
+  // { type: 'open', seq, mode, windows:[{hwnd,title,appName,iconPath,thumbPath,rect(DIP)}], wallpaperPath } / { type: 'update', seq, thumbs } / { type: 'close' }
+  onMissionControlShow: (cb) => ipcRenderer.on('mission-control-show', (_, data) => cb(data)),
+  switchSpace: (dir) => ipcRenderer.invoke('switch-space', dir),
+  openRecycleBin: () => ipcRenderer.invoke('open-recycle-bin'),
+  emptyRecycleBin: () => ipcRenderer.invoke('empty-recycle-bin'),
+  toggleTaskbar: (hide) => ipcRenderer.invoke('toggle-taskbar', hide),
+
+  // Popups / Overlays / Quick Look / Launchpad / Switcher / Force Quit
+  toggleControlCenter: (anchorX) => ipcRenderer.send('toggle-control-center', anchorX),
+  toggleSpotlight: () => ipcRenderer.send('toggle-spotlight'),
+  toggleLaunchpad: () => ipcRenderer.send('toggle-launchpad'),
+  toggleNotif: () => ipcRenderer.send('toggle-notif'),
+  toggleSwitcher: () => ipcRenderer.send('toggle-switcher'),
+  hideSwitcher: () => ipcRenderer.send('hide-switcher'),
+  toggleForceQuit: () => ipcRenderer.send('toggle-force-quit'),
+  hideForceQuit: () => ipcRenderer.send('hide-force-quit'),
+  openSettings: (pane) => ipcRenderer.send('open-settings', pane),
+  hideSettings: () => ipcRenderer.send('hide-settings'),
+  getAppVersion: () => ipcRenderer.invoke('get-app-version'),
+  checkForUpdates: () => ipcRenderer.invoke('check-for-updates'),
+  downloadAndApplyUpdate: (manifest) => ipcRenderer.invoke('download-and-apply-update', manifest),
+  hideLaunchpad: () => ipcRenderer.send('hide-launchpad'),
+  hideSpotlight: () => ipcRenderer.send('hide-spotlight'),
+  hideControlCenter: () => ipcRenderer.send('hide-control-center'),
+  openQuickLook: (filePath) => ipcRenderer.invoke('open-quicklook', filePath),
+  closeQuickLook: () => ipcRenderer.send('close-quicklook'),
+
+  // Bento Workspace (Todos, Notes, Shelf, Clipboard)
+  addTodo: (text, category) => ipcRenderer.invoke('add-todo', text, category),
+  toggleTodo: (id) => ipcRenderer.invoke('toggle-todo', id),
+  deleteTodo: (id) => ipcRenderer.invoke('delete-todo', id),
+  setQuickNote: (text) => ipcRenderer.invoke('set-quick-note', text),
+  addShelfFiles: (files) => ipcRenderer.invoke('add-shelf-files', files),
+  removeShelfFile: (filePath) => ipcRenderer.invoke('remove-shelf-file', filePath),
+  openPath: (filePath) => ipcRenderer.invoke('open-path', filePath),
+  revealInExplorer: (filePath) => ipcRenderer.invoke('reveal-in-explorer', filePath),
+  copyText: (text) => ipcRenderer.invoke('copy-text', text),
+  quitApp: () => ipcRenderer.send('quit-app'),
+
+  // Event listeners
+  onWindowsUpdate: (cb) => ipcRenderer.on('windows-update', (_, data) => cb(data)),
+  onSystemInfo: (cb) => ipcRenderer.on('system-info', (_, data) => cb(data)),
+  onStateUpdate: (cb) => ipcRenderer.on('state-update', (_, data) => cb(data)),
+  onIslandAlert: (cb) => ipcRenderer.on('island-alert', (_, data) => cb(data)),
+  onToggleIsland: (cb) => ipcRenderer.on('toggle-island', () => cb()),
+  onToggleNotif: (cb) => ipcRenderer.on('toggle-notif', () => cb()),
+  onSpotlightFocus: (cb) => ipcRenderer.on('spotlight-focus', () => cb()),
+  onLaunchpadFocus: (cb) => ipcRenderer.on('launchpad-focus', () => cb()),
+  onLaunchpadClose: (cb) => ipcRenderer.on('launchpad-close', () => cb()),
+  onQuickLookData: (cb) => ipcRenderer.on('quicklook-data', (_, data) => cb(data)),
+  onQuickLookCloseAnim: (cb) => ipcRenderer.on('quicklook-close-anim', () => cb()),
+  onQuickLookHidden: (cb) => ipcRenderer.on('quicklook-hidden', () => cb()),
+  onMediaUpdate: (cb) => ipcRenderer.on('media-update', (_, data) => cb(data)),
+  onLyricsUpdate: (cb) => ipcRenderer.on('lyrics-update', (_, data) => cb(data)),
+  onTrayAppsUpdate: (cb) => ipcRenderer.on('tray-apps-update', (_, data) => cb(data)),
+  onThemeUpdate: (cb) => ipcRenderer.on('theme-update', (_, theme) => cb(theme)),
+  onSwitcherOpen: (cb) => ipcRenderer.on('switcher-open', (_, data) => cb(data)),
+  onForceQuitOpen: (cb) => ipcRenderer.on('force-quit-open', (_, data) => cb(data)),
+  onOsdHud: (cb) => ipcRenderer.on('osd-hud', (_, data) => cb(data)),
+  onPlayGenie: (cb) => ipcRenderer.on('play-genie', (_, data) => cb(data)),
+  onTopBarSlide: (cb) => ipcRenderer.on('top-bar-slide', (_, hidden) => cb(hidden)),
+  onBarState: (cb) => ipcRenderer.on('bar-state', (_, s) => cb(s)),
+  screenState: () => ipcRenderer.invoke('screen-state'),
+  setMenuEsc: (on) => ipcRenderer.send('menu-esc', Boolean(on)),
+  onMenuEscPressed: (cb) => ipcRenderer.on('menu-esc-pressed', () => cb()),
+  onShellExit: (cb) => ipcRenderer.on('shell-exit', () => cb()),
+  onUpdateProgress: (cb) => ipcRenderer.on('update-progress', (_, data) => cb(data)),
+  onSettingsOpen: (cb) => ipcRenderer.on('settings-open', (_, pane) => cb(pane)),
+  // Windows 应用通知（services/notifications-service.js）：列表给通知中心，新来的一条给右上角横幅
+  getWinNotifications: () => ipcRenderer.invoke('win-notif-list'),
+  activateWinNotification: (id) => ipcRenderer.invoke('win-notif-activate', id),
+  onWinNotifications: (cb) => ipcRenderer.on('win-notif-list', (_, list) => cb(list)),
+  onWinNotifBanner: (cb) => ipcRenderer.on('win-notif-banner', (_, n) => cb(n)),
+  // 菜单栏的真托盘图标（null = 托盘宿主不可用，退回 listTrayApps）
+  onTrayIcons: (cb) => ipcRenderer.on('tray-icons', (_, icons) => cb(icons)),
+  getTrayIcons: () => ipcRenderer.invoke('get-tray-icons'),
+  // button: 'left' | 'right' | 'double'；x, y 是菜单栏窗口里图标底边中点的坐标
+  trayClick: (id, button, x, y, left) => ipcRenderer.send('tray-click', id, button, x, y, left),
+  // 点击之后应用弹出的菜单/弹窗：{ event: 'menu'|'menu-hilite'|'menu-pop'|'popup'|'menu-none'|'menu-closed'|'hover', id, ... }
+  onTrayMenuEvent: (cb) => ipcRenderer.on('tray-menu-event', (_, msg) => cb(msg)),
+  trayMenuCancel: () => ipcRenderer.send('tray-menu-cancel'),
+  trayMenuSkin: (on) => ipcRenderer.send('tray-menu-skin', on),
+  trayMenuRects: (rects) => ipcRenderer.send('tray-menu-rects', rects),
+  trayMenuSelect: (path) => ipcRenderer.send('tray-menu-select', path),
+  trayMenuExpand: (path) => ipcRenderer.send('tray-menu-expand', path),
+  trayQuitApp: (id) => ipcRenderer.send('tray-quit-app', id),
+  reportTrayRects: (rects) => ipcRenderer.send('tray-rects', rects),
+
+  // 桌面小组件：编辑模式（'edit' | 'normal'）、点过以后压回底层、从设置里打开「编辑小组件…」
+  widgetsSetMode: (mode) => ipcRenderer.send('widgets-set-mode', mode),
+  widgetsRects: (rects) => ipcRenderer.send('widgets-rects', rects),
+  widgetsTouch: () => ipcRenderer.send('widgets-z'),
+  editWidgets: () => ipcRenderer.send('widgets-edit-open'),
+  // 小组件数据：'weather' {lat,lon} | 'geocode' 城市名 | 'photos' | 'thumb' {path,size} | 'recent' | 'apps'
+  widgetsData: (kind, arg) => ipcRenderer.invoke('widgets-data', kind, arg),
+  // 点小组件打开应用：'clock' | 'calendar' | 'weather' | 'system' | 'music' appId | 'app' {target,processMatch} | 'path' 文件 | 'folder' 'pictures'
+  widgetsOpen: (kind, arg) => ipcRenderer.invoke('widgets-open', kind, arg),
+  widgetsMenu: (pt, items) => ipcRenderer.send('widgets-menu', pt, items),
+  onWidgetsMenuChoose: (cb) => ipcRenderer.on('widgets-menu-choose', (_, id) => cb(id)),
+  onWidgetsEdit: (cb) => ipcRenderer.on('widgets-edit', () => cb()),
+  // { desktop: 桌面在前台（小组件彩色）, cpu: CPU 占用百分比或 null }
+  onWidgetsDesktop: (cb) => ipcRenderer.on('widgets-desktop', (_, data) => cb(data)),
+});

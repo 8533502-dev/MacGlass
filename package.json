@@ -1,0 +1,64 @@
+{
+  "name": "mac-glass-shell",
+  "license": "GPL-3.0-or-later",
+  "author": "阿宁Neo (https://github.com/8533502-dev)",
+  "version": "1.0.0",
+  "description": "Windows macOS 26 Tahoe Liquid Glass Desktop Shell — Dock, Menu Bar, Dynamic Island, Bento Workspace, Control Center & Spotlight",
+  "main": "main.js",
+  "scripts": {
+    "build:bridge": "powershell -ExecutionPolicy Bypass -File scripts/build-bridge.ps1",
+    "start": "electron .",
+    "build:exe": "npm run build:bridge && npx electron-builder --win nsis --x64 --publish never",
+    "publish:update": "node scripts/publish-update.js",
+    "release:github": "node scripts/release-github.js"
+  },
+  "build": {
+    "appId": "com.macglass.shell",
+    "productName": "MacGlass Shell",
+    "asar": false,
+    "electronVersion": "45.5.0",
+    "icon": "build/icon.png",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "services/**/*",
+      "!services/diag-key.json",
+      "renderer/**/*",
+      "scripts/ai-notify-demo.ps1",
+      "package.json"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "perMachine": false,
+      "artifactName": "MacGlass-Setup-${version}.exe",
+      "shortcutName": "MacGlass",
+      "uninstallDisplayName": "MacGlass",
+      "runAfterFinish": true,
+      "installerLanguages": [
+        "zh_CN"
+      ],
+      "language": "2052",
+      "include": "build/installer.nsh"
+    }
+  },
+  "devDependencies": {
+    "electron": "^45.5.0",
+    "electron-builder": "^26.18.0"
+  }
+}

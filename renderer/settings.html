@@ -1,0 +1,824 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title></title>
+  <link rel="stylesheet" href="./styles/liquid-glass.css" />
+  <style>
+    /* macOS 26「系统设置」：不透明窗口 + 浮起的玻璃侧边栏 + 分组圆角行 */
+    body {
+      padding: 12px;
+      --win-bg: #1f1f21;
+      --win-border: rgba(255, 255, 255, 0.13);
+      --sb-bg: linear-gradient(180deg, rgba(58, 58, 62, 0.96), rgba(46, 46, 50, 0.96));
+      --sb-border: rgba(255, 255, 255, 0.10);
+      --sb-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.10);
+      --sb-shadow: 0 6px 18px rgba(0, 0, 0, 0.28), 0 0 0 0.5px rgba(0, 0, 0, 0.4);
+      --label: rgba(255, 255, 255, 0.88);
+      --label-2: rgba(255, 255, 255, 0.55);
+      --label-3: rgba(255, 255, 255, 0.30);
+      --group-bg: rgba(255, 255, 255, 0.045);
+      --group-border: rgba(255, 255, 255, 0.07);
+      --sep: rgba(255, 255, 255, 0.08);
+      --hover: rgba(255, 255, 255, 0.07);
+      --accent: #0a84ff;
+      --ctl-bg: rgba(255, 255, 255, 0.14);
+      --ctl-bg-hover: rgba(255, 255, 255, 0.2);
+      --ctl-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.18), 0 0.5px 1.5px rgba(0, 0, 0, 0.35);
+      --switch-off: rgba(255, 255, 255, 0.16);
+      --field-bg: rgba(255, 255, 255, 0.07);
+      --menu-bg: linear-gradient(180deg, rgba(52, 52, 56, 0.98), rgba(42, 42, 46, 0.98));
+      --menu-border: rgba(255, 255, 255, 0.14);
+      font-family: var(--font-ui);
+      color: var(--label);
+    }
+    body.theme-light {
+      --win-bg: #f4f4f6;
+      --win-border: rgba(0, 0, 0, 0.16);
+      --sb-bg: linear-gradient(180deg, rgba(236, 236, 240, 0.98), rgba(228, 228, 233, 0.98));
+      --sb-border: rgba(0, 0, 0, 0.07);
+      --sb-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.9);
+      --sb-shadow: 0 4px 14px rgba(0, 0, 0, 0.08), 0 0 0 0.5px rgba(0, 0, 0, 0.06);
+      --label: rgba(0, 0, 0, 0.85);
+      --label-2: rgba(0, 0, 0, 0.5);
+      --label-3: rgba(0, 0, 0, 0.26);
+      --group-bg: rgba(0, 0, 0, 0.032);
+      --group-border: rgba(0, 0, 0, 0.055);
+      --sep: rgba(0, 0, 0, 0.075);
+      --hover: rgba(0, 0, 0, 0.055);
+      --accent: #007aff;
+      --ctl-bg: #ffffff;
+      --ctl-bg-hover: #f7f7f7;
+      --ctl-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.16), 0 0.5px 2px rgba(0, 0, 0, 0.12);
+      --switch-off: rgba(0, 0, 0, 0.1);
+      --field-bg: rgba(0, 0, 0, 0.05);
+      --menu-bg: linear-gradient(180deg, rgba(250, 250, 252, 0.99), rgba(242, 242, 246, 0.99));
+      --menu-border: rgba(0, 0, 0, 0.12);
+    }
+    .drag { -webkit-app-region: drag; }
+    .no-drag { -webkit-app-region: no-drag; }
+    button { font-family: inherit; }
+
+    .st-window {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      border-radius: 22px;
+      display: flex;
+      overflow: hidden;
+      background: var(--win-bg);
+      box-shadow: 0 0 0 1px var(--win-border), 0 8px 22px rgba(0, 0, 0, 0.38), 0 1px 4px rgba(0, 0, 0, 0.22);
+      animation: stOpen 0.26s var(--smooth);
+    }
+    body.theme-light .st-window { box-shadow: 0 0 0 0.5px var(--win-border), 0 8px 22px rgba(0, 0, 0, 0.18), 0 1px 4px rgba(0, 0, 0, 0.1); }
+    @keyframes stOpen {
+      from { opacity: 0; transform: scale(0.975); }
+      to { opacity: 1; transform: scale(1); }
+    }
+
+    /* ── 侧边栏（Tahoe：内嵌的浮动玻璃面板）── */
+    .st-sidebar {
+      width: 214px;
+      flex-shrink: 0;
+      margin: 8px 0 8px 8px;
+      border-radius: 15px;
+      background: var(--sb-bg);
+      border: 0.5px solid var(--sb-border);
+      box-shadow: var(--sb-highlight), var(--sb-shadow);
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+    }
+    .sb-top { height: 44px; flex-shrink: 0; display: flex; align-items: center; padding-left: 13px; }
+
+    /* 红绿灯 */
+    .tl-group { display: flex; gap: 8px; }
+    .tl {
+      width: 12px; height: 12px; border-radius: 50%; border: none; padding: 0; position: relative;
+      box-shadow: inset 0 0 0 0.5px rgba(0, 0, 0, 0.18);
+      display: flex; align-items: center; justify-content: center;
+    }
+    .tl svg { width: 8px; height: 8px; opacity: 0; stroke: rgba(0, 0, 0, 0.55); stroke-width: 1.3; stroke-linecap: round; fill: none; }
+    .tl.red { background: #ff5f57; }
+    .tl.yellow { background: #febc2e; }
+    .tl.green.disabled, body .tl.disabled { background: var(--label-3); box-shadow: none; }
+    .tl-group:hover .tl:not(.disabled) svg { opacity: 1; }
+    .tl:active:not(.disabled) { filter: brightness(0.82); }
+    body.blurred .tl { background: var(--label-3) !important; box-shadow: none; }
+    body.blurred .tl-group:hover .tl.red { background: #ff5f57 !important; }
+    body.blurred .tl-group:hover .tl.yellow { background: #febc2e !important; }
+
+    .sb-search {
+      margin: 0 10px 8px;
+      height: 28px;
+      border-radius: 9px;
+      background: var(--field-bg);
+      display: flex; align-items: center; gap: 5px;
+      padding: 0 8px;
+      box-shadow: inset 0 0 0 0.5px var(--sep);
+      transition: box-shadow 0.15s ease;
+    }
+    .sb-search:focus-within { box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 45%, transparent), inset 0 0 0 0.5px var(--accent); }
+    .sb-search svg { width: 13px; height: 13px; flex-shrink: 0; stroke: var(--label-2); fill: none; stroke-width: 1.6; stroke-linecap: round; }
+    .sb-search input {
+      flex: 1; min-width: 0; border: none; outline: none; background: transparent;
+      font: inherit; font-size: 13px; color: var(--label); user-select: text;
+    }
+    .sb-search input::placeholder { color: var(--label-2); }
+    .sb-clear { display: none; width: 14px; height: 14px; border-radius: 50%; border: none; background: var(--label-3); color: var(--win-bg); font-size: 10px; line-height: 14px; padding: 0; cursor: default; }
+    .sb-search.has-text .sb-clear { display: block; }
+
+    .sb-scroll { flex: 1; overflow-y: auto; padding: 0 10px 10px; min-height: 0; }
+    .sb-scroll::-webkit-scrollbar { width: 0; }
+    .sb-sec { margin-top: 10px; }
+    .sb-sec:first-child { margin-top: 0; }
+
+    .st-nav-item {
+      display: flex; align-items: center; gap: 8px;
+      height: 28px; padding: 0 8px 0 6px;
+      border-radius: 8px;
+      font-size: 13px; color: var(--label);
+      cursor: default;
+    }
+    .st-nav-item:hover { background: var(--hover); }
+    .st-nav-item.active { background: var(--accent); color: #fff; }
+    .st-nav-item.hidden { display: none; }
+    .nav-ico {
+      width: 20px; height: 20px; border-radius: 5.5px; flex-shrink: 0;
+      display: flex; align-items: center; justify-content: center;
+      background: linear-gradient(180deg, var(--c1), var(--c2));
+      box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.28), 0 0.5px 1px rgba(0, 0, 0, 0.25);
+    }
+    .nav-ico svg { width: 14px; height: 14px; }
+    .ico-gray { --c1: #a3a3a9; --c2: #7c7c83; }
+    .ico-black { --c1: #48484c; --c2: #1d1d1f; }
+    .ico-blue { --c1: #4aa3ff; --c2: #0a6cf0; }
+    .ico-purple { --c1: #b28cff; --c2: #7b4fe0; }
+    .ico-red { --c1: #ff6b6b; --c2: #e5383b; }
+    .ico-winblue { --c1: #3aa0ff; --c2: #0067c0; }
+    .nav-ext { width: 9px; height: 9px; flex-shrink: 0; stroke: var(--label-3); stroke-width: 1.5; fill: none; stroke-linecap: round; stroke-linejoin: round; }
+    .st-nav-item.active .nav-ext { stroke: rgba(255, 255, 255, 0.8); }
+    .nav-lbl { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .st-nav-badge {
+      display: none; min-width: 16px; height: 16px; border-radius: 8px; padding: 0 4.5px;
+      background: #ff3b30; color: #fff; font-size: 10.5px; font-weight: 600; line-height: 16px; text-align: center;
+    }
+    .st-nav-badge.show { display: inline-block; }
+
+    .sb-account { height: 46px; gap: 9px; margin-bottom: 2px; }
+    .sb-avatar {
+      width: 32px; height: 32px; border-radius: 50%; flex-shrink: 0;
+      /* 用应用图标（图标本身带圆角和透明边） */
+      border-radius: 0; object-fit: contain; transform: scale(1.12);
+    }
+    .sb-acc-name { font-size: 13px; font-weight: 600; line-height: 1.25; }
+    .sb-acc-sub { font-size: 11px; color: var(--label-2); line-height: 1.25; }
+    .st-nav-item.active .sb-acc-sub { color: rgba(255, 255, 255, 0.75); }
+    .sb-empty { display: none; padding: 18px 8px; text-align: center; font-size: 12px; color: var(--label-2); }
+    .sb-empty.show { display: block; }
+
+    /* ── 内容区 ── */
+    .st-main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: relative; }
+    .st-toolbar {
+      height: 52px; flex-shrink: 0;
+      display: flex; align-items: center; gap: 10px;
+      padding: 0 18px 0 14px;
+      position: relative; z-index: 2;
+      transition: box-shadow 0.2s ease;
+    }
+    .st-toolbar.scrolled { box-shadow: 0 0.5px 0 var(--sep), 0 6px 12px -8px rgba(0, 0, 0, 0.25); }
+    .tb-nav {
+      display: flex; height: 28px; border-radius: 14px; background: var(--ctl-bg); box-shadow: var(--ctl-shadow); overflow: hidden;
+    }
+    .tb-nav button {
+      width: 30px; height: 28px; border: none; background: transparent; display: flex; align-items: center; justify-content: center; padding: 0;
+    }
+    .tb-nav button svg { width: 12px; height: 12px; stroke: var(--label); stroke-width: 1.8; fill: none; stroke-linecap: round; stroke-linejoin: round; }
+    .tb-nav button:disabled svg { stroke: var(--label-3); }
+    .tb-nav button:not(:disabled):hover { background: var(--hover); }
+    .st-main-head { font-size: 15px; font-weight: 700; color: var(--label); letter-spacing: -0.1px; }
+
+    .st-body { flex: 1; overflow-y: auto; scrollbar-gutter: stable; padding: 4px 12px 22px 20px; min-height: 0; }
+    .st-body::-webkit-scrollbar { width: 8px; }
+    .st-body::-webkit-scrollbar-thumb { background: transparent; border-radius: 99px; border: 2px solid transparent; background-clip: padding-box; }
+    .st-body.scrolling::-webkit-scrollbar-thumb, .st-body:hover::-webkit-scrollbar-thumb:hover { background-color: var(--label-3); }
+    .st-pane { display: none; flex-direction: column; gap: 18px; }
+    .st-pane.active { display: flex; animation: paneIn 0.18s var(--smooth); }
+    @keyframes paneIn { from { opacity: 0; } to { opacity: 1; } }
+
+    .st-section { display: flex; flex-direction: column; gap: 7px; }
+    .st-section-title { font-size: 13px; font-weight: 700; color: var(--label); padding-left: 2px; }
+    .st-footnote { font-size: 11px; color: var(--label-2); padding: 0 4px; line-height: 1.45; }
+
+    .st-group {
+      border-radius: 12px;
+      background: var(--group-bg);
+      box-shadow: inset 0 0 0 0.5px var(--group-border);
+      overflow: hidden;
+    }
+    .st-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 16px;
+      min-height: 40px; padding: 8px 12px;
+      position: relative;
+    }
+    .st-row + .st-row::before {
+      content: ""; position: absolute; top: 0; left: 12px; right: 12px; height: 0.5px; background: var(--sep);
+    }
+    .st-row.tall { min-height: 52px; }
+    .st-row.link { cursor: default; }
+    .st-row.link:hover { background: var(--hover); }
+    .st-row-main { display: flex; align-items: center; gap: 10px; min-width: 0; }
+    .st-row-label { font-size: 13px; color: var(--label); line-height: 1.3; }
+    .st-row-desc { font-size: 11px; color: var(--label-2); margin-top: 2px; line-height: 1.38; }
+    .st-row-value { font-size: 13px; color: var(--label-2); text-align: right; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; user-select: text; }
+    .chev { width: 7px; height: 11px; stroke: var(--label-3); stroke-width: 1.8; fill: none; stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0; }
+    .row-ico { width: 22px; height: 22px; border-radius: 6px; }
+    .row-ico svg { width: 15px; height: 15px; }
+
+    /* 通用页顶部的标题卡 */
+    .pane-hero { display: flex; flex-direction: column; align-items: center; text-align: center; padding: 18px 28px 20px; gap: 6px; }
+    .pane-hero .hero-ico { width: 52px; height: 52px; border-radius: 13px; margin-bottom: 4px; }
+    .pane-hero .hero-ico svg { width: 34px; height: 34px; }
+    .pane-hero-title { font-size: 17px; font-weight: 700; }
+    .pane-hero-desc { font-size: 12px; color: var(--label-2); line-height: 1.45; max-width: 400px; }
+
+    /* macOS 开关（强调色，胶囊形滑块） */
+    .mac-switch {
+      width: 32px; height: 18px; border-radius: 9px; flex-shrink: 0;
+      background: var(--switch-off);
+      position: relative;
+      transition: background 0.2s ease;
+      box-shadow: inset 0 0 0 0.5px rgba(0, 0, 0, 0.12);
+    }
+    .mac-switch::after {
+      content: ""; position: absolute; top: 2px; left: 2px;
+      width: 19px; height: 14px; border-radius: 7px;
+      background: #fff;
+      box-shadow: 0 1px 2.5px rgba(0, 0, 0, 0.3), 0 0 0 0.5px rgba(0, 0, 0, 0.06);
+      transition: transform 0.24s var(--spring), width 0.12s ease;
+    }
+    .mac-switch:active::after { width: 22px; }
+    .mac-switch.on { background: var(--accent); }
+    .mac-switch.on::after { transform: translateX(9px); }
+    .mac-switch.on:active::after { transform: translateX(6px); }
+
+    /* macOS 按钮 */
+    .mac-btn {
+      height: 24px; padding: 0 13px; border-radius: 12px; border: none;
+      background: var(--ctl-bg); color: var(--label); box-shadow: var(--ctl-shadow);
+      font-size: 13px; white-space: nowrap; cursor: default;
+    }
+    .mac-btn:hover:not(:disabled) { background: var(--ctl-bg-hover); }
+    .mac-btn:active:not(:disabled) { filter: brightness(0.9); }
+    .mac-btn:disabled { color: var(--label-3); }
+    .mac-btn.primary { background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 88%, #fff), var(--accent)); color: #fff; box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.3), 0 0.5px 1.5px rgba(0, 0, 0, 0.3); }
+    .mac-btn.primary:disabled { opacity: 0.55; color: #fff; }
+
+    /* 弹出式按钮 + 菜单 */
+    .mac-popup {
+      height: 24px; border: none; border-radius: 7px; padding: 0 6px 0 9px;
+      background: transparent; color: var(--label); font-size: 13px;
+      display: inline-flex; align-items: center; gap: 6px; cursor: default; flex-shrink: 0;
+    }
+    .mac-popup:hover, .mac-popup.open { background: var(--hover); }
+    .mac-popup svg { width: 8px; height: 13px; stroke: var(--label-2); stroke-width: 1.6; fill: none; stroke-linecap: round; stroke-linejoin: round; }
+    .mac-menu {
+      position: absolute; z-index: 50; min-width: 150px;
+      padding: 5px; border-radius: 11px;
+      background: var(--menu-bg);
+      box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.16), 0 0 0 0.5px var(--menu-border), 0 10px 30px rgba(0, 0, 0, 0.35), 0 2px 6px rgba(0, 0, 0, 0.18);
+      animation: menuIn 0.12s ease-out;
+    }
+    @keyframes menuIn { from { opacity: 0; } to { opacity: 1; } }
+    .mac-menu.closing { opacity: 0; transition: opacity 0.18s ease; }
+    .mac-menu-item {
+      height: 24px; padding: 0 12px 0 6px; border-radius: 6px;
+      display: flex; align-items: center; gap: 4px;
+      font-size: 13px; color: var(--label); white-space: nowrap; cursor: default;
+    }
+    .mac-menu-item .chk { width: 14px; display: flex; justify-content: center; }
+    .mac-menu-item .chk svg { width: 10px; height: 10px; stroke: currentColor; stroke-width: 2; fill: none; stroke-linecap: round; stroke-linejoin: round; visibility: hidden; }
+    .mac-menu-item.checked .chk svg { visibility: visible; }
+    .mac-menu-item.hl { background: var(--accent); color: #fff; }
+
+    /* 外观缩略图选择 */
+    .appear-pick { display: flex; gap: 18px; }
+    .appear-opt { display: flex; flex-direction: column; align-items: center; gap: 6px; cursor: default; }
+    .appear-thumb {
+      width: 68px; height: 46px; border-radius: 7px; overflow: hidden; position: relative;
+      box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.25), 0 1px 3px rgba(0, 0, 0, 0.2);
+      outline: 3px solid transparent; outline-offset: 2px;
+      transition: outline-color 0.15s ease;
+    }
+    .appear-opt.sel .appear-thumb { outline-color: var(--accent); }
+    .appear-thumb .half { position: absolute; top: 0; bottom: 0; }
+    .appear-thumb .bar { position: absolute; left: 0; right: 0; top: 0; height: 6px; }
+    .appear-thumb .card { position: absolute; left: 10px; top: 12px; width: 34px; height: 26px; border-radius: 4px; }
+    .appear-thumb .card::before { content: ""; position: absolute; left: 4px; top: 4px; width: 12px; height: 3px; border-radius: 2px; background: var(--k, #0a84ff); }
+    .appear-thumb .dock { position: absolute; left: 22px; right: 22px; bottom: 3px; height: 5px; border-radius: 2px; }
+    .appear-lbl { font-size: 11px; color: var(--label-2); }
+    .appear-opt.sel .appear-lbl { color: var(--label); font-weight: 600; }
+
+    /* 软件更新 */
+    .upd-hero { display: flex; align-items: center; gap: 14px; padding: 16px 14px; }
+    .upd-icon { width: 46px; height: 46px; flex-shrink: 0; }
+    .upd-text { flex: 1; min-width: 0; }
+    .upd-ver { font-size: 13px; font-weight: 600; color: var(--label); }
+    .upd-status { font-size: 11.5px; color: var(--label-2); margin-top: 3px; display: flex; align-items: center; gap: 6px; line-height: 1.4; }
+    .upd-btns { display: flex; gap: 8px; flex-shrink: 0; }
+    .spinner { display: none; width: 12px; height: 12px; flex-shrink: 0; animation: spin 0.9s steps(12) infinite; }
+    .checking .spinner { display: inline-block; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    .upd-prog-wrap { height: 5px; margin-top: 8px; border-radius: 3px; background: var(--switch-off); overflow: hidden; display: none; }
+    .upd-prog-wrap.show { display: block; }
+    .upd-prog-fill { height: 100%; width: 0%; border-radius: 3px; background: var(--accent); transition: width 0.2s ease; }
+    .upd-notes { display: none; flex-direction: column; align-items: stretch; gap: 6px; padding: 12px 14px 14px; }
+    .upd-notes.show { display: flex; }
+    .upd-notes-head { font-size: 12px; font-weight: 600; color: var(--label); }
+    .upd-notes-text { font-size: 12px; line-height: 1.55; color: var(--label-2); white-space: pre-wrap; user-select: text; max-height: 140px; overflow-y: auto; }
+
+    /* 快捷键键帽 */
+    .keys { display: flex; gap: 3px; align-items: center; flex-shrink: 0; }
+    .keys kbd {
+      min-width: 20px; height: 20px; padding: 0 6px; border-radius: 5px;
+      font: inherit; font-size: 11.5px; line-height: 20px; text-align: center;
+      color: var(--label); background: var(--ctl-bg); box-shadow: var(--ctl-shadow);
+    }
+    .keys i { font-style: normal; font-size: 11px; color: var(--label-3); padding: 0 2px; }
+
+    /* 关于本机 */
+    .about-hero { display: flex; flex-direction: column; align-items: center; padding: 8px 0 4px; gap: 4px; }
+    .about-device { width: 150px; height: 108px; margin-bottom: 8px; }
+    .about-name { font-size: 22px; font-weight: 700; letter-spacing: -0.3px; text-align: center; user-select: text; }
+    .about-sub { font-size: 12px; color: var(--label-2); }
+  </style>
+</head>
+<body>
+  <!-- 共用的小图标 -->
+  <svg width="0" height="0" style="position:absolute">
+    <defs>
+      <symbol id="i-gear" viewBox="0 0 20 20"><circle cx="10" cy="10" r="6.1" fill="none" stroke="#fff" stroke-width="2.6" stroke-dasharray="2.45 2.34"/><circle cx="10" cy="10" r="3.7" fill="none" stroke="#fff" stroke-width="2.5"/></symbol>
+      <symbol id="i-appear" viewBox="0 0 20 20"><circle cx="10" cy="10" r="6" fill="none" stroke="#fff" stroke-width="1.6"/><path d="M10 4a6 6 0 0 1 0 12z" fill="#fff"/></symbol>
+      <symbol id="i-dock" viewBox="0 0 20 20"><rect x="3" y="4" width="14" height="11.5" rx="2.2" fill="none" stroke="#fff" stroke-width="1.5"/><rect x="6" y="11.6" width="8" height="2" rx="1" fill="#fff"/></symbol>
+      <symbol id="i-kbd" viewBox="0 0 20 20"><rect x="2.5" y="5.5" width="15" height="9" rx="1.8" fill="none" stroke="#fff" stroke-width="1.4"/><g fill="#fff"><rect x="5" y="8" width="1.6" height="1.4" rx=".3"/><rect x="7.6" y="8" width="1.6" height="1.4" rx=".3"/><rect x="10.2" y="8" width="1.6" height="1.4" rx=".3"/><rect x="12.8" y="8" width="1.6" height="1.4" rx=".3"/><rect x="6.5" y="10.8" width="7" height="1.4" rx=".5"/></g></symbol>
+      <symbol id="i-update" viewBox="0 0 20 20"><g fill="none" stroke="#fff" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M15.2 8.4A5.4 5.4 0 0 0 5.3 7"/><path d="M4.8 11.6a5.4 5.4 0 0 0 9.9 1.4"/><path d="M5 4.2v2.9h2.9"/><path d="M15 15.8v-2.9h-2.9"/></g></symbol>
+      <symbol id="i-pc" viewBox="0 0 20 20"><rect x="3" y="4" width="14" height="9.5" rx="1.6" fill="none" stroke="#fff" stroke-width="1.5"/><path d="M8 16.2h4M10 13.6v2.6" stroke="#fff" stroke-width="1.5" stroke-linecap="round"/></symbol>
+      <symbol id="i-widgets" viewBox="0 0 20 20"><g fill="#fff"><rect x="3.5" y="3.5" width="5.6" height="5.6" rx="1.6"/><rect x="10.9" y="3.5" width="5.6" height="5.6" rx="1.6"/><rect x="3.5" y="10.9" width="13" height="5.6" rx="1.6"/></g></symbol>
+      <symbol id="i-win" viewBox="0 0 20 20"><g fill="#fff"><rect x="4" y="4" width="5.6" height="5.6" rx=".6"/><rect x="10.4" y="4" width="5.6" height="5.6" rx=".6"/><rect x="4" y="10.4" width="5.6" height="5.6" rx=".6"/><rect x="10.4" y="10.4" width="5.6" height="5.6" rx=".6"/></g></symbol>
+      <symbol id="i-bell" viewBox="0 0 20 20"><path d="M10 3.2a4.6 4.6 0 0 0-4.6 4.6v2.9L4 13.3h12l-1.4-2.6V7.8A4.6 4.6 0 0 0 10 3.2z" fill="#fff"/><path d="M8.2 14.7a1.9 1.9 0 0 0 3.6 0z" fill="#fff"/></symbol>
+      <symbol id="i-power" viewBox="0 0 20 20"><g fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round"><path d="M10 3.6v6"/><path d="M6.4 6.1a5.4 5.4 0 1 0 7.2 0"/></g></symbol>
+      <symbol id="i-ext" viewBox="0 0 10 10"><path d="M3.5 2h4.5v4.5M8 2L2.5 7.5"/></symbol>
+      <symbol id="i-chev" viewBox="0 0 7 11"><path d="M1.5 1.5l4 4-4 4"/></symbol>
+      <symbol id="i-check" viewBox="0 0 10 10"><path d="M1.5 5.4l2.4 2.4L8.6 2.4"/></symbol>
+      <symbol id="i-updown" viewBox="0 0 8 13"><path d="M1.5 4.8L4 2.3l2.5 2.5M1.5 8.2L4 10.7l2.5-2.5"/></symbol>
+      <symbol id="i-spinner" viewBox="0 0 24 24"><g stroke-width="2.6" stroke-linecap="round" stroke="currentColor"><line x1="12" y1="2.5" x2="12" y2="7" opacity="1"/><line x1="12" y1="2.5" x2="12" y2="7" opacity=".92" transform="rotate(30 12 12)"/><line x1="12" y1="2.5" x2="12" y2="7" opacity=".84" transform="rotate(60 12 12)"/><line x1="12" y1="2.5" x2="12" y2="7" opacity=".76" transform="rotate(90 12 12)"/><line x1="12" y1="2.5" x2="12" y2="7" opacity=".68" transform="rotate(120 12 12)"/><line x1="12" y1="2.5" x2="12" y2="7" opacity=".6" transform="rotate(150 12 12)"/><line x1="12" y1="2.5" x2="12" y2="7" opacity=".52" transform="rotate(180 12 12)"/><line x1="12" y1="2.5" x2="12" y2="7" opacity=".44" transform="rotate(210 12 12)"/><line x1="12" y1="2.5" x2="12" y2="7" opacity=".36" transform="rotate(240 12 12)"/><line x1="12" y1="2.5" x2="12" y2="7" opacity=".28" transform="rotate(270 12 12)"/><line x1="12" y1="2.5" x2="12" y2="7" opacity=".2" transform="rotate(300 12 12)"/><line x1="12" y1="2.5" x2="12" y2="7" opacity=".12" transform="rotate(330 12 12)"/></g></symbol>
+    </defs>
+  </svg>
+
+  <div id="st-window" class="st-window">
+    <aside class="st-sidebar">
+      <div class="sb-top drag">
+        <div class="tl-group no-drag">
+          <button id="st-close" class="tl red" title="关闭"><svg viewBox="0 0 8 8"><path d="M1.6 1.6l4.8 4.8M6.4 1.6L1.6 6.4"/></svg></button>
+          <button id="st-min" class="tl yellow" title="最小化"><svg viewBox="0 0 8 8"><path d="M1.3 4h5.4"/></svg></button>
+          <button class="tl green disabled" tabindex="-1"><svg viewBox="0 0 8 8"></svg></button>
+        </div>
+      </div>
+      <label class="sb-search" id="sb-search">
+        <svg viewBox="0 0 14 14"><circle cx="6" cy="6" r="4.3"/><path d="M9.2 9.2l3.3 3.3"/></svg>
+        <input id="st-search" type="text" placeholder="搜索" spellcheck="false" autocomplete="off" />
+        <button id="st-search-clear" class="sb-clear" tabindex="-1">✕</button>
+      </label>
+      <div class="sb-scroll">
+        <div class="sb-sec">
+          <div class="st-nav-item sb-account" data-pane="about" data-search="MacGlass 关于本机 版本 设备 内存 处理器">
+            <img class="sb-avatar" src="assets/app-icon.png" alt="" draggable="false">
+            <div class="nav-lbl">
+              <div class="sb-acc-name">MacGlass</div>
+              <div id="st-ver-side" class="sb-acc-sub">v2.0.0</div>
+            </div>
+          </div>
+        </div>
+        <div class="sb-sec">
+          <div class="st-nav-item" data-pane="update">
+            <span class="nav-ico ico-gray"><svg><use href="#i-update"/></svg></span>
+            <span class="nav-lbl">软件更新</span>
+            <span id="nav-upd-badge" class="st-nav-badge">1</span>
+          </div>
+        </div>
+        <div class="sb-sec">
+          <div class="st-nav-item" data-pane="general">
+            <span class="nav-ico ico-gray"><svg><use href="#i-gear"/></svg></span>
+            <span class="nav-lbl">通用</span>
+          </div>
+          <div class="st-nav-item" data-pane="appearance">
+            <span class="nav-ico ico-black"><svg><use href="#i-appear"/></svg></span>
+            <span class="nav-lbl">外观</span>
+          </div>
+          <div class="st-nav-item" data-pane="desktop">
+            <span class="nav-ico ico-black"><svg><use href="#i-dock"/></svg></span>
+            <span class="nav-lbl">桌面与程序坞</span>
+          </div>
+          <div class="st-nav-item" data-pane="notif" data-search="通知 横幅 通知中心 勿扰 专注 弹窗 Windows 通知">
+            <span class="nav-ico ico-red"><svg><use href="#i-bell"/></svg></span>
+            <span class="nav-lbl">通知</span>
+          </div>
+        </div>
+        <div class="sb-sec">
+          <div class="st-nav-item" data-pane="shortcuts">
+            <span class="nav-ico ico-gray"><svg><use href="#i-kbd"/></svg></span>
+            <span class="nav-lbl">键盘快捷键</span>
+          </div>
+          <div class="st-nav-item" data-pane="about">
+            <span class="nav-ico ico-blue"><svg><use href="#i-pc"/></svg></span>
+            <span class="nav-lbl">关于本机</span>
+          </div>
+        </div>
+        <div class="sb-sec">
+          <div class="st-nav-item" id="nav-win-settings" data-action="ms-settings" data-search="Windows 设置 系统 控制面板 显示 网络 蓝牙 声音" title="打开 Windows 设置">
+            <span class="nav-ico ico-winblue"><svg><use href="#i-win"/></svg></span>
+            <span class="nav-lbl">Windows 设置</span>
+            <svg class="nav-ext"><use href="#i-ext"/></svg>
+          </div>
+        </div>
+        <div id="sb-empty" class="sb-empty">无结果</div>
+      </div>
+    </aside>
+
+    <main class="st-main">
+      <div id="st-toolbar" class="st-toolbar drag">
+        <div class="tb-nav no-drag">
+          <button id="nav-back" title="返回" disabled><svg viewBox="0 0 12 12"><path d="M7.8 1.8L3.6 6l4.2 4.2"/></svg></button>
+          <button id="nav-fwd" title="前进" disabled><svg viewBox="0 0 12 12"><path d="M4.2 1.8L8.4 6l-4.2 4.2"/></svg></button>
+        </div>
+        <div id="st-main-title" class="st-main-head">软件更新</div>
+      </div>
+      <div id="st-body" class="st-body">
+
+        <!-- 软件更新 -->
+        <div id="pane-update" class="st-pane active">
+          <div class="st-group">
+            <div class="st-row">
+              <div>
+                <div class="st-row-label">自动检查更新</div>
+                <div class="st-row-desc">每次打开 MacGlass 时检查有没有新版本，有的话在右上角提醒你</div>
+              </div>
+              <div id="sw-auto-check" class="mac-switch"></div>
+            </div>
+          </div>
+
+          <div class="st-group">
+            <div id="upd-hero" class="upd-hero">
+              <svg class="upd-icon" viewBox="0 0 46 46">
+                <defs>
+                  <linearGradient id="ug" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#b7b7bd"/><stop offset="1" stop-color="#6e6e75"/></linearGradient>
+                  <linearGradient id="ug2" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#5b5b61"/><stop offset="1" stop-color="#2f2f34"/></linearGradient>
+                </defs>
+                <rect x="1" y="1" width="44" height="44" rx="11" fill="url(#ug)"/>
+                <circle cx="23" cy="23" r="14" fill="none" stroke="url(#ug2)" stroke-width="5.5" stroke-dasharray="4.1 3.23"/>
+                <circle cx="23" cy="23" r="10.3" fill="url(#ug2)"/>
+                <circle cx="23" cy="23" r="4.6" fill="#d4d4d9"/>
+                <rect x="1.5" y="1.5" width="43" height="43" rx="10.5" fill="none" stroke="rgba(255,255,255,0.35)"/>
+              </svg>
+              <div class="upd-text">
+                <div id="upd-ver-title" class="upd-ver">MacGlass</div>
+                <div class="upd-status"><svg class="spinner"><use href="#i-spinner"/></svg><span id="upd-status-text">点「检查更新」看看有没有新版本</span></div>
+                <div id="upd-prog-wrap" class="upd-prog-wrap"><div id="upd-prog-fill" class="upd-prog-fill"></div></div>
+              </div>
+              <div class="upd-btns">
+                <button id="btn-check-upd" class="mac-btn">检查更新</button>
+                <button id="btn-apply-upd" class="mac-btn primary" style="display:none;">立即更新</button>
+              </div>
+            </div>
+            <div id="upd-notes" class="st-row upd-notes">
+              <div class="upd-notes-head">更新内容</div>
+              <div id="upd-notes-text" class="upd-notes-text"></div>
+            </div>
+          </div>
+          <div id="upd-last-check" class="st-footnote"></div>
+        </div>
+
+        <!-- 通用 -->
+        <div id="pane-general" class="st-pane">
+          <div class="st-group">
+            <div class="pane-hero">
+              <span class="nav-ico ico-gray hero-ico"><svg><use href="#i-gear"/></svg></span>
+              <div class="pane-hero-title">通用</div>
+              <div class="pane-hero-desc">管理 MacGlass 的整体设置：任务栏、开机启动、快速查看和更新。</div>
+            </div>
+          </div>
+          <div class="st-group">
+            <div class="st-row link" data-goto="about">
+              <div class="st-row-main"><span class="nav-ico ico-blue row-ico"><svg><use href="#i-pc"/></svg></span><span class="st-row-label">关于本机</span></div>
+              <svg class="chev"><use href="#i-chev"/></svg>
+            </div>
+            <div class="st-row link" data-goto="update">
+              <div class="st-row-main"><span class="nav-ico ico-gray row-ico"><svg><use href="#i-update"/></svg></span><span class="st-row-label">软件更新</span></div>
+              <svg class="chev"><use href="#i-chev"/></svg>
+            </div>
+            <div class="st-row link" data-goto="shortcuts">
+              <div class="st-row-main"><span class="nav-ico ico-gray row-ico"><svg><use href="#i-kbd"/></svg></span><span class="st-row-label">键盘快捷键</span></div>
+              <svg class="chev"><use href="#i-chev"/></svg>
+            </div>
+          </div>
+          <div class="st-group">
+            <div class="st-row">
+              <div>
+                <div class="st-row-label">隐藏 Windows 任务栏</div>
+                <div class="st-row-desc">用 MacGlass 的菜单栏和程序坞代替，退出时自动恢复</div>
+              </div>
+              <div id="sw-taskbar" class="mac-switch"></div>
+            </div>
+            <div class="st-row">
+              <div>
+                <div class="st-row-label">登录时打开 MacGlass</div>
+                <div class="st-row-desc">登录 Windows 后自动启动 MacGlass 桌面</div>
+              </div>
+              <div id="sw-autostart" class="mac-switch"></div>
+            </div>
+          </div>
+          <div class="st-group">
+            <div class="st-row">
+              <div>
+                <div class="st-row-label">按空格键快速查看（Quick Look）</div>
+                <div class="st-row-desc">在桌面和资源管理器里选中文件按空格预览；同时负责接住窗口自己的「—」最小化，播放所选的最小化动画</div>
+              </div>
+              <div id="sw-ql" class="mac-switch"></div>
+            </div>
+            <div class="st-row">
+              <div>
+                <div class="st-row-label">最大化的窗口铺满整个屏幕</div>
+                <div class="st-row-desc">和 macOS 全屏一样：菜单栏自动隐藏，鼠标碰到屏幕最上沿才滑下来。关掉则菜单栏一直占着最上面一条，最大化的窗口停在它下面</div>
+              </div>
+              <div id="sw-maxcover" class="mac-switch"></div>
+            </div>
+            <div class="st-row">
+              <div>
+                <div class="st-row-label">单击墙纸以显示桌面</div>
+                <div class="st-row-desc">和 macOS 一样：单击桌面空白处，所有窗口让开露出桌面；再单击一次回来</div>
+              </div>
+              <div id="sw-wallreveal" class="mac-switch"></div>
+            </div>
+            <div class="st-row">
+              <div>
+                <div class="st-row-label">桌面右键用 Mac 样式菜单</div>
+                <div class="st-row-desc">右键桌面空白处弹出访达那样的菜单（新建文件夹、整理、整理方式…）；按住 Shift 右键或选「更多选项…」是 Windows 原来的菜单</div>
+              </div>
+              <div id="sw-deskmenu" class="mac-switch"></div>
+            </div>
+            <div class="st-row">
+              <div>
+                <div class="st-row-label">记录剪贴板历史</div>
+                <div class="st-row-desc">在聚焦搜索里查看最近复制过的内容（密码类内容不会记录）</div>
+              </div>
+              <div id="sw-clip" class="mac-switch"></div>
+            </div>
+            <div class="st-row">
+              <div>
+                <div class="st-row-label">菜单栏图标显示原色</div>
+                <div class="st-row-desc">默认像 macOS 一样把菜单栏右侧的应用图标画成和文字同色的单色图标；打开后保留应用图标原来的颜色</div>
+              </div>
+              <div id="sw-traycolor" class="mac-switch"></div>
+            </div>
+          </div>
+          <div class="st-group">
+            <div class="st-row">
+              <div>
+                <div class="st-row-label">退出 MacGlass</div>
+                <div class="st-row-desc">关掉菜单栏、程序坞和所有面板，恢复 Windows 任务栏</div>
+              </div>
+              <button id="btn-quit" class="mac-btn">退出 MacGlass…</button>
+            </div>
+            <div class="st-row">
+              <div>
+                <div class="st-row-label">诊断信息</div>
+                <div id="diag-desc" class="st-row-desc">遇到问题时发给开发者：应用清单和图标读取结果、程序坞和菜单栏的事件记录、显示器设置，以及发送时连拍的几张屏幕最上面和最下面那一条（菜单栏和程序坞）。不含文件内容，也不截屏幕中间。</div>
+              </div>
+              <button id="btn-diag" class="mac-btn">发送诊断信息</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- 外观 -->
+        <div id="pane-appearance" class="st-pane">
+          <div class="st-group">
+            <div class="st-row tall" style="padding-top:14px;padding-bottom:14px;align-items:flex-start;">
+              <div class="st-row-label" style="padding-top:2px;">外观</div>
+              <div id="appear-pick" class="appear-pick">
+                <div class="appear-opt" data-mode="auto">
+                  <div class="appear-thumb">
+                    <div class="half" style="left:0;width:50%;background:linear-gradient(160deg,#c9d8f5,#e9c9e4);"></div>
+                    <div class="half" style="right:0;width:50%;background:linear-gradient(160deg,#1f2a4a,#3a2346);"></div>
+                    <div class="bar" style="background:linear-gradient(90deg,rgba(255,255,255,.7) 50%,rgba(30,30,34,.7) 50%);"></div>
+                    <div class="card" style="background:linear-gradient(90deg,#fff 50%,#2c2c30 50%);"></div>
+                    <div class="dock" style="background:linear-gradient(90deg,rgba(255,255,255,.75) 50%,rgba(40,40,44,.75) 50%);"></div>
+                  </div>
+                  <div class="appear-lbl">自动</div>
+                </div>
+                <div class="appear-opt" data-mode="light">
+                  <div class="appear-thumb">
+                    <div class="half" style="left:0;right:0;background:linear-gradient(160deg,#c9d8f5,#e9c9e4);"></div>
+                    <div class="bar" style="background:rgba(255,255,255,.7);"></div>
+                    <div class="card" style="background:#fff;"></div>
+                    <div class="dock" style="background:rgba(255,255,255,.75);"></div>
+                  </div>
+                  <div class="appear-lbl">浅色</div>
+                </div>
+                <div class="appear-opt" data-mode="dark">
+                  <div class="appear-thumb">
+                    <div class="half" style="left:0;right:0;background:linear-gradient(160deg,#1f2a4a,#3a2346);"></div>
+                    <div class="bar" style="background:rgba(30,30,34,.7);"></div>
+                    <div class="card" style="background:#2c2c30;"></div>
+                    <div class="dock" style="background:rgba(40,40,44,.75);"></div>
+                  </div>
+                  <div class="appear-lbl">深色</div>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="st-footnote">「自动」会跟随 Windows 的浅色 / 深色模式切换。菜单栏、程序坞、控制中心和所有面板都会一起变。</div>
+        </div>
+
+        <!-- 桌面与程序坞 -->
+        <div id="pane-desktop" class="st-pane">
+          <div class="st-section">
+            <div class="st-section-title">程序坞</div>
+            <div class="st-group">
+              <div class="st-row">
+                <div class="st-row-label">放大</div>
+                <div id="sw-mag" class="mac-switch"></div>
+              </div>
+              <div class="st-row">
+                <div class="st-row-label">最小化窗口时使用</div>
+                <button id="pop-minfx" class="mac-popup"><span class="pop-text">神奇效果</span><svg><use href="#i-updown"/></svg></button>
+              </div>
+              <div class="st-row">
+                <div>
+                  <div class="st-row-label">自动隐藏和显示程序坞</div>
+                  <div class="st-row-desc">窗口最大化时程序坞自动收起，鼠标移到屏幕底部滑出</div>
+                </div>
+                <div id="sw-autohide" class="mac-switch"></div>
+              </div>
+              <div class="st-row">
+                <div>
+                  <div class="st-row-label">全屏时自动隐藏菜单栏和程序坞</div>
+                  <div class="st-row-desc">看视频、玩游戏等真正全屏时让出整个屏幕</div>
+                </div>
+                <div id="sw-fsauto" class="mac-switch"></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="st-section">
+            <div class="st-section-title">桌面和台前调度</div>
+            <div class="st-group">
+              <div class="st-row">
+                <div>
+                  <div class="st-row-label">显示小组件</div>
+                  <div class="st-row-desc">和 macOS 一样把小组件放在桌面上：可以拖到任意位置，右键改大小或移除；应用窗口在前面时小组件变成单色</div>
+                </div>
+                <div id="sw-widgets" class="mac-switch"></div>
+              </div>
+              <div class="st-row">
+                <div>
+                  <div class="st-row-label">桌面小组件</div>
+                  <div class="st-row-desc">添加时钟、世界时钟、日历、提醒事项、备忘录、正在播放、电池与系统</div>
+                </div>
+                <button id="btn-edit-widgets" class="mac-btn">编辑小组件…</button>
+              </div>
+              <div class="st-row">
+                <div>
+                  <div class="st-row-label">台前调度</div>
+                  <div class="st-row-desc">把其他窗口排在屏幕左侧，点一下切换过去</div>
+                </div>
+                <div id="sw-stage" class="mac-switch"></div>
+              </div>
+              <div class="st-row">
+                <div>
+                  <div class="st-row-label">为窗口添加红绿灯按钮</div>
+                  <div class="st-row-desc">在当前窗口左上角显示关闭、最小化、缩放按钮；悬停绿灯可以分屏</div>
+                </div>
+                <div id="sw-tl" class="mac-switch"></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="st-section">
+            <div class="st-section-title">触发角</div>
+            <div class="st-group">
+              <div class="st-row">
+                <div>
+                  <div class="st-row-label">启用触发角</div>
+                  <div class="st-row-desc">左上：调度中心 · 右上：通知中心 · 左下：启动台 · 右下：桌面</div>
+                </div>
+                <div id="sw-hc" class="mac-switch"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 通知 -->
+        <div id="pane-notif" class="st-pane">
+          <div class="st-group">
+            <div class="pane-hero">
+              <span class="nav-ico ico-red hero-ico"><svg><use href="#i-bell"/></svg></span>
+              <div class="pane-hero-title">通知</div>
+              <div class="pane-hero-desc">Windows 应用发来的通知像 macOS 一样从右上角弹出横幅，之后留在通知中心（点菜单栏的时间打开）。</div>
+            </div>
+          </div>
+          <div class="st-group">
+            <div class="st-row">
+              <div>
+                <div class="st-row-label">用 Mac 样式显示通知（隐藏 Windows 自带的弹窗）</div>
+                <div class="st-row-desc">Windows 右下角的弹窗不再出现，改在右上角显示；退出 MacGlass 后恢复原样</div>
+              </div>
+              <div id="sw-macnotif" class="mac-switch"></div>
+            </div>
+            <div class="st-row">
+              <div>
+                <div class="st-row-label">勿扰模式</div>
+                <div class="st-row-desc">不弹横幅，通知只进通知中心。全屏看视频、玩游戏时也不会弹（和 macOS 一样）</div>
+              </div>
+              <div id="sw-dnd" class="mac-switch"></div>
+            </div>
+          </div>
+          <div class="st-group">
+            <div class="st-row">
+              <div>
+                <div class="st-row-label">各个应用的通知</div>
+                <div class="st-row-desc">哪些应用可以发通知，在 Windows 的通知设置里管理</div>
+              </div>
+              <button id="btn-win-notif" class="mac-btn">打开 Windows 通知设置…</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- 键盘快捷键 -->
+        <div id="pane-shortcuts" class="st-pane">
+          <div class="st-group">
+            <div class="st-row">
+              <div>
+                <div class="st-row-label">Mac 键位（Alt 当 ⌘ 用）</div>
+                <div class="st-row-desc">Alt+C/V/X/Z/A/S/F/T/W/N 等按 Mac 的 ⌘ 用；Alt+Q 退出应用、Alt+H 隐藏、Alt+M 最小化、⌃↑ 调度中心。被其他软件占用的 Alt 组合键（比如微信的 Alt+A 截图）不受影响。</div>
+              </div>
+              <div id="sw-mackbd" class="mac-switch"></div>
+            </div>
+          </div>
+          <div class="st-group">
+            <div class="st-row"><span class="st-row-label">聚焦搜索（支持拼音首字母）</span><span class="keys"><kbd>Alt</kbd><kbd>Space</kbd></span></div>
+            <div class="st-row"><span class="st-row-label">启动台</span><span class="keys"><kbd>F4</kbd><i>或</i><kbd>Alt</kbd><kbd>L</kbd></span></div>
+            <div class="st-row"><span class="st-row-label">调度中心</span><span class="keys"><kbd>F3</kbd><i>或</i><kbd>Ctrl</kbd><kbd>Alt</kbd><kbd>↑</kbd></span></div>
+            <div class="st-row"><span class="st-row-label">应用切换器（Q 退出 · H 隐藏）</span><span class="keys"><kbd>Alt</kbd><kbd>~</kbd></span></div>
+            <div class="st-row"><span class="st-row-label">强制退出应用程序</span><span class="keys"><kbd>Ctrl</kbd><kbd>Alt</kbd><kbd>Esc</kbd></span></div>
+          </div>
+          <div class="st-group">
+            <div class="st-row"><span class="st-row-label">窗口移到左半边 / 右半边</span><span class="keys"><kbd>Ctrl</kbd><kbd>Alt</kbd><kbd>←</kbd><i>/</i><kbd>→</kbd></span></div>
+            <div class="st-row"><span class="st-row-label">窗口居中</span><span class="keys"><kbd>Ctrl</kbd><kbd>Alt</kbd><kbd>↵</kbd></span></div>
+          </div>
+          <div class="st-group">
+            <div class="st-row"><span class="st-row-label">展开 / 收起灵动岛</span><span class="keys"><kbd>Alt</kbd><kbd>I</kbd></span></div>
+            <div class="st-row"><span class="st-row-label">控制中心</span><span class="keys"><kbd>Ctrl</kbd><kbd>Alt</kbd><kbd>C</kbd></span></div>
+            <div class="st-row"><span class="st-row-label">通知中心</span><span class="keys"><kbd>Ctrl</kbd><kbd>Alt</kbd><kbd>N</kbd></span></div>
+            <div class="st-row"><span class="st-row-label">快速查看选中的文件</span><span class="keys"><kbd>Space</kbd></span></div>
+          </div>
+        </div>
+
+        <!-- 关于本机 -->
+        <div id="pane-about" class="st-pane">
+          <div class="about-hero">
+            <svg class="about-device" viewBox="0 0 150 108">
+              <defs>
+                <linearGradient id="ab-wall" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#3b6cff"/><stop offset=".55" stop-color="#9a5cff"/><stop offset="1" stop-color="#ff7a9a"/></linearGradient>
+                <linearGradient id="ab-frame" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#d9d9de"/><stop offset="1" stop-color="#a9a9b0"/></linearGradient>
+              </defs>
+              <rect x="8" y="2" width="134" height="86" rx="7" fill="#1b1b1d" stroke="#6b6b70" stroke-width="1"/>
+              <rect x="12" y="6" width="126" height="76" rx="3.5" fill="url(#ab-wall)"/>
+              <rect x="12" y="6" width="126" height="5" fill="rgba(255,255,255,.35)"/>
+              <rect x="56" y="74" width="38" height="5" rx="2.5" fill="rgba(255,255,255,.45)"/>
+              <path d="M62 88h26l3 14H59z" fill="url(#ab-frame)"/>
+              <rect x="48" y="101" width="54" height="4" rx="2" fill="#bdbdc3"/>
+            </svg>
+            <div id="st-about-title" class="about-name">Windows PC</div>
+            <div id="st-about-sub" class="about-sub">MacGlass</div>
+          </div>
+          <div class="st-group" id="st-about-box">
+            <div class="st-row"><span class="st-row-label">名称</span><span id="st-about-name" class="st-row-value">--</span></div>
+            <div class="st-row"><span class="st-row-label">处理器</span><span id="st-about-hw" class="st-row-value">加载中…</span></div>
+            <div class="st-row"><span class="st-row-label">内存</span><span id="st-about-ram" class="st-row-value">--</span></div>
+            <div class="st-row"><span class="st-row-label">显示器</span><span id="st-about-res" class="st-row-value">--</span></div>
+          </div>
+          <div class="st-group">
+            <div class="st-row"><span class="st-row-label">系统</span><span id="st-about-os" class="st-row-value">Windows</span></div>
+            <div class="st-row"><span class="st-row-label">MacGlass</span><span id="st-about-ver" class="st-row-value">v2.0.0</span></div>
+            <div class="st-row"><span class="st-row-label">作者</span><span class="st-row-value">阿宁Neo</span></div>
+            <div class="st-row"><span class="st-row-label">许可证</span><span class="st-row-value">GPL-3.0（附加条款见 LICENSE）</span></div>
+            <div class="st-row link" data-goto="update"><span class="st-row-label">软件更新</span><svg class="chev"><use href="#i-chev"/></svg></div>
+          </div>
+        </div>
+
+      </div>
+    </main>
+  </div>
+  <script src="./settings.js"></script>
+</body>
+</html>

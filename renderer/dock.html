@@ -1,0 +1,622 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title></title>
+  <link rel="stylesheet" href="./styles/liquid-glass.css" />
+  <style>
+    /*
+     * 尺寸全部按格子边长 --t 推算（照 macOS 27 Dock 实测比例）：
+     *   格子 T（相邻图标中心距）、图标可见方块 0.8T、玻璃板高 1.26T、圆角 0.35T、
+     *   分隔条占 0.46T 宽 / 线高 0.91T、运行点 ≈0.085T、板子离屏幕底 0.12T。
+     * --t 由 dock.js 按 settings.dockScale 写进来。
+     */
+    :root {
+      --t: 56px;
+      --pad-y: calc(var(--t) * 0.13);
+      --pad-x: calc(var(--t) * 0.09);
+      --float: calc(var(--t) * 0.12);
+      --dock-tint: rgba(28, 28, 32, 0.40);
+      --dock-edge: rgba(255, 255, 255, 0.10);
+      --dock-spec-top: rgba(255, 255, 255, 0.26);
+      --dock-spec-bottom: rgba(255, 255, 255, 0.14);
+      --dock-outline: rgba(0, 0, 0, 0.45);
+      --dock-dot: rgba(255, 255, 255, 0.82);
+      --dock-sep: rgba(255, 255, 255, 0.30);
+      --menu-bg: rgba(40, 40, 44, 0.94);
+      --menu-edge: rgba(255, 255, 255, 0.14);
+      --menu-text: rgba(255, 255, 255, 0.92);
+      --menu-dim: rgba(255, 255, 255, 0.34);
+      --menu-sep: rgba(255, 255, 255, 0.12);
+      --menu-hi: #0a64d8;
+      --tip-bg: rgba(34, 34, 38, 0.90);
+      --tip-text: rgba(255, 255, 255, 0.94);
+      --tip-edge: rgba(255, 255, 255, 0.16);
+      --jail-bg: linear-gradient(180deg, #ffffff 0%, #f1f1f3 100%);
+      --cell-bg: rgba(255, 255, 255, 0.07);
+      --cell-hi: rgba(255, 255, 255, 0.14);
+    }
+    /* 浅色：Windows 模糊不到桌面，壁纸深的时候白色太淡会变成一块灰板、黑色运行点也看不见，
+       所以底色比 macOS 实测更白一些，靠白色描边 + 顶部高光撑出玻璃感 */
+    body.theme-light {
+      --dock-tint: rgba(250, 250, 252, 0.52);
+      --dock-edge: rgba(255, 255, 255, 0.55);
+      --dock-spec-top: rgba(255, 255, 255, 0.55);
+      --dock-spec-bottom: rgba(255, 255, 255, 0.40);
+      --dock-outline: rgba(0, 0, 0, 0.16);
+      --dock-dot: rgba(0, 0, 0, 0.78);
+      --dock-sep: rgba(0, 0, 0, 0.32);
+      --menu-bg: rgba(246, 246, 248, 0.95);
+      --menu-edge: rgba(0, 0, 0, 0.10);
+      --menu-text: rgba(0, 0, 0, 0.86);
+      --menu-dim: rgba(0, 0, 0, 0.30);
+      --menu-sep: rgba(0, 0, 0, 0.10);
+      --tip-bg: rgba(246, 246, 248, 0.94);
+      --tip-text: rgba(0, 0, 0, 0.86);
+      --tip-edge: rgba(0, 0, 0, 0.10);
+      --cell-bg: rgba(0, 0, 0, 0.04);
+      --cell-hi: rgba(0, 0, 0, 0.08);
+    }
+
+    body {
+      display: flex;
+      align-items: flex-end;
+      justify-content: center;
+      padding-bottom: var(--float);
+      pointer-events: none;
+    }
+
+    /* 板子本身只负责静止时的排布；玻璃画在 #dock-slab 上，放大时由 JS 左右撑开 */
+    #dock-shell {
+      pointer-events: auto;
+      position: relative;
+      display: flex;
+      align-items: flex-end;
+      height: calc(var(--t) + var(--pad-y) * 2);
+      padding: var(--pad-y) var(--pad-x);
+      transition: transform 0.36s cubic-bezier(0.16, 0.84, 0.3, 1);
+    }
+    /* 启动：先在屏幕下面，图标都画好了再滑上来；退出时滑下去 */
+    body.booting #dock-shell, body.exiting #dock-shell { transform: translate3d(0, calc(100% + var(--float) + 24px), 0) !important; transition: none !important; }
+    body.boot-in #dock-shell { transition: transform 0.55s cubic-bezier(0.25, 0.75, 0.35, 1) !important; }
+    body.exiting #dock-shell { transition: transform 0.34s cubic-bezier(0.55, 0, 0.85, 0.4) !important; }
+    /* 自动隐藏：和 macOS 一样整块滑出屏幕（不淡出、不缩放），收起用 ease-in */
+    #dock-shell.auto-hidden {
+      transform: translate3d(0, calc(100% + var(--float) + 24px), 0);
+      transition: transform 0.4s cubic-bezier(0.5, 0, 0.84, 0.36);
+      pointer-events: none;
+    }
+
+    #dock-slab {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      left: 0;
+      right: 0;
+      border-radius: calc(var(--t) * 0.35);
+      background:
+        linear-gradient(180deg, rgba(255, 255, 255, 0.07) 0%, rgba(255, 255, 255, 0) 38%, rgba(255, 255, 255, 0) 70%, rgba(255, 255, 255, 0.04) 100%),
+        var(--dock-tint);
+      border: 1px solid var(--dock-edge);
+      box-shadow:
+        inset 0 1px 0 var(--dock-spec-top),
+        inset 0 -1px 0 var(--dock-spec-bottom),
+        inset 0 0 calc(var(--t) * 0.12) rgba(255, 255, 255, 0.05),
+        0 0 0 0.5px var(--dock-outline),
+        0 calc(var(--t) * 0.14) calc(var(--t) * 0.5) rgba(0, 0, 0, 0.20);
+      pointer-events: none;
+    }
+
+    /* Invisible bottom edge trigger strip for smart auto-hide */
+    #dock-edge-trigger {
+      position: fixed;
+      left: 15%;
+      right: 15%;
+      bottom: 0;
+      height: 6px;
+      pointer-events: auto;
+      z-index: 40;
+    }
+
+    /* Bottom-Right Hot Corner (dwell 280ms -> Show Desktop) */
+    #hotcorner-br, #hotcorner-bl {
+      position: fixed;
+      bottom: 0;
+      width: 10px;
+      height: 10px;
+      pointer-events: auto;
+      z-index: 60;
+      transition: background 0.2s ease;
+    }
+    #hotcorner-br { right: 0; border-radius: 8px 0 0 0; }
+    #hotcorner-bl { left: 0; border-radius: 0 8px 0 0; }
+    #hotcorner-br.dwelling { background: radial-gradient(circle at bottom right, rgba(56, 189, 248, 0.85), transparent 72%); }
+    #hotcorner-bl.dwelling { background: radial-gradient(circle at bottom left, rgba(56, 189, 248, 0.85), transparent 72%); }
+
+    .dock-zone {
+      display: flex;
+      align-items: flex-end;
+    }
+
+    /* 分隔条：一根 1px 细线，上下居中 */
+    .dock-divider {
+      position: relative;
+      width: calc(var(--t) * 0.46);
+      height: var(--t);
+      flex-shrink: 0;
+    }
+    .dock-divider::before {
+      content: "";
+      position: absolute;
+      left: 50%;
+      top: calc(var(--t) * 0.045);
+      bottom: calc(var(--t) * 0.045);
+      width: 1px;
+      margin-left: -0.5px;
+      background: var(--dock-sep);
+    }
+
+    /* 一个格子：T×T；.dock-lift 负责弹跳，.dock-scale 负责放大（以底边中点为原点） */
+    .dock-item {
+      position: relative;
+      width: var(--t);
+      height: var(--t);
+      flex-shrink: 0;
+      cursor: default;
+    }
+    .dock-lift, .dock-scale {
+      position: absolute;
+      inset: 0;
+    }
+    .dock-scale { transform-origin: 50% 100%; }
+
+    /* 图标可见部分：0.8T 的圆角方块 */
+    .dock-icon-wrap {
+      position: absolute;
+      left: 10%;
+      top: 10%;
+      width: 80%;
+      height: 80%;
+      border-radius: 22.5%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+      box-shadow: 0 calc(var(--t) * 0.02) calc(var(--t) * 0.05) rgba(0, 0, 0, 0.30);
+      transition: filter 0.08s linear, opacity 0.12s linear;
+    }
+    .dock-icon-wrap svg { width: 100%; height: 100%; display: block; }
+    .dock-icon-wrap img { pointer-events: none; -webkit-user-drag: none; }
+    /* 还没判断出图标形状：先不显示，免得闪一下 */
+    .dock-icon-wrap.pending { opacity: 0; }
+    /* 不是方块图标的程序（Windows 的 exe 图标）：和 macOS 26+ 一样放进浅色圆角方块里 */
+    .dock-icon-wrap.jail { background: var(--jail-bg); }
+    .dock-icon-wrap.jail img { width: 68%; height: 68%; object-fit: contain; }
+    /* 本身就是满幅方块的位图：铺满，按圆角裁 */
+    .dock-icon-wrap.bleed img { width: 100%; height: 100%; object-fit: cover; }
+    /* macOS 风格的图标（自带留白和阴影）：不裁、不加底，按图里的方块对齐到可见区域 */
+    .dock-icon-wrap.full { overflow: visible; box-shadow: none; border-radius: 0; }
+    .dock-icon-wrap.full img { position: absolute; }
+    /* 废纸篓、下载这种不是方块的系统图标 */
+    .dock-icon-wrap.bare { overflow: visible; box-shadow: none; border-radius: 0; filter: drop-shadow(0 calc(var(--t) * 0.015) calc(var(--t) * 0.03) rgba(0, 0, 0, 0.28)); }
+    .dock-item.pressed .dock-icon-wrap.bare { filter: brightness(0.55) drop-shadow(0 1px 2px rgba(0, 0, 0, 0.28)); }
+    .dock-icon-wrap.letter { background: var(--jail-bg); color: #1e293b; font-weight: 700; font-size: calc(var(--t) * 0.26); }
+
+    /* 按下：图标变暗 */
+    .dock-item.pressed .dock-icon-wrap,
+    .dock-item.pressed .dock-min-tile {
+      filter: brightness(0.55);
+    }
+
+    /* 运行中的小圆点：不跟着放大，只跟着平移 */
+    .dock-dot {
+      position: absolute;
+      left: 50%;
+      bottom: calc(var(--t) * -0.06);
+      width: max(4px, calc(var(--t) * 0.085));
+      height: max(4px, calc(var(--t) * 0.085));
+      transform: translateX(-50%) scale(0);
+      border-radius: 50%;
+      background: var(--dock-dot);
+      opacity: 0;
+      transition: opacity 0.25s ease, transform 0.25s ease;
+      pointer-events: none;
+    }
+    .dock-item.running .dock-dot {
+      opacity: 1;
+      transform: translateX(-50%) scale(1);
+    }
+
+    /* 红色角标 */
+    .dock-badge {
+      position: absolute;
+      top: calc(var(--t) * 0.02);
+      right: calc(var(--t) * 0.03);
+      min-width: calc(var(--t) * 0.36);
+      height: calc(var(--t) * 0.36);
+      padding: 0 calc(var(--t) * 0.09);
+      border-radius: 99px;
+      background: #ff3b30;
+      color: #fff;
+      font-size: calc(var(--t) * 0.22);
+      font-weight: 600;
+      line-height: 1;
+      font-variant-numeric: tabular-nums;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.30);
+      pointer-events: none;
+    }
+
+    /*
+     * 最小化的窗口（macOS：缩略图按比例缩进格子里，四周和图标一样留空，相邻两个之间有缝；
+     * 小圆角、淡阴影、右下角压一个应用小图标）。格子四周留 9%（dock.js 的 MIN_TILE_INSET，神奇效果的落点也按它算）。
+     */
+    .dock-min-tile {
+      position: absolute;
+      inset: 9%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      transition: filter 0.08s linear;
+    }
+    .dock-min-thumb {
+      display: block;
+      flex: none;
+      width: 100%;
+      height: 75%;
+      object-fit: fill;
+      border-radius: max(3px, calc(var(--t) * 0.065));
+      box-shadow: 0 calc(var(--t) * 0.018) calc(var(--t) * 0.06) rgba(0, 0, 0, 0.30), 0 0 0 0.5px rgba(0, 0, 0, 0.20);
+      background: rgba(128, 128, 128, 0.18);
+      -webkit-user-drag: none;
+    }
+    .dock-min-thumb.loading { opacity: 0; }
+    /* 没有缩略图：应用图标放大居中（和普通图标一样大），不放小角标 */
+    .dock-min-tile.fallback { inset: 6%; }
+    .dock-min-icon, .dock-min-generic {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      display: block;
+      filter: drop-shadow(0 calc(var(--t) * 0.02) calc(var(--t) * 0.04) rgba(0, 0, 0, 0.30));
+      -webkit-user-drag: none;
+    }
+    .dock-min-badge {
+      position: absolute;
+      right: -7%;
+      bottom: -7%;
+      width: 40%;
+      height: 40%;
+      object-fit: contain;
+      filter: drop-shadow(0 calc(var(--t) * 0.01) calc(var(--t) * 0.03) rgba(0, 0, 0, 0.40));
+      pointer-events: none;
+      -webkit-user-drag: none;
+    }
+
+    /* 神奇效果：格子从 0 宽长出来 / 收回去；缩略图在动画落地前藏着 */
+    @keyframes genie-slot-grow {
+      from { width: 0; }
+      to { width: var(--t); }
+    }
+    @keyframes genie-slot-shrink {
+      from { width: var(--t); }
+      to { width: 0; }
+    }
+    .dock-item.genie-slot { animation: genie-slot-grow 0.34s cubic-bezier(0.25, 0.8, 0.3, 1) both; }
+    .dock-item.genie-leaving { animation: genie-slot-shrink 0.36s cubic-bezier(0.4, 0, 0.3, 1) both; pointer-events: none; }
+    .dock-item.genie-hidden .dock-min-tile,
+    .dock-item.genie-leaving .dock-min-tile { visibility: hidden; }
+
+    /* 打开应用时的弹跳（macOS：落地快、上升减速，跳两下） */
+    @keyframes dockLaunchBounce {
+      0% { transform: translate3d(0, 0, 0); animation-timing-function: cubic-bezier(0.2, 0.6, 0.35, 1); }
+      44% { transform: translate3d(0, calc(var(--t) * -0.52), 0); animation-timing-function: cubic-bezier(0.6, 0, 0.8, 0.45); }
+      88%, 100% { transform: translate3d(0, 0, 0); }
+    }
+    .dock-item.bouncing .dock-lift { animation: dockLaunchBounce 0.66s 2; }
+    /* 应用要你注意时（只跳一下） */
+    .dock-item.bounce-once .dock-lift { animation: dockLaunchBounce 0.66s 1; }
+
+    /* 拖动排序：原位置空出来，图标跟着鼠标 */
+    .dock-item.drag-source .dock-lift { visibility: hidden; }
+    .dock-item.drag-source .dock-dot { opacity: 0; }
+    #dock-drag-ghost {
+      position: fixed;
+      left: 0;
+      top: 0;
+      width: var(--t);
+      height: var(--t);
+      pointer-events: none;
+      z-index: 80;
+      display: none;
+    }
+    #dock-drag-ghost.visible { display: block; }
+    #dock-drag-ghost .dock-scale { transform: none !important; }
+    #dock-drag-ghost.settle { transition: transform 0.22s cubic-bezier(0.2, 0.8, 0.3, 1); }
+    #dock-drag-ghost .ghost-remove {
+      position: absolute;
+      left: 50%;
+      bottom: calc(100% + 4px);
+      transform: translateX(-50%) scale(0.9);
+      padding: 2px 9px;
+      border-radius: 99px;
+      font-size: 12px;
+      white-space: nowrap;
+      background: var(--tip-bg);
+      color: var(--tip-text);
+      border: 0.5px solid var(--tip-edge);
+      box-shadow: 0 3px 10px rgba(0, 0, 0, 0.25);
+      opacity: 0;
+      transition: opacity 0.14s ease, transform 0.14s ease;
+    }
+    #dock-drag-ghost.removing .ghost-remove { opacity: 1; transform: translateX(-50%) scale(1); }
+    #dock-drag-ghost.removing .dock-lift { opacity: 0.82; }
+
+    /* 名称标签（macOS：图标上方的圆角小标签，没有箭头，悬停立即出现） */
+    #dock-tooltip {
+      position: fixed;
+      left: 0;
+      bottom: 0;
+      height: 26px;
+      line-height: 26px;
+      padding: 0 12px;
+      border-radius: 9px;
+      font-size: 13px;
+      font-weight: 400;
+      letter-spacing: 0.01em;
+      white-space: nowrap;
+      max-width: 360px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      background: var(--tip-bg);
+      color: var(--tip-text);
+      border: 0.5px solid var(--tip-edge);
+      box-shadow: 0 4px 14px rgba(0, 0, 0, 0.22), 0 0 0 0.5px rgba(0, 0, 0, 0.18);
+      pointer-events: none;
+      opacity: 0;
+      transition: opacity 0.12s linear;
+      z-index: 70;
+    }
+    #dock-tooltip.visible { opacity: 1; transition-duration: 0.06s; }
+
+    /* macOS 风格右键菜单（含二级菜单） */
+    .dock-menu {
+      position: fixed;
+      left: 0;
+      bottom: 0;
+      min-width: 168px;
+      max-width: 320px;
+      padding: 5px;
+      border-radius: 12px;
+      display: none;
+      flex-direction: column;
+      pointer-events: auto;
+      z-index: 50;
+      overflow-y: auto;
+      background: var(--menu-bg);
+      border: 0.5px solid var(--menu-edge);
+      box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.10), 0 0 0 0.5px rgba(0, 0, 0, 0.30), 0 10px 32px rgba(0, 0, 0, 0.34);
+      color: var(--menu-text);
+      font-size: 13px;
+    }
+    .dock-menu::-webkit-scrollbar { width: 0; }
+    .dock-menu.visible { display: flex; animation: dockMenuIn 0.12s ease-out; }
+    #dock-ctx-sub { z-index: 51; }
+    @keyframes dockMenuIn { from { opacity: 0; } to { opacity: 1; } }
+    .ctx-item {
+      position: relative;
+      flex-shrink: 0;
+      height: 22px;
+      line-height: 22px;
+      padding: 0 22px 0 22px;
+      border-radius: 6px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      cursor: default;
+    }
+    .ctx-item .ctx-check {
+      position: absolute;
+      left: 7px;
+      top: 0;
+      font-size: 11px;
+    }
+    .ctx-item .ctx-arrow {
+      position: absolute;
+      right: 8px;
+      top: 0;
+      height: 22px;
+      display: flex;
+      align-items: center;
+      opacity: 0.7;
+    }
+    .ctx-item.hot,
+    .ctx-item:not(.disabled):hover { background: var(--menu-hi); color: #fff; }
+    .ctx-item.disabled { color: var(--menu-dim); }
+    .ctx-sep {
+      flex-shrink: 0;
+      height: 1px;
+      margin: 4px 9px;
+      background: var(--menu-sep);
+    }
+
+    /* 弹出面板（多窗口一览 / 下载堆栈）共用的玻璃底 */
+    .dock-panel {
+      position: fixed;
+      background: var(--menu-bg);
+      border: 0.5px solid var(--menu-edge);
+      box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.10), 0 0 0 0.5px rgba(0, 0, 0, 0.30), 0 14px 40px rgba(0, 0, 0, 0.38);
+      color: var(--menu-text);
+    }
+
+    /* 多窗口一览（右键「显示所有窗口」或再次点击前台应用时出现） */
+    #dock-win-popover {
+      max-width: 720px;
+      padding: 8px;
+      border-radius: 16px;
+      display: none;
+      align-items: stretch;
+      gap: 8px;
+      pointer-events: auto;
+      z-index: 48;
+      overflow-x: auto;
+    }
+    #dock-win-popover::-webkit-scrollbar { height: 5px; }
+    #dock-win-popover::-webkit-scrollbar-track { background: transparent; }
+    #dock-win-popover::-webkit-scrollbar-thumb { background: rgba(128, 128, 128, 0.4); border-radius: 99px; }
+    #dock-win-popover.visible { display: flex; animation: dockMenuIn 0.14s ease-out; }
+    .win-pop-card {
+      position: relative;
+      width: 156px;
+      flex-shrink: 0;
+      padding: 6px;
+      border-radius: 11px;
+      background: var(--cell-bg);
+      cursor: default;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      transition: background 0.12s ease;
+    }
+    .win-pop-card:hover { background: var(--cell-hi); }
+    .win-pop-close {
+      position: absolute;
+      top: 3px;
+      left: 3px;
+      width: 16px;
+      height: 16px;
+      border-radius: 50%;
+      border: none;
+      background: rgba(120, 120, 128, 0.85);
+      color: #fff;
+      font-size: 12px;
+      line-height: 16px;
+      text-align: center;
+      cursor: default;
+      opacity: 0;
+      transition: opacity 0.12s ease;
+      z-index: 4;
+    }
+    .win-pop-card:hover .win-pop-close { opacity: 1; }
+    .win-pop-close:hover { background: #ff5f57; }
+    .win-pop-thumb {
+      width: 100%;
+      height: 76px;
+      border-radius: 6px;
+      object-fit: contain;
+      background: rgba(0, 0, 0, 0.18);
+    }
+    .win-pop-title {
+      font-size: 11.5px;
+      text-align: center;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    /* macOS Poof Smoke Animation when dragging a pinned icon out of Dock */
+    .poof-burst {
+      position: fixed;
+      width: 56px;
+      height: 56px;
+      pointer-events: none;
+      z-index: 90;
+      transform: translate(-50%, -50%);
+      border-radius: 50%;
+      background: radial-gradient(circle, rgba(255,255,255,0.92) 0%, rgba(226,232,240,0.55) 45%, transparent 72%);
+      animation: poofAnim 0.42s ease-out forwards;
+    }
+    @keyframes poofAnim {
+      0% { opacity: 0.95; transform: translate(-50%, -50%) scale(0.45); filter: blur(1px); }
+      60% { opacity: 0.7; transform: translate(-50%, -50%) scale(1.45); filter: blur(4px); }
+      100% { opacity: 0; transform: translate(-50%, -50%) scale(2.0); filter: blur(9px); }
+    }
+
+    /* 下载堆栈：macOS「网格」样式 */
+    #dock-downloads-popover {
+      width: 352px;
+      padding: 10px 10px 8px;
+      border-radius: 16px;
+      display: none;
+      flex-direction: column;
+      gap: 6px;
+      pointer-events: auto;
+      z-index: 49;
+    }
+    #dock-downloads-popover.visible { display: flex; animation: dockMenuIn 0.14s ease-out; }
+    .dl-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 13px;
+      font-weight: 600;
+      padding: 0 4px;
+    }
+    .dl-open {
+      border: none;
+      background: var(--cell-hi);
+      color: inherit;
+      font: inherit;
+      font-size: 11.5px;
+      font-weight: 400;
+      padding: 2px 10px;
+      border-radius: 99px;
+      cursor: default;
+    }
+    .dl-open:hover { background: var(--menu-hi); color: #fff; }
+    .dl-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      grid-auto-rows: max-content;
+      flex-shrink: 1;
+      min-height: 0;
+      gap: 2px;
+      overflow-y: auto;
+    }
+    .dl-grid::-webkit-scrollbar { width: 0; }
+    .dl-cell {
+      padding: 6px 4px 5px;
+      border-radius: 8px;
+      cursor: default;
+      text-align: center;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 3px;
+      overflow: hidden;
+    }
+    .dl-cell:hover { background: var(--cell-hi); }
+    .dl-ico { width: 40px; height: 40px; display: block; flex-shrink: 0; }
+    .dl-name {
+      font-size: 10.5px;
+      width: 100%;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .dl-empty { grid-column: span 4; font-size: 11.5px; text-align: center; padding: 16px 0; color: var(--menu-dim); }
+  </style>
+</head>
+<body class="booting">
+  <div id="dock-edge-trigger"></div>
+  <div id="hotcorner-br" title="触发角：显示桌面"></div>
+  <div id="hotcorner-bl" title="触发角：经典启动台"></div>
+  <div id="dock-win-popover" class="dock-panel"></div>
+  <div id="dock-downloads-popover" class="dock-panel"></div>
+  <div id="dock-ctx-menu" class="dock-menu"></div>
+  <div id="dock-ctx-sub" class="dock-menu"></div>
+  <div id="dock-tooltip"></div>
+  <div id="dock-shell">
+    <div id="dock-slab"></div>
+    <div id="zone-pinned" class="dock-zone"></div>
+    <div id="div-recent" class="dock-divider" style="display:none;"></div>
+    <div id="zone-recent" class="dock-zone"></div>
+    <div id="div-right" class="dock-divider"></div>
+    <div id="zone-right" class="dock-zone"></div>
+  </div>
+  <div id="dock-drag-ghost"></div>
+  <script src="./dock.js"></script>
+</body>
+</html>

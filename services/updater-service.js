@@ -1,0 +1,334 @@
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+const http = require('http');
+const https = require('https');
+const crypto = require('crypto');
+const zlib = require('zlib');
+const { spawn } = require('child_process');
+
+const APP_ROOT = path.resolve(__dirname, '..');
+const PKG_PATH = path.join(APP_ROOT, 'package.json');
+// 默认从 GitHub Releases 取（https）；设置里可以改成自己的服务器
+const DEFAULT_MANIFEST_URL = 'https://github.com/8533502-dev/MacGlass/releases/latest/download/manifest.json';
+
+function getCurrentVersion() {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(PKG_PATH, 'utf8'));
+    return pkg.version || '0.0.0';
+  } catch {
+    return '0.0.0';
+  }
+}
+
+function compareSemver(a, b) {
+  const pa = String(a || '0.0.0').replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0);
+  const pb = String(b || '0.0.0').replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0);
+  for (let i = 0; i < 3; i++) {
+    if ((pa[i] || 0) > (pb[i] || 0)) return 1;
+    if ((pa[i] || 0) < (pb[i] || 0)) return -1;
+  }
+  return 0;
+}
+
+function requestUrl(urlStr, headers = {}, maxRedirects = 5) {
+  return new Promise((resolve, reject) => {
+    let parsed;
+    try {
+      parsed = new URL(urlStr);
+    } catch {
+      return reject(new Error('更新地址格式无效，请输入完整的 http:// 或 https:// 链接'));
+    }
+    const client = parsed.protocol === 'https:' ? https : http;
+    const req = client.get(
+      parsed,
+      {
+        headers: {
+          'User-Agent': `MacGlass-Shell/${getCurrentVersion()}`,
+          ...headers,
+        },
+        timeout: 15000,
+      },
+      (res) => {
+        if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && maxRedirects > 0) {
+          res.resume();
+          const next = new URL(res.headers.location, parsed);
+          // 不许从 https 跳到 http（被人在网络中间改成明文就能换掉更新包）
+          if (parsed.protocol === 'https:' && next.protocol !== 'https:') return reject(new Error('更新地址被重定向到了不安全的 http 链接，已拒绝'));
+          // 跳到别的网站时不带上自己的口令
+          const h = next.host === parsed.host ? headers : Object.fromEntries(Object.entries(headers).filter(([k]) => k.toLowerCase() !== 'authorization'));
+          return resolve(requestUrl(next.toString(), h, maxRedirects - 1));
+        }
+        resolve(res);
+      }
+    );
+    req.on('error', (err) => reject(err));
+    req.on('timeout', () => {
+      req.destroy(new Error('连接云服务器超时（15秒）'));
+    });
+  });
+}
+
+async function checkForUpdates(manifestUrl = DEFAULT_MANIFEST_URL, token = '') {
+  const cleanUrl = String(manifestUrl || DEFAULT_MANIFEST_URL).trim();
+  const headers = {};
+  if (token && token.trim()) {
+    headers.Authorization = `Bearer ${token.trim()}`;
+  }
+  try {
+    // 加时间戳，避开中间代理/缓存拿到旧的 manifest
+    const res = await requestUrl(`${cleanUrl}${cleanUrl.includes('?') ? '&' : '?'}t=${Date.now()}`, { 'Cache-Control': 'no-cache', ...headers });
+    if (res.statusCode !== 200) {
+      res.resume();
+      return { ok: false, error: `更新服务器返回 HTTP ${res.statusCode}` };
+    }
+    const chunks = [];
+    for await (const chunk of res) chunks.push(chunk);
+    const body = Buffer.concat(chunks).toString('utf8');
+    const manifest = JSON.parse(body);
+    if (!manifest || !manifest.version || !manifest.downloadUrl) {
+      return { ok: false, error: 'manifest.json 缺少 version 或 downloadUrl 字段' };
+    }
+    const currentVersion = getCurrentVersion();
+    const hasUpdate = compareSemver(manifest.version, currentVersion) > 0;
+    // Resolve relative downloadUrl against manifestUrl
+    const resolvedDownloadUrl = new URL(manifest.downloadUrl, cleanUrl).toString();
+    return {
+      ok: true,
+      currentVersion,
+      hasUpdate,
+      manifest: {
+        ...manifest,
+        downloadUrl: resolvedDownloadUrl,
+      },
+      checkedAt: new Date().toISOString(),
+    };
+  } catch (err) {
+    const msg = err && err.message ? err.message : '';
+    return { ok: false, error: /ENOTFOUND|ECONNREFUSED|ECONNRESET|ETIMEDOUT|超时/.test(msg) ? '连不上更新服务器，检查一下网络' : msg || '检查更新失败' };
+  }
+}
+
+async function downloadUpdatePackage(manifest, token = '', onProgress = null) {
+  const tmpDir = path.join(os.tmpdir(), 'mac-glass-update');
+  fs.mkdirSync(tmpDir, { recursive: true });
+  const zipPath = path.join(tmpDir, `macglass-${manifest.version}.zip`);
+
+  const headers = {};
+  if (token && token.trim()) {
+    headers.Authorization = `Bearer ${token.trim()}`;
+  }
+
+  const res = await requestUrl(manifest.downloadUrl, headers);
+  if (res.statusCode !== 200) {
+    res.resume();
+    throw new Error(`下载更新包失败：HTTP ${res.statusCode}`);
+  }
+
+  const totalBytes = parseInt(res.headers['content-length'] || '0', 10) || 0;
+  let received = 0;
+  const hash = crypto.createHash('sha256');
+  const out = fs.createWriteStream(zipPath);
+
+  await new Promise((resolve, reject) => {
+    res.on('data', (chunk) => {
+      received += chunk.length;
+      hash.update(chunk);
+      if (onProgress) {
+        const pct = totalBytes > 0 ? Math.min(99, Math.round((received / totalBytes) * 100)) : 50;
+        onProgress({ stage: 'downloading', percent: pct, received, totalBytes });
+      }
+    });
+    res.on('error', reject);
+    out.on('error', reject);
+    out.on('finish', resolve);
+    res.pipe(out);
+  });
+
+  const digest = hash.digest('hex').toLowerCase();
+  // 必须带校验值：没有就不装
+  if (!manifest.sha256 || String(manifest.sha256).trim().toLowerCase() !== digest) {
+    try { fs.unlinkSync(zipPath); } catch {}
+    throw new Error('更新包 SHA-256 校验失败，文件可能已损坏');
+  }
+
+  if (onProgress) onProgress({ stage: 'verified', percent: 100, received, totalBytes });
+  return { zipPath, sha256: digest };
+}
+
+// ---------- 安装更新：MacGlass 自己解压、覆盖文件（不再依赖后台 PowerShell，杀毒软件拦不到，也不会因为旧进程没退干净而白跑） ----------
+
+// 读 zip（publish-update.js 写的格式：deflate / store，UTF-8 文件名；也兼容一般的 zip）
+function readZip(buf) {
+  let eocd = -1;
+  for (let i = buf.length - 22; i >= Math.max(0, buf.length - 65557); i--) {
+    if (buf.readUInt32LE(i) === 0x06054b50) { eocd = i; break; }
+  }
+  if (eocd < 0) throw new Error('更新包不是有效的 zip 文件');
+  const count = buf.readUInt16LE(eocd + 10);
+  let p = buf.readUInt32LE(eocd + 16);
+  const out = [];
+  for (let n = 0; n < count; n++) {
+    if (buf.readUInt32LE(p) !== 0x02014b50) throw new Error('更新包目录损坏');
+    const method = buf.readUInt16LE(p + 10);
+    const crc = buf.readUInt32LE(p + 16);
+    const compSize = buf.readUInt32LE(p + 20);
+    const nameLen = buf.readUInt16LE(p + 28);
+    const extraLen = buf.readUInt16LE(p + 30);
+    const commentLen = buf.readUInt16LE(p + 32);
+    const localOff = buf.readUInt32LE(p + 42);
+    const name = buf.slice(p + 46, p + 46 + nameLen).toString('utf8').replace(/\\/g, '/');
+    p += 46 + nameLen + extraLen + commentLen;
+    if (name.endsWith('/')) continue;
+    const lNameLen = buf.readUInt16LE(localOff + 26);
+    const lExtraLen = buf.readUInt16LE(localOff + 28);
+    const start = localOff + 30 + lNameLen + lExtraLen;
+    const comp = buf.slice(start, start + compSize);
+    let data;
+    if (method === 0) data = comp;
+    else if (method === 8) data = zlib.inflateRawSync(comp);
+    else throw new Error(`更新包用了不支持的压缩方式（${method}）`);
+    if (crc32(data) !== crc) throw new Error(`更新包里的 ${name} 校验失败`);
+    // 不许写到应用目录外面
+    const clean = path.posix.normalize(name);
+    if (clean.startsWith('../') || path.posix.isAbsolute(clean) || /^[a-zA-Z]:/.test(clean)) continue;
+    out.push({ name: clean, data });
+  }
+  return out;
+}
+
+const CRC_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    t[n] = c >>> 0;
+  }
+  return t;
+})();
+function crc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+const OLD_SUFFIX = '.mg-old-';
+
+// 写一个文件：先写 .mg-new，再改名盖上去；被占用的（比如正在跑的 win32-bridge.exe）先把旧的改名挪开
+function replaceFile(target, data) {
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  try {
+    if (fs.existsSync(target) && fs.readFileSync(target).equals(data)) return 'same';
+  } catch { }
+  const tmp = `${target}.mg-new`;
+  fs.writeFileSync(tmp, data);
+  for (let attempt = 0; attempt < 6; attempt++) {
+    try {
+      fs.renameSync(tmp, target);
+      return 'written';
+    } catch (err) {
+      if (!['EPERM', 'EBUSY', 'EACCES', 'EEXIST'].includes(err.code)) throw err;
+      try {
+        if (fs.existsSync(target)) fs.renameSync(target, `${target}${OLD_SUFFIX}${Date.now()}`);
+      } catch { }
+      const until = Date.now() + 150 * (attempt + 1);
+      while (Date.now() < until) { /* 等一下再试 */ }
+    }
+  }
+  try { fs.unlinkSync(tmp); } catch { }
+  throw new Error(`写不进 ${path.relative(APP_ROOT, target)}（文件被占用或没有权限）`);
+}
+
+function canWriteAppDir() {
+  const probe = path.join(APP_ROOT, `.mg-write-test-${process.pid}`);
+  try {
+    fs.writeFileSync(probe, 'x');
+    fs.unlinkSync(probe);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// 把下载好的更新包装进应用目录。成功返回 { ok, version, mode: 'inplace' }；
+// 装在需要管理员权限的目录（比如 Program Files）时返回 { ok, mode: 'elevated', stageDir }，由调用方弹管理员确认
+function installUpdate(zipPath, expectedVersion) {
+  const entries = readZip(fs.readFileSync(zipPath));
+  const pkgEntry = entries.find((e) => e.name === 'package.json');
+  if (!pkgEntry) throw new Error('更新包里没有 package.json');
+  const newVersion = JSON.parse(pkgEntry.data.toString('utf8')).version;
+  if (expectedVersion && newVersion !== expectedVersion) {
+    throw new Error(`更新包版本是 ${newVersion}，和服务器说的 ${expectedVersion} 对不上`);
+  }
+
+  if (!canWriteAppDir()) {
+    // 先解压到临时目录，再用管理员权限整体复制过去
+    const stageDir = path.join(os.tmpdir(), 'mac-glass-update', `stage-${newVersion}`);
+    fs.rmSync(stageDir, { recursive: true, force: true });
+    for (const e of entries) {
+      const t = path.join(stageDir, ...e.name.split('/'));
+      fs.mkdirSync(path.dirname(t), { recursive: true });
+      fs.writeFileSync(t, e.data);
+    }
+    return { ok: true, mode: 'elevated', stageDir, version: newVersion };
+  }
+
+  // package.json 最后写：它就是「装完了」的标记，中途失败的话版本号不会变，下次还能再更新
+  const ordered = entries.filter((e) => e.name !== 'package.json').concat(pkgEntry);
+  let written = 0;
+  for (const e of ordered) {
+    if (e.name.split('/')[0] === 'node_modules') continue;
+    if (replaceFile(path.join(APP_ROOT, ...e.name.split('/')), e.data) === 'written') written++;
+  }
+  const now = getCurrentVersion();
+  if (now !== newVersion) throw new Error(`文件已写入，但读回来的版本还是 ${now}`);
+  return { ok: true, mode: 'inplace', version: newVersion, written };
+}
+
+// 需要管理员权限时：弹一次 Windows 的管理员确认，用 robocopy 把临时目录复制过去，然后重新打开 MacGlass
+function launchElevatedCopy(stageDir) {
+  const tmpDir = path.join(os.tmpdir(), 'mac-glass-update');
+  const cmdPath = path.join(tmpDir, 'apply-update.cmd');
+  const logPath = path.join(tmpDir, 'apply-update.log');
+  const exe = process.execPath;
+  const relaunchArgs = process.defaultApp ? `"${APP_ROOT}"` : '';
+  const script = [
+    '@echo off',
+    'chcp 65001 >nul',
+    `timeout /t 2 /nobreak >nul`,
+    `robocopy "${stageDir}" "${APP_ROOT}" /E /R:5 /W:1 /NP /LOG:"${logPath}"`,
+    `start "" "${exe}" ${relaunchArgs} --mg-after-update`,
+    '',
+  ].join('\r\n');
+  fs.writeFileSync(cmdPath, script, 'utf8');
+  const ps = `Start-Process -FilePath 'cmd.exe' -ArgumentList '/c','""${cmdPath.replace(/'/g, "''")}""' -Verb RunAs -WindowStyle Hidden`;
+  const child = spawn('powershell.exe', ['-NoProfile', '-Command', ps], { detached: true, stdio: 'ignore', windowsHide: true });
+  child.unref();
+}
+
+// 启动时清掉上次更新换下来的旧文件（当时正在用，删不掉）
+function cleanupOldFiles(dir = APP_ROOT, depth = 0) {
+  if (depth > 4) return;
+  let list = [];
+  try { list = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+  for (const d of list) {
+    if (d.name === 'node_modules' || d.name === '.git') continue;
+    const p = path.join(dir, d.name);
+    if (d.isDirectory()) cleanupOldFiles(p, depth + 1);
+    else if (d.name.includes(OLD_SUFFIX) || d.name.endsWith('.mg-new') || d.name.startsWith('.mg-write-test-')) {
+      try { fs.unlinkSync(p); } catch { }
+    }
+  }
+}
+
+module.exports = {
+  getCurrentVersion,
+  compareSemver,
+  checkForUpdates,
+  downloadUpdatePackage,
+  installUpdate,
+  launchElevatedCopy,
+  cleanupOldFiles,
+  readZip,
+  DEFAULT_MANIFEST_URL,
+};

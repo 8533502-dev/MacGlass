@@ -1,0 +1,147 @@
+#!/usr/bin/env node
+/*
+ * 把当前版本作为正式版发到 GitHub（给大家下载、软件内自动更新用；不占开发者自己的服务器）。
+ *
+ *   npm run release:github -- "这一版的说明"
+ *   加 --skip-installer  不重新打安装包（用 dist/ 里同版本的）
+ *   加 --dry            只在 dist-github/ 里生成文件，不推送、不发布
+ *
+ * 做的事：
+ *   1. 在 Mac 上打 Windows 安装包（scripts/build-win-on-mac.sh），确认里面没有 services/diag-key.json
+ *   2. 打软件内更新用的 zip（同样不带 diag-key.json）和 manifest.json（下载地址指向这个 Release）
+ *   3. 把源码同步到公开仓库（新的干净历史，不带内部说明 AGENTS.md），提交并推送
+ *   4. 建 Release v<版本>：安装包 MacGlass-Setup.exe、更新包、manifest.json，标成 Latest
+ *
+ * 软件里默认的更新地址是 https://github.com/<仓库>/releases/latest/download/manifest.json，
+ * 所以发完以后，所有装了公开版的人在「检查更新」里就能看到这一版。
+ *
+ * 需要：gh 已登录（gh auth status）。在国内网络下给 git/gh 走代理：先 export HTTPS_PROXY=http://127.0.0.1:7897
+ */
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const { execFileSync } = require('child_process');
+const { makeZip, collect, PACK, ROOT } = require('./publish-update');
+
+const REPO = process.env.MACGLASS_GITHUB_REPO || '8533502-dev/MacGlass';
+const PUBLIC_DIR = process.env.MACGLASS_PUBLIC_DIR || path.resolve(ROOT, '..', 'GitHub公开仓库');
+const OUT = path.join(ROOT, 'dist-github');
+// 只在开发者自己的版本里有、不能公开的文件
+const PRIVATE = new Set(['services/diag-key.json', 'scripts/.local-env.sh', 'scripts/.publish-target.json']);
+// 公开仓库里不放的文件（内部协作说明）
+const NOT_PUBLIC = ['AGENTS.md'];
+
+function die(msg) { console.error(`\n[发布中止] ${msg}`); process.exit(1); }
+function run(cmd, args, opts = {}) {
+  return execFileSync(cmd, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], ...opts }).trim();
+}
+function git(args, cwd = ROOT) { return run('git', args, { cwd }); }
+// 推送时用 gh 的登录凭据
+function gitGh(args, cwd) { return run('git', ['-c', 'credential.helper=', '-c', 'credential.helper=!gh auth git-credential', ...args], { cwd }); }
+
+async function main() {
+  const args = process.argv.slice(2);
+  const dry = args.includes('--dry');
+  const skipInstaller = args.includes('--skip-installer');
+  const notes = args.filter((a) => !a.startsWith('--')).join(' ').trim();
+  if (!notes) die('用法：npm run release:github -- "这一版的说明"');
+
+  if (!dry && git(['status', '--porcelain'])) die('还有没提交的改动，先 git commit');
+  try { run('gh', ['auth', 'status']); } catch { die('gh 还没登录：先运行 gh auth login'); }
+
+  const version = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version;
+  const tag = `v${version}`;
+  fs.mkdirSync(OUT, { recursive: true });
+  console.log(`发布 ${tag} 到 ${REPO}`);
+
+  // 1. 安装包
+  const setupOut = path.join(OUT, 'MacGlass-Setup.exe');
+  if (!skipInstaller) {
+    console.log('打安装包…（第一次要下载 Electron，可能要几分钟）');
+    execFileSync('zsh', [path.join(ROOT, 'scripts', 'build-win-on-mac.sh')], { cwd: ROOT, stdio: 'inherit' });
+  }
+  const built = path.join(ROOT, 'dist', `MacGlass-Setup-${version}.exe`);
+  if (!fs.existsSync(built)) die(`没找到安装包 ${built}`);
+  if (fs.existsSync(path.join(ROOT, 'dist', 'win-unpacked', 'resources', 'app', 'services', 'diag-key.json'))) {
+    die('安装包里带了 services/diag-key.json，不能公开发布（检查 package.json 的 build.files）');
+  }
+  fs.copyFileSync(built, setupOut);
+  console.log(`安装包：${(fs.statSync(setupOut).size / 1048576).toFixed(1)} MB`);
+
+  // 2. 软件内更新包 + manifest
+  const entries = [];
+  for (const p of PACK) collect(p, entries);
+  const pub = entries.filter((e) => !PRIVATE.has(e.name));
+  const zip = makeZip(pub);
+  const zipName = `macglass-${version}.zip`;
+  fs.writeFileSync(path.join(OUT, zipName), zip);
+  const manifest = {
+    version,
+    publishedAt: new Date().toISOString(),
+    notes,
+    downloadUrl: `https://github.com/${REPO}/releases/download/${tag}/${zipName}`,
+    sha256: crypto.createHash('sha256').update(zip).digest('hex'),
+    size: zip.length,
+  };
+  fs.writeFileSync(path.join(OUT, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
+  console.log(`更新包：${zipName}（${(zip.length / 1024).toFixed(0)} KB，${pub.filter((e) => !e.dir).length} 个文件）`);
+
+  if (dry) { console.log(`\n--dry：文件在 ${OUT}，没有推送和发布。`); return; }
+
+  // 3. 源码同步到公开仓库（干净历史：每次发版一个提交）
+  let exists = true;
+  try { run('gh', ['repo', 'view', REPO, '--json', 'name']); } catch { exists = false; }
+  if (!exists) {
+    console.log('创建公开仓库…');
+    run('gh', ['repo', 'create', REPO, '--public', '--description', 'MacGlass — 把 Windows 10/11 变成 macOS 的桌面外壳：液态玻璃菜单栏、程序坞、神奇效果、启动台、调度中心、聚焦搜索、控制中心、桌面小组件']);
+  }
+  if (!fs.existsSync(path.join(PUBLIC_DIR, '.git'))) {
+    fs.mkdirSync(PUBLIC_DIR, { recursive: true });
+    git(['init', '-b', 'main'], PUBLIC_DIR);
+    git(['remote', 'add', 'origin', `https://github.com/${REPO}.git`], PUBLIC_DIR);
+    try { gitGh(['fetch', 'origin', 'main'], PUBLIC_DIR); git(['reset', '--hard', 'origin/main'], PUBLIC_DIR); } catch { /* 空仓库 */ }
+  } else {
+    try { gitGh(['fetch', 'origin', 'main'], PUBLIC_DIR); git(['reset', '--hard', 'origin/main'], PUBLIC_DIR); } catch { /* 还没推过 */ }
+  }
+  // 清空（保留 .git），再放入 HEAD 的内容
+  for (const f of fs.readdirSync(PUBLIC_DIR)) if (f !== '.git') fs.rmSync(path.join(PUBLIC_DIR, f), { recursive: true, force: true });
+  const tar = path.join(OUT, 'src.tar');
+  git(['archive', '--format=tar', '-o', tar, 'HEAD']);
+  run('tar', ['-xf', tar, '-C', PUBLIC_DIR]);
+  fs.rmSync(tar);
+  for (const f of [...NOT_PUBLIC, ...PRIVATE]) fs.rmSync(path.join(PUBLIC_DIR, f), { force: true });
+  const me = JSON.parse(run('gh', ['api', 'user']));
+  git(['config', 'user.name', me.login], PUBLIC_DIR);
+  git(['config', 'user.email', `${me.id}+${me.login}@users.noreply.github.com`], PUBLIC_DIR);
+  git(['add', '-A'], PUBLIC_DIR);
+  if (git(['status', '--porcelain'], PUBLIC_DIR)) {
+    git(['commit', '-q', '-m', `MacGlass ${version}：${notes}`], PUBLIC_DIR);
+  }
+  gitGh(['push', '-u', 'origin', 'HEAD:main'], PUBLIC_DIR);
+  console.log('源码：已推送到公开仓库');
+
+  // 4. Release：先建草稿、传完文件再公开（manifest 出现时更新包一定已经在了）
+  const notesFile = path.join(OUT, 'notes.md');
+  fs.writeFileSync(notesFile, [
+    notes,
+    '',
+    '### 下载安装',
+    '',
+    '下载下面的 **MacGlass-Setup.exe**，双击安装（Windows 10 / 11，64 位）。以后在 MacGlass 的「设置 → 软件更新」里就能直接更新，不用再下安装包。',
+    '',
+    '> 第一次运行时 Windows SmartScreen 可能提示「已保护你的电脑」：点「更多信息 → 仍要运行」。',
+    '',
+  ].join('\n'));
+  let hasRelease = true;
+  try { run('gh', ['release', 'view', tag, '--repo', REPO]); } catch { hasRelease = false; }
+  if (!hasRelease) {
+    run('gh', ['release', 'create', tag, '--repo', REPO, '--draft', '--target', 'main', '--title', `MacGlass ${version}`, '--notes-file', notesFile]);
+  }
+  run('gh', ['release', 'upload', tag, '--repo', REPO, '--clobber', setupOut, path.join(OUT, zipName)]);
+  run('gh', ['release', 'upload', tag, '--repo', REPO, '--clobber', path.join(OUT, 'manifest.json')]);
+  run('gh', ['release', 'edit', tag, '--repo', REPO, '--draft=false', '--latest', '--notes-file', notesFile]);
+  console.log(`\n已发布：https://github.com/${REPO}/releases/tag/${tag}`);
+  console.log(`下载地址：https://github.com/${REPO}/releases/latest/download/MacGlass-Setup.exe`);
+}
+
+main().catch((e) => die((e && (e.stderr || e.message)) || String(e)));

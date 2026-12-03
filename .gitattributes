@@ -1,0 +1,7 @@
+# 统一用 LF；只有 .bat/.cmd 在 Windows 上必须是 CRLF
+* text=auto eol=lf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.exe binary
+*.png binary
+*.ico binary

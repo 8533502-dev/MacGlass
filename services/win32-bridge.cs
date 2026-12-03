@@ -1,0 +1,3123 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.IO;
+using System.Management;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Web.Script.Serialization;
+using System.Windows.Automation;
+using System.Windows.Forms;
+
+namespace MacGlassBridge
+{
+    partial class Program
+    {
+        private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+        private delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
+
+        // Per-Monitor V2 DPI Awareness (critical on Windows 11 125%/150%/200% displays)
+        [DllImport("user32.dll")]
+        private static extern bool SetProcessDpiAwarenessContext(IntPtr dpiFlag);
+
+        [DllImport("user32.dll")]
+        private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern bool EnumChildWindows(IntPtr hWndParent, EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsHungAppWindow(IntPtr hWnd);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern bool QueryFullProcessImageName(IntPtr hProcess, int flags, StringBuilder exeName, ref int size);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr h);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsWindowVisible(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsIconic(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsZoomed(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
+
+        [DllImport("user32.dll", CharSet = CharSet.Auto)]
+        private static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO lpmi);
+
+        [DllImport("shell32.dll")]
+        private static extern uint SHAppBarMessage(uint dwMessage, ref APPBARDATA pData);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern uint RegisterWindowMessageW(string name);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct APPBARDATA
+        {
+            public int cbSize;
+            public IntPtr hWnd;
+            public uint uCallbackMessage;
+            public uint uEdge;
+            public RECT rc;
+            public int lParam;
+        }
+
+        [DllImport("shell32.dll")]
+        private static extern int SHQueryUserNotificationState(out int pquns);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+
+        [DllImport("user32.dll")]
+        private static extern int GetWindowTextLength(IntPtr hWnd);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+
+        [DllImport("user32.dll")]
+        private static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+
+        [DllImport("user32.dll")]
+        private static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool MoveWindow(IntPtr hWnd, int X, int Y, int nWidth, int nHeight, bool bRepaint);
+
+        [DllImport("user32.dll")]
+        private static extern bool PrintWindow(IntPtr hwnd, IntPtr hdcBlt, uint nFlags);
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmSetWindowAttribute(IntPtr hwnd, int dwAttribute, ref int pvAttribute, int cbAttribute);
+
+        // Windows Core Audio COM interfaces for real Master Volume control
+        [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
+        private class MMDeviceEnumeratorComObject { }
+
+        [Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IMMDeviceEnumerator
+        {
+            int NotImpl1();
+            [PreserveSig]
+            int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice ppDevice);
+        }
+
+        [Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IMMDevice
+        {
+            [PreserveSig]
+            int Activate(ref Guid iid, int dwClsCtx, IntPtr pActivationParams, [MarshalAs(UnmanagedType.IUnknown)] out object ppInterface);
+        }
+
+        [Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IAudioEndpointVolume
+        {
+            int RegisterControlChangeNotify(IntPtr pNotify);
+            int UnregisterControlChangeNotify(IntPtr pNotify);
+            int GetChannelCount(out uint pnChannelCount);
+            int SetMasterVolumeLevel(float fLevelDB, ref Guid pguidEventContext);
+            int SetMasterVolumeLevelScalar(float fLevel, ref Guid pguidEventContext);
+            int GetMasterVolumeLevel(out float pfLevelDB);
+            int GetMasterVolumeLevelScalar(out float pfLevel);
+            int SetChannelVolumeLevel(uint nChannel, float fLevelDB, ref Guid pguidEventContext);
+            int SetChannelVolumeLevelScalar(uint nChannel, float fLevel, ref Guid pguidEventContext);
+            int GetChannelVolumeLevel(uint nChannel, out float pfLevelDB);
+            int GetChannelVolumeLevelScalar(uint nChannel, out float pfLevel);
+            int SetMute([MarshalAs(UnmanagedType.Bool)] bool bMute, ref Guid pguidEventContext);
+            int GetMute([MarshalAs(UnmanagedType.Bool)] out bool pbMute);
+        }
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+        [DllImport("user32.dll")]
+        private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+        [DllImport("user32.dll")]
+        private static extern bool GetCursorPos(out POINT lpPoint);
+
+        [DllImport("user32.dll")]
+        private static extern bool ClipCursor(ref RECT lpRect);
+
+        [DllImport("user32.dll", EntryPoint = "ClipCursor")]
+        private static extern bool ReleaseClipCursor(IntPtr lpRect);
+
+        private delegate void WinEventDelegate(IntPtr hWinEventHook, uint eventType, IntPtr hwnd, int idObject, int idChild, uint dwEventThread, uint dwmsEventTime);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr SetWinEventHook(uint eventMin, uint eventMax, IntPtr hmodWinEventProc, WinEventDelegate lpfnWinEventProc, uint idProcess, uint idThread, uint dwFlags);
+
+        [DllImport("user32.dll")]
+        private static extern bool UnhookWinEvent(IntPtr hWinEventHook);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct POINT
+        {
+            public int X;
+            public int Y;
+        }
+
+        [DllImport("user32.dll")]
+        private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr SendMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern bool InvalidateRect(IntPtr hWnd, IntPtr lpRect, bool bErase);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern IntPtr FindWindow(string lpClassName, string lpWindowName);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern IntPtr FindWindowEx(IntPtr hwndParent, IntPtr hwndChildAfter, string lpszClass, string lpszWindow);
+
+        [DllImport("user32.dll")]
+        private static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+
+        [DllImport("user32.dll")]
+        private static extern bool LockWorkStation();
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool SystemParametersInfo(uint uiAction, uint uiParam, ref RECT pvParam, uint fWinIni);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern IntPtr SetWindowsHookEx(int idHook, LowLevelKeyboardProc lpfn, IntPtr hMod, uint dwThreadId);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool UnhookWindowsHookEx(IntPtr hhk);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+        private static extern IntPtr GetModuleHandle(string lpModuleName);
+
+        [DllImport("user32.dll")]
+        private static extern bool GetGUIThreadInfo(uint idThread, ref GUITHREADINFO lpgui);
+
+        [DllImport("user32.dll")]
+        private static extern short GetAsyncKeyState(int vKey);
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
+
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+        private static extern int SHQueryRecycleBin(string pszRootPath, ref SHQUERYRBINFO pSHQueryRBInfo);
+
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+        private static extern uint SHEmptyRecycleBin(IntPtr hwnd, string pszRootPath, uint dwFlags);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RECT
+        {
+            public int Left;
+            public int Top;
+            public int Right;
+            public int Bottom;
+        }
+
+        // 窗口真正看得见的区域（Win10/11 的 GetWindowRect 含 7px 左右看不见的缩放边框）
+        [DllImport("dwmapi.dll", EntryPoint = "DwmGetWindowAttribute")]
+        private static extern int DwmGetWindowAttributeRect(IntPtr hwnd, int dwAttribute, out RECT pvAttribute, int cbAttribute);
+        private const int DWMWA_EXTENDED_FRAME_BOUNDS = 9;
+
+        // 「最小化和最大化时显示窗口动画」开关：神奇效果期间关掉 Windows 自己的最小化动画
+        [StructLayout(LayoutKind.Sequential)]
+        private struct ANIMATIONINFO
+        {
+            public uint cbSize;
+            public int iMinAnimate;
+        }
+        [DllImport("user32.dll", EntryPoint = "SystemParametersInfo")]
+        private static extern bool SystemParametersInfoAnim(uint uiAction, uint uiParam, ref ANIMATIONINFO pvParam, uint fWinIni);
+        private const uint SPI_GETANIMATION = 0x0048;
+        private const uint SPI_SETANIMATION = 0x0049;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MONITORINFO
+        {
+            public int cbSize;
+            public RECT rcMonitor;
+            public RECT rcWork;
+            public uint dwFlags;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct GUITHREADINFO
+        {
+            public int cbSize;
+            public int flags;
+            public IntPtr hwndActive;
+            public IntPtr hwndFocus;
+            public IntPtr hwndCapture;
+            public IntPtr hwndMenuOwner;
+            public IntPtr hwndMoveSize;
+            public IntPtr hwndCaret;
+            public RECT rcCaret;
+        }
+
+        [StructLayout(LayoutKind.Sequential, Pack = 4)]
+        private struct SHQUERYRBINFO
+        {
+            public int cbSize;
+            public long i64Size;
+            public long i64NumItems;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]
+        private class MEMORYSTATUSEX
+        {
+            public uint dwLength;
+            public uint dwMemoryLoad;
+            public ulong ullTotalPhys;
+            public ulong ullAvailPhys;
+            public ulong ullTotalPageFile;
+            public ulong ullAvailPageFile;
+            public ulong ullTotalVirtual;
+            public ulong ullAvailVirtual;
+            public ulong ullAvailExtendedVirtual;
+            public MEMORYSTATUSEX() { this.dwLength = (uint)Marshal.SizeOf(typeof(MEMORYSTATUSEX)); }
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+        private static extern bool GlobalMemoryStatusEx([In, Out] MEMORYSTATUSEX lpBuffer);
+
+        private const int GWL_STYLE = -16;
+        private const int GWL_EXSTYLE = -20;
+        private const int WS_CAPTION = 0x00C00000;
+        private const int WS_THICKFRAME = 0x00040000;
+        private const int WS_BORDER = 0x00800000;
+        private const int WS_DLGFRAME = 0x00400000;
+        private const int WS_SYSMENU = 0x00080000;
+        private const int WS_EX_TOOLWINDOW = 0x00000080;
+        private const int WS_EX_APPWINDOW = 0x00040000;
+        private const int WS_EX_NOACTIVATE = 0x08000000;
+        private const uint SWP_NOSIZE = 0x0001;
+        private const uint SWP_NOMOVE = 0x0002;
+        private const uint SWP_NOZORDER = 0x0004;
+        private const uint SWP_NOACTIVATE = 0x0010;
+        private const uint SWP_FRAMECHANGED = 0x0020;
+        private const uint SWP_NOSENDCHANGING = 0x0400;
+        private const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
+        private const int DWMWCP_DONOTROUND = 1;
+        private const uint GW_OWNER = 4;
+        private const int DWMWA_CLOAKED = 14;
+        private const int SW_HIDE = 0;
+        private const int SW_SHOW = 5;
+        private const int SW_MINIMIZE = 6;
+        private const int SW_RESTORE = 9;
+        private const uint WM_CLOSE = 0x0010;
+        private const uint KEYEVENTF_KEYUP = 0x0002;
+        private const uint SPI_SETWORKAREA = 0x002F;
+        private const uint SPIF_SENDCHANGE = 0x0002;
+        private const uint MONITOR_DEFAULTTONEAREST = 2;
+        private const int WH_KEYBOARD_LL = 13;
+        private const int WM_KEYDOWN = 0x0100;
+        private const int VK_SPACE = 0x20;
+        private const int VK_CONTROL = 0x11;
+        private const int VK_MENU = 0x12;
+        private const int VK_SHIFT = 0x10;
+        private const int VK_LWIN = 0x5B;
+        private const int VK_RWIN = 0x5C;
+
+        private static readonly string IconCacheDir = Path.Combine(Path.GetTempPath(), "mac-glass-icons");
+        private static readonly string ThumbCacheDir = Path.Combine(Path.GetTempPath(), "mac-glass-thumbs");
+        private static readonly JavaScriptSerializer Json = new JavaScriptSerializer() { MaxJsonLength = 50 * 1024 * 1024 };
+
+        private static IntPtr _kbHookId = IntPtr.Zero;
+        private static LowLevelKeyboardProc _kbProc = null;
+        private const long QL_REINJECT_MARK = 0x4D474C51; // 'MGLQ'：我们补发的空格
+        private static DateTime _lastQuickLookTrigger = DateTime.MinValue;
+
+        // 常驻模式：MacGlass 每 0.5 秒要一次系统信息，每次都启动一个新进程太费 CPU。
+        // serve 从 stdin 每行读一条命令（JSON 字符串数组），执行完把输出原样写回，再写一行 \u0001END 作为结束标记。
+        // 只给一问一答的命令用（system-info、windows），常驻类命令（watchdog 等）不能走这里。
+        static bool serving = false;
+        static void RunServe()
+        {
+            serving = true;
+            var realOut = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false));
+            realOut.AutoFlush = true;
+            var input = new StreamReader(Console.OpenStandardInput(), new UTF8Encoding(false));
+            string line;
+            while ((line = input.ReadLine()) != null)
+            {
+                string result = "";
+                try
+                {
+                    var argList = Json.Deserialize<List<string>>(line);
+                    string c = argList.Count > 0 ? argList[0] : "";
+                    if (c == "system-info" || c == "windows" || c == "wallpaper" || c == "desktop-clear-top" || c == "window-shift")
+                    {
+                        var buf = new StringWriter();
+                        Console.SetOut(buf);
+                        try { Main(argList.ToArray()); }
+                        finally { Console.SetOut(realOut); }
+                        result = buf.ToString().Trim();
+                    }
+                    else result = "{\"error\":\"not allowed in serve\"}";
+                }
+                catch (Exception ex)
+                {
+                    result = Json.Serialize(new Dictionary<string, object> { { "error", ex.Message } });
+                }
+                realOut.WriteLine(result.Replace("\r", "").Replace("\n", " "));
+                realOut.WriteLine("\u0001END");
+            }
+        }
+
+        [STAThread]
+        static void Main(string[] args)
+        {
+            // Enable Per-Monitor V2 DPI Awareness before ANY screen/window metric query
+            try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch { }
+            // Safe when spawned detached with stdio: 'ignore' (no console handle!)
+            if (!serving)
+            {
+                try { Console.OutputEncoding = Encoding.UTF8; } catch { }
+            }
+            if (args.Length == 1 && args[0] == "serve")
+            {
+                RunServe();
+                return;
+            }
+            if (args.Length == 0)
+            {
+                Console.WriteLine("{\"error\":\"no command\"}");
+                return;
+            }
+
+            try
+            {
+                Directory.CreateDirectory(IconCacheDir);
+                string cmd = args[0].ToLowerInvariant();
+                switch (cmd)
+                {
+                    case "windows":
+                        ListWindows(args.Length > 1 ? int.Parse(args[1]) : 0);
+                        break;
+                    case "focus":
+                        FocusWindow(new IntPtr(long.Parse(args[1])));
+                        Console.WriteLine("{\"ok\":true}");
+                        break;
+                    case "minimize":
+                        ShowWindow(new IntPtr(long.Parse(args[1])), SW_MINIMIZE);
+                        Console.WriteLine("{\"ok\":true}");
+                        break;
+                    case "maximize-toggle":
+                        ToggleMaximizeWindow(new IntPtr(long.Parse(args[1])));
+                        Console.WriteLine("{\"ok\":true}");
+                        break;
+                    case "tile-window":
+                        TileWindow(new IntPtr(long.Parse(args[1])), args.Length > 2 ? args[2] : "fill");
+                        Console.WriteLine("{\"ok\":true}");
+                        break;
+                    case "capture-window":
+                        CaptureWindowForGenie(new IntPtr(long.Parse(args[1])));
+                        break;
+                    case "screenshot":
+                        SendThreeKeyCombo(0x5B, 0x10, 0x53); // Win+Shift+S
+                        Console.WriteLine("{\"ok\":true}");
+                        break;
+                    case "about-info":
+                        GetAboutInfo();
+                        break;
+                    case "close":
+                        PostMessage(new IntPtr(long.Parse(args[1])), WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
+                        Console.WriteLine("{\"ok\":true}");
+                        break;
+                    case "strip-frame":
+                        StripOverlayFrame(new IntPtr(long.Parse(args[1])), args.Length > 2 && args[2] == "noactivate");
+                        Console.WriteLine("{\"ok\":true}");
+                        break;
+                    case "pin-bounds":
+                        PinTopmostBounds(
+                            new IntPtr(long.Parse(args[1])),
+                            int.Parse(args[2]), int.Parse(args[3]),
+                            int.Parse(args[4]), int.Parse(args[5])
+                        );
+                        Console.WriteLine("{\"ok\":true}");
+                        break;
+                    case "taskbar":
+                        SetTaskbarVisible(args.Length > 1 && args[1].ToLowerInvariant() == "show");
+                        Console.WriteLine("{\"ok\":true}");
+                        break;
+                    case "taskbar-autohide":
+                        {
+                            // on / off / get：返回原来的状态（1 = 原来就是自动隐藏）
+                            int prev = GetTaskbarAutoHide();
+                            string a = args.Length > 1 ? args[1].ToLowerInvariant() : "get";
+                            if (a == "on") SetTaskbarAutoHide(true);
+                            else if (a == "off") { AutoHideEdge.Restore(); SetTaskbarAutoHide(false); }
+                            else if (a == "restore-edges") AutoHideEdge.Restore();
+                            else if (a == "release-edges") AutoHideEdge.Release();
+                            Console.WriteLine("{\"ok\":true,\"prev\":" + prev + ",\"now\":" + GetTaskbarAutoHide() + "}");
+                        }
+                        break;
+                    case "watchdog-stop":
+                        {
+                            // 让守护进程自己收尾（注销顶部 appbar、恢复任务栏），不要直接杀
+                            IntPtr bar = FindWindow(null, "MacGlassTopAppBar");
+                            if (bar != IntPtr.Zero) PostMessage(bar, 0x0010 /* WM_CLOSE */, IntPtr.Zero, IntPtr.Zero);
+                            for (int i = 0; i < 30 && bar != IntPtr.Zero && FindWindow(null, "MacGlassTopAppBar") != IntPtr.Zero; i++) Thread.Sleep(50);
+                            Console.WriteLine("{\"ok\":true}");
+                        }
+                        break;
+                    case "workarea":
+                        int topPx = args.Length > 1 ? int.Parse(args[1]) : 0;
+                        int botPx = args.Length > 2 ? int.Parse(args[2]) : 0;
+                        SetPrimaryWorkArea(topPx, botPx);
+                        OffsetDesktopIcons(topPx);
+                        Console.WriteLine("{\"ok\":true}");
+                        break;
+                    case "volume-get":
+                        GetMasterVolumeJson();
+                        break;
+                    case "volume-set":
+                        SetMasterVolume(int.Parse(args[1]));
+                        GetMasterVolumeJson();
+                        break;
+                    case "volume-mute-toggle":
+                        ToggleMasterMute();
+                        GetMasterVolumeJson();
+                        break;
+                    case "brightness-get":
+                        GetBrightnessJson();
+                        break;
+                    case "brightness-set":
+                        SetBrightness(int.Parse(args[1]));
+                        GetBrightnessJson();
+                        break;
+                    case "tray-apps":
+                        ListTrayApps(args.Length > 1 ? int.Parse(args[1]) : 0);
+                        break;
+                    case "wake-app":
+                        WakeApp(
+                            args.Length > 1 ? int.Parse(args[1]) : 0,
+                            args.Length > 2 ? args[2] : "",
+                            args.Length > 3 ? args[3] : "",
+                            args.Length > 4 ? long.Parse(args[4]) : 0
+                        );
+                        Console.WriteLine("{\"ok\":true}");
+                        break;
+                    case "extract-icon":
+                        string exPath = args.Length > 1 ? args[1] : "";
+                        // 开始菜单里商店应用的快捷方式（ChatGPT、Claude、Outlook…）指向 explorer.exe shell:AppsFolder\应用ID：
+                        // 按 explorer.exe 取图标就成了黄色文件夹，改成按商店应用取
+                        exPath = ResolveAppsFolderShortcut(exPath);
+                        string exKey = exPath.StartsWith("shell:", StringComparison.OrdinalIgnoreCase)
+                            ? "app-" + exPath.Substring(exPath.LastIndexOf('\\') + 1).Replace('!', '_')
+                            : Path.GetFileNameWithoutExtension(exPath) + "-" + ((uint)exPath.ToLowerInvariant().GetHashCode()).ToString("x");
+                        string exIconPath = GetCachedIconPath(exPath, exKey);
+                        Console.WriteLine(Json.Serialize(new Dictionary<string, object>
+                        {
+                            { "iconPath", exIconPath },
+                            { "iconDataUrl", FileToDataUrl(exIconPath) }
+                        }));
+                        break;
+                    case "kill-pid":
+                        KillProcessById(int.Parse(args[1]));
+                        Console.WriteLine("{\"ok\":true}");
+                        break;
+                    case "arrange-desktop":
+                        string mode = args.Length > 1 ? args[1].ToLowerInvariant() : "mac";
+                        int arranged = ArrangeDesktopIcons(mode);
+                        Console.WriteLine(Json.Serialize(new Dictionary<string, object> { { "ok", true }, { "count", arranged }, { "mode", mode } }));
+                        break;
+                    case "anim-guard":
+                        RunAnimGuard(args.Length > 1 ? int.Parse(args[1]) : 0, args.Length > 2 ? int.Parse(args[2]) : -1);
+                        break;
+                    case "watchdog":
+                        RunWatchdog(int.Parse(args[1]), args.Length > 2 ? int.Parse(args[2]) : 0, args.Length > 3 ? int.Parse(args[3]) : -1);
+                        break;
+                    case "quicklook-daemon":
+                        RunQuickLookDaemon(args.Length > 1 ? int.Parse(args[1]) : 0);
+                        break;
+                    case "selected-file":
+                        string sf = GetSelectedExplorerOrDesktopFile();
+                        Console.WriteLine(Json.Serialize(new Dictionary<string, object> { { "path", sf ?? "" } }));
+                        break;
+                    case "wallpaper":
+                        PrintWallpaper();
+                        break;
+                    case "desktop-clear-top":
+                        int movedIcons = DesktopClearTop(args.Length > 1 ? int.Parse(args[1]) : 40);
+                        Console.WriteLine("{\"ok\":true,\"moved\":" + movedIcons + "}");
+                        break;
+                    case "apps2":
+                        ListInstalledAppsV2();
+                        break;
+                    case "sleep":
+                        Console.WriteLine("{\"ok\":true}");
+                        Console.Out.Flush();
+                        SetSuspendState(false, false, false);
+                        break;
+                    case "system-info":
+                        GetSystemInfo(args.Length > 1 ? int.Parse(args[1]) : 0);
+                        break;
+                    case "media":
+                        SendMediaKey(args.Length > 1 ? args[1].ToLowerInvariant() : "playpause");
+                        Console.WriteLine("{\"ok\":true}");
+                        break;
+                    case "lock":
+                        LockWorkStation();
+                        Console.WriteLine("{\"ok\":true}");
+                        break;
+                    case "window-shift":
+                        {
+                            // window-shift <hwnd> <竖直平移量（物理像素，向下为正）> <毫秒>
+                            string r = WindowShift.Run((IntPtr)long.Parse(args[1]), int.Parse(args[2]), args.Length > 3 ? int.Parse(args[3]) : 280);
+                            Console.WriteLine("{\"ok\":true,\"result\":\"" + r + "\"}");
+                        }
+                        break;
+                    case "reveal-desktop":
+                        {
+                            string m = args.Length > 1 ? args[1].ToLowerInvariant() : "toggle";
+                            int n;
+                            if (m == "on") n = RevealDesktop.On();
+                            else if (m == "off") n = RevealDesktop.Off();
+                            else n = RevealDesktop.IsOn() ? -RevealDesktop.Off() : RevealDesktop.On();
+                            Console.WriteLine("{\"ok\":true,\"moved\":" + n + ",\"on\":" + (RevealDesktop.IsOn() ? "true" : "false") + "}");
+                        }
+                        break;
+                    case "show-desktop":
+                        SendKeyCombo(0x5B, 0x44); // Win+D
+                        Console.WriteLine("{\"ok\":true}");
+                        break;
+                    case "mission-control":
+                        SendKeyCombo(0x5B, 0x09); // Win+Tab (Windows Task View = macOS Mission Control)
+                        Console.WriteLine("{\"ok\":true}");
+                        break;
+                    case "space-left":
+                        SendThreeKeyCombo(0x11, 0x5B, 0x25); // Ctrl+Win+Left
+                        Console.WriteLine("{\"ok\":true}");
+                        break;
+                    case "space-right":
+                        SendThreeKeyCombo(0x11, 0x5B, 0x27); // Ctrl+Win+Right
+                        Console.WriteLine("{\"ok\":true}");
+                        break;
+                    case "apps":
+                        ListInstalledApps();
+                        break;
+                    case "recycle-empty":
+                        SHEmptyRecycleBin(IntPtr.Zero, null, 0x00000001 | 0x00000002 | 0x00000004);
+                        Console.WriteLine("{\"ok\":true}");
+                        break;
+                    default:
+                        // 拆到 win32-bridge-*.cs 里的功能各自登记命令（AddCommandHandler）
+                        if (!DispatchExtraCommand(args)) Console.WriteLine("{\"error\":\"unknown command\"}");
+                        break;
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine(Json.Serialize(new Dictionary<string, object> { { "error", ex.Message } }));
+            }
+        }
+
+        static void StripOverlayFrame(IntPtr hWnd, bool noActivate)
+        {
+            if (hWnd == IntPtr.Zero) return;
+            int style = GetWindowLong(hWnd, GWL_STYLE);
+            style &= ~(WS_CAPTION | WS_THICKFRAME | WS_BORDER | WS_DLGFRAME | WS_SYSMENU);
+            SetWindowLong(hWnd, GWL_STYLE, style);
+
+            int ex = GetWindowLong(hWnd, GWL_EXSTYLE);
+            ex |= WS_EX_TOOLWINDOW;
+            ex &= ~WS_EX_APPWINDOW;
+            if (noActivate) ex |= WS_EX_NOACTIVATE;
+            SetWindowLong(hWnd, GWL_EXSTYLE, ex);
+
+            try
+            {
+                int pref = DWMWCP_DONOTROUND;
+                DwmSetWindowAttribute(hWnd, DWMWA_WINDOW_CORNER_PREFERENCE, ref pref, Marshal.SizeOf(typeof(int)));
+            }
+            catch { }
+
+            SetWindowPos(hWnd, IntPtr.Zero, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        }
+
+        static void PinTopmostBounds(IntPtr hWnd, int x, int y, int w, int h)
+        {
+            if (hWnd == IntPtr.Zero) return;
+            SetWindowPos(hWnd, new IntPtr(-1), x, y, w, h, SWP_NOACTIVATE | SWP_NOSENDCHANGING);
+        }
+
+        static void SetPrimaryWorkArea(int topPhysicalPx, int bottomPhysicalPx)
+        {
+            var bounds = Screen.PrimaryScreen.Bounds;
+            var rect = new RECT
+            {
+                Left = bounds.Left,
+                Top = bounds.Top + Math.Max(0, topPhysicalPx),
+                Right = bounds.Right,
+                Bottom = bounds.Bottom - Math.Max(0, bottomPhysicalPx)
+            };
+            SystemParametersInfo(SPI_SETWORKAREA, 0, ref rect, SPIF_SENDCHANGE);
+        }
+
+        // Push Windows Desktop icon canvas (SHELLDLL_DefView) cleanly below the top Menu Bar!
+        static IntPtr FindDesktopDefView()
+        {
+            IntPtr progman = FindWindow("Progman", null);
+            IntPtr defView = FindWindowEx(progman, IntPtr.Zero, "SHELLDLL_DefView", null);
+            if (defView != IntPtr.Zero) return defView;
+
+            IntPtr worker = IntPtr.Zero;
+            while ((worker = FindWindowEx(IntPtr.Zero, worker, "WorkerW", null)) != IntPtr.Zero)
+            {
+                defView = FindWindowEx(worker, IntPtr.Zero, "SHELLDLL_DefView", null);
+                if (defView != IntPtr.Zero) return defView;
+            }
+            return IntPtr.Zero;
+        }
+
+        static void OffsetDesktopIcons(int topPhysicalPx)
+        {
+            // Never resize/move SHELLDLL_DefView directly — on Windows 11 it can blank out the wallpaper layer!
+            // Desktop icons stay cleanly below the top Menu Bar via ArrangeDesktopIcons (padTop = 44px).
+        }
+
+        static IAudioEndpointVolume GetAudioEndpoint()
+        {
+            var enumerator = (IMMDeviceEnumerator)(new MMDeviceEnumeratorComObject());
+            IMMDevice device;
+            enumerator.GetDefaultAudioEndpoint(0, 1, out device); // eRender=0, eMultimedia=1
+            Guid iid = typeof(IAudioEndpointVolume).GUID;
+            object obj;
+            device.Activate(ref iid, 23, IntPtr.Zero, out obj); // CLSCTX_ALL=23
+            return (IAudioEndpointVolume)obj;
+        }
+
+        static void GetMasterVolumeJson()
+        {
+            try
+            {
+                var ep = GetAudioEndpoint();
+                float level;
+                bool muted;
+                ep.GetMasterVolumeLevelScalar(out level);
+                ep.GetMute(out muted);
+                Console.WriteLine(Json.Serialize(new Dictionary<string, object>
+                {
+                    { "ok", true },
+                    { "volume", (int)Math.Round(level * 100) },
+                    { "muted", muted }
+                }));
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine(Json.Serialize(new Dictionary<string, object> { { "ok", false }, { "volume", 50 }, { "muted", false }, { "error", ex.Message } }));
+            }
+        }
+
+        static void SetMasterVolume(int pct)
+        {
+            try
+            {
+                var ep = GetAudioEndpoint();
+                float clamped = Math.Max(0f, Math.Min(1f, pct / 100f));
+                Guid ctx = Guid.Empty;
+                ep.SetMasterVolumeLevelScalar(clamped, ref ctx);
+                if (clamped > 0f) ep.SetMute(false, ref ctx);
+            }
+            catch { }
+        }
+
+        static void ToggleMasterMute()
+        {
+            try
+            {
+                var ep = GetAudioEndpoint();
+                bool muted;
+                ep.GetMute(out muted);
+                Guid ctx = Guid.Empty;
+                ep.SetMute(!muted, ref ctx);
+            }
+            catch { }
+        }
+
+        static void GetBrightnessJson()
+        {
+            try
+            {
+                using (var searcher = new ManagementObjectSearcher("root\\WMI", "SELECT CurrentBrightness FROM WmiMonitorBrightness"))
+                {
+                    foreach (ManagementObject obj in searcher.Get())
+                    {
+                        int val = Convert.ToInt32(obj["CurrentBrightness"]);
+                        Console.WriteLine(Json.Serialize(new Dictionary<string, object> { { "ok", true }, { "supported", true }, { "brightness", val } }));
+                        return;
+                    }
+                }
+            }
+            catch { }
+            Console.WriteLine("{\"ok\":true,\"supported\":false,\"brightness\":80}");
+        }
+
+        static void SetBrightness(int pct)
+        {
+            try
+            {
+                byte val = (byte)Math.Max(5, Math.Min(100, pct));
+                using (var searcher = new ManagementObjectSearcher("root\\WMI", "SELECT * FROM WmiMonitorBrightnessMethods"))
+                {
+                    foreach (ManagementObject obj in searcher.Get())
+                    {
+                        obj.InvokeMethod("WmiSetBrightness", new object[] { (uint)1, val });
+                        return;
+                    }
+                }
+            }
+            catch { }
+        }
+
+        // 从一张大截图生成 Dock 用的缩略图（保持比例，最宽 240）
+        static bool MakeThumbFromFile(string src, string dst, int maxW)
+        {
+            try
+            {
+                using (var img = Image.FromFile(src))
+                {
+                    double scale = img.Width > maxW ? (double)maxW / img.Width : 1.0;
+                    int tw = Math.Max(1, (int)Math.Round(img.Width * scale)), th = Math.Max(1, (int)Math.Round(img.Height * scale));
+                    using (var bmp = new Bitmap(tw, th, PixelFormat.Format24bppRgb))
+                    {
+                        using (var g = Graphics.FromImage(bmp))
+                        {
+                            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                            g.PixelOffsetMode = PixelOffsetMode.Half;
+                            g.DrawImage(img, 0, 0, tw, th);
+                        }
+                        string tmp = dst + ".tmp";
+                        SaveJpeg(bmp, tmp, 88);
+                        if (File.Exists(dst)) File.Delete(dst);
+                        File.Move(tmp, dst);
+                    }
+                }
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        // Dock 缩略图：窗口看得见的部分、保持比例。最小化的窗口用最小化前那一刻的截图（神奇效果用的同一张），动画落地时不会跳图
+        static string CaptureWindowThumb(IntPtr hWnd, bool isMinimized)
+        {
+            try
+            {
+                Directory.CreateDirectory(ThumbCacheDir);
+                string id = hWnd.ToInt64().ToString();
+                string outFile = Path.Combine(ThumbCacheDir, "win-" + id + ".jpg");
+                DateTime outTime = File.Exists(outFile) ? File.GetLastWriteTimeUtc(outFile) : DateTime.MinValue;
+                if (isMinimized)
+                {
+                    foreach (var name in new[] { "genie-" + id + ".jpg", "genie-fg-" + id + ".jpg" })
+                    {
+                        string src = Path.Combine(ThumbCacheDir, name);
+                        if (File.Exists(src) && File.GetLastWriteTimeUtc(src) > outTime)
+                        {
+                            MakeThumbFromFile(src, outFile, 240);
+                            break;
+                        }
+                    }
+                    return File.Exists(outFile) ? outFile : "";
+                }
+                // 每个窗口最多 8 秒截一次，省 CPU
+                if (outTime != DateTime.MinValue && (DateTime.UtcNow - outTime).TotalSeconds < 8) return outFile;
+                RECT vis;
+                if (CaptureVisibleToFile(hWnd, outFile, 240, out vis)) return outFile;
+                return File.Exists(outFile) ? outFile : "";
+            }
+            catch
+            {
+                return "";
+            }
+        }
+
+        // 任务栏「自动隐藏」：打开后资源管理器就不再给任务栏留底部那一条，最大化/全屏窗口能用满整个屏幕
+        static int GetTaskbarAutoHide()
+        {
+            var abd = new APPBARDATA();
+            abd.cbSize = Marshal.SizeOf(typeof(APPBARDATA));
+            abd.hWnd = FindExplorerTrayWnd();
+            return ((int)SHAppBarMessage(4 /* ABM_GETSTATE */, ref abd) & 1) != 0 ? 1 : 0;
+        }
+
+        static void SetTaskbarAutoHide(bool on)
+        {
+            var abd = new APPBARDATA();
+            abd.cbSize = Marshal.SizeOf(typeof(APPBARDATA));
+            abd.hWnd = FindExplorerTrayWnd();
+            int cur = (int)SHAppBarMessage(4 /* ABM_GETSTATE */, ref abd);
+            abd.lParam = (cur & 2) | (on ? 1 : 0); // 保留 ABS_ALWAYSONTOP
+            SHAppBarMessage(10 /* ABM_SETSTATE */, ref abd);
+        }
+
+        static void RestoreDefaultWorkArea()
+        {
+            // Query actual Shell_TrayWnd height if present, fallback to 48px
+            int trayHeight = 48;
+            try
+            {
+                IntPtr tray = FindExplorerTrayWnd();
+                if (tray != IntPtr.Zero)
+                {
+                    RECT r;
+                    if (GetWindowRect(tray, out r) && (r.Bottom - r.Top) > 20 && (r.Bottom - r.Top) < 160)
+                    {
+                        trayHeight = r.Bottom - r.Top;
+                    }
+                }
+            }
+            catch { }
+            SetPrimaryWorkArea(0, trayHeight);
+        }
+
+        static void SendKeyCombo(byte modVk, byte keyVk)
+        {
+            keybd_event(modVk, 0, 0, UIntPtr.Zero);
+            keybd_event(keyVk, 0, 0, UIntPtr.Zero);
+            keybd_event(keyVk, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+            keybd_event(modVk, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+        }
+
+        static void SendThreeKeyCombo(byte mod1, byte mod2, byte keyVk)
+        {
+            keybd_event(mod1, 0, 0, UIntPtr.Zero);
+            keybd_event(mod2, 0, 0, UIntPtr.Zero);
+            keybd_event(keyVk, 0, 0, UIntPtr.Zero);
+            keybd_event(keyVk, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+            keybd_event(mod2, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+            keybd_event(mod1, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+        }
+
+        static string GetWindowClassName(IntPtr hWnd)
+        {
+            if (hWnd == IntPtr.Zero) return "";
+            var sb = new StringBuilder(256);
+            GetClassName(hWnd, sb, sb.Capacity);
+            return sb.ToString();
+        }
+
+        static bool IsTypingInEditControl(IntPtr fg)
+        {
+            try
+            {
+                uint pid;
+                uint tid = GetWindowThreadProcessId(fg, out pid);
+                var gti = new GUITHREADINFO();
+                gti.cbSize = Marshal.SizeOf(typeof(GUITHREADINFO));
+                if (GetGUIThreadInfo(tid, ref gti))
+                {
+                    if (gti.hwndCaret != IntPtr.Zero) return true;
+                    string focusCls = GetWindowClassName(gti.hwndFocus);
+                    if (focusCls.IndexOf("Edit", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        focusCls.IndexOf("RichEdit", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        focusCls.IndexOf("TextBox", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        focusCls.IndexOf("Search", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        return true;
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        static string GetSelectedExplorerOrDesktopFile()
+        {
+            IntPtr fg = GetForegroundWindow();
+            if (fg == IntPtr.Zero) return null;
+            string cls = GetWindowClassName(fg);
+            bool isExplorer = cls == "CabinetWClass" || cls == "ExploreWClass";
+            bool isDesktop = cls == "Progman" || cls == "WorkerW";
+            if (!isExplorer && !isDesktop) return null;
+
+            try
+            {
+                Type shellType = Type.GetTypeFromProgID("Shell.Application");
+                if (shellType == null) return null;
+                dynamic shell = Activator.CreateInstance(shellType);
+                dynamic windows = shell.Windows();
+                int count = (int)windows.Count;
+
+                if (isExplorer)
+                {
+                    long fgVal = fg.ToInt64();
+                    for (int i = 0; i < count; i++)
+                    {
+                        try
+                        {
+                            dynamic win = windows.Item(i);
+                            if (win == null) continue;
+                            long hwnd = Convert.ToInt64(win.HWND);
+                            if (hwnd == fgVal)
+                            {
+                                dynamic selected = win.Document.SelectedItems();
+                                if (selected != null && (int)selected.Count > 0)
+                                {
+                                    dynamic item = selected.Item(0);
+                                    return (string)item.Path;
+                                }
+                            }
+                        }
+                        catch { }
+                    }
+                }
+                else if (isDesktop)
+                {
+                    try
+                    {
+                        object empty = Type.Missing;
+                        int desktopHwnd = 0;
+                        dynamic deskWin = windows.FindWindowSW(ref empty, ref empty, 8, out desktopHwnd, 1);
+                        if (deskWin != null)
+                        {
+                            dynamic selected = deskWin.Document.SelectedItems();
+                            if (selected != null && (int)selected.Count > 0)
+                            {
+                                dynamic item = selected.Item(0);
+                                return (string)item.Path;
+                            }
+                        }
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        // 快速查看从哪里「长」出来：桌面上 = 选中图标的位置；资源管理器窗口里 = 鼠标在窗口里就从鼠标处，否则从窗口中间
+        static List<object> GetQuickLookOrigin()
+        {
+            IntPtr fg = GetForegroundWindow();
+            string cls = GetWindowClassName(fg);
+            if (cls == "Progman" || cls == "WorkerW")
+            {
+                IntPtr defView = FindDesktopDefView();
+                IntPtr lv = defView == IntPtr.Zero ? IntPtr.Zero : FindWindowEx(defView, IntPtr.Zero, "SysListView32", null);
+                if (lv == IntPtr.Zero) return null;
+                int sel = (int)SendMessage(lv, 0x100C /* LVM_GETNEXTITEM */, new IntPtr(-1), new IntPtr(2 /* LVNI_SELECTED */));
+                if (sel < 0) return null;
+                uint pid;
+                GetWindowThreadProcessId(lv, out pid);
+                IntPtr hProc = OpenProcess(0x0008 | 0x0010 | 0x0020, false, pid);
+                if (hProc == IntPtr.Zero) return null;
+                IntPtr remote = VirtualAllocEx(hProc, IntPtr.Zero, (UIntPtr)16, 0x1000 | 0x2000, 0x04);
+                try
+                {
+                    if (remote == IntPtr.Zero) return null;
+                    byte[] buf = new byte[16];
+                    BitConverter.GetBytes(1 /* LVIR_ICON */).CopyTo(buf, 0);
+                    IntPtr io;
+                    WriteProcessMemory(hProc, remote, buf, 16, out io);
+                    if (SendMessage(lv, 0x100E /* LVM_GETITEMRECT */, new IntPtr(sel), remote) == IntPtr.Zero) return null;
+                    ReadProcessMemory(hProc, remote, buf, 16, out io);
+                    RECT lr;
+                    GetWindowRect(lv, out lr);
+                    int l = BitConverter.ToInt32(buf, 0) + lr.Left, t = BitConverter.ToInt32(buf, 4) + lr.Top;
+                    int r = BitConverter.ToInt32(buf, 8) + lr.Left, b = BitConverter.ToInt32(buf, 12) + lr.Top;
+                    return new List<object> { l, t, r, b };
+                }
+                finally
+                {
+                    if (remote != IntPtr.Zero) VirtualFreeEx(hProc, remote, UIntPtr.Zero, 0x8000);
+                    CloseHandle(hProc);
+                }
+            }
+            RECT wr;
+            if (!GetWindowRect(fg, out wr)) return null;
+            POINT pt;
+            int cx = (wr.Left + wr.Right) / 2, cy = (wr.Top + wr.Bottom) / 2;
+            if (GetCursorPos(out pt) && pt.X >= wr.Left && pt.X < wr.Right && pt.Y >= wr.Top && pt.Y < wr.Bottom) { cx = pt.X; cy = pt.Y; }
+            return new List<object> { cx - 32, cy - 32, cx + 32, cy + 32 };
+        }
+
+        static void RunQuickLookDaemon(int parentPid)
+        {
+            if (parentPid > 0)
+            {
+                var watcher = new Thread(() =>
+                {
+                    try { Process.GetProcessById(parentPid).WaitForExit(); } catch { }
+                    Application.Exit();
+                }) { IsBackground = true };
+                watcher.Start();
+            }
+
+            // 键盘钩子里只做判断、不调 COM：资源管理器卡顿时同步调 COM 会让全局打字卡住，超时后 Windows 还会悄悄卸掉钩子。
+            // 空格先吞掉，交给后台 STA 线程去查选中的文件；没选中文件就把空格原样补发回去（带标记，钩子放行）。
+            var qlQueue = new System.Collections.Concurrent.BlockingCollection<bool>();
+            var qlWorker = new Thread(() =>
+            {
+                foreach (var _ in qlQueue.GetConsumingEnumerable())
+                {
+                    string filePath = "";
+                    try { filePath = GetSelectedExplorerOrDesktopFile(); } catch { }
+                    if (!string.IsNullOrEmpty(filePath) && (File.Exists(filePath) || Directory.Exists(filePath)))
+                    {
+                        lock (Console.Out)
+                        {
+                            var evt = new Dictionary<string, object> { { "event", "quicklook" }, { "path", filePath } };
+                            try { var o = GetQuickLookOrigin(); if (o != null) evt["origin"] = o; } catch { }
+                            Console.WriteLine(Json.Serialize(evt));
+                            Console.Out.Flush();
+                        }
+                    }
+                    else
+                    {
+                        keybd_event((byte)VK_SPACE, 0, 0, (UIntPtr)(ulong)QL_REINJECT_MARK);
+                        keybd_event((byte)VK_SPACE, 0, KEYEVENTF_KEYUP, (UIntPtr)(ulong)QL_REINJECT_MARK);
+                    }
+                }
+            }) { IsBackground = true };
+            qlWorker.SetApartmentState(ApartmentState.STA);
+            qlWorker.Start();
+
+            _kbProc = (nCode, wParam, lParam) =>
+            {
+                if (nCode >= 0 && wParam == (IntPtr)WM_KEYDOWN)
+                {
+                    int vkCode = Marshal.ReadInt32(lParam);
+                    long extra = Marshal.ReadIntPtr(lParam, 16).ToInt64(); // KBDLLHOOKSTRUCT.dwExtraInfo
+                    if (vkCode == VK_SPACE && extra != QL_REINJECT_MARK)
+                    {
+                        bool modHeld = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0 ||
+                                       (GetAsyncKeyState(VK_MENU) & 0x8000) != 0 ||
+                                       (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0 ||
+                                       (GetAsyncKeyState(VK_LWIN) & 0x8000) != 0 ||
+                                       (GetAsyncKeyState(VK_RWIN) & 0x8000) != 0;
+
+                        if (!modHeld && (DateTime.UtcNow - _lastQuickLookTrigger).TotalMilliseconds > 220)
+                        {
+                            IntPtr fg = GetForegroundWindow();
+                            string cls = GetWindowClassName(fg);
+                            if ((cls == "CabinetWClass" || cls == "ExploreWClass" || cls == "Progman" || cls == "WorkerW") && !IsTypingInEditControl(fg))
+                            {
+                                _lastQuickLookTrigger = DateTime.UtcNow;
+                                qlQueue.Add(true);
+                                return (IntPtr)1;
+                            }
+                        }
+                    }
+                }
+                return CallNextHookEx(_kbHookId, nCode, wParam, lParam);
+            };
+
+            using (var curProc = Process.GetCurrentProcess())
+            using (var curMod = curProc.MainModule)
+            {
+                _kbHookId = SetWindowsHookEx(WH_KEYBOARD_LL, _kbProc, GetModuleHandle(curMod.ModuleName), 0);
+            }
+
+            // Also listen for ANY native window minimize (EVENT_SYSTEM_MINIMIZESTART = 0x0016) so Genie Effect plays even on native Windows '—' button!
+            WinEventDelegate minProc = (hHook, evType, hwnd, idObj, idChild, thread, time) =>
+            {
+                try
+                {
+                    if (hwnd == IntPtr.Zero || idObj != 0) return;
+                    uint pid;
+                    GetWindowThreadProcessId(hwnd, out pid);
+                    if (parentPid > 0 && pid == (uint)parentPid) return;
+                    lock (Console.Out)
+                    {
+                        Console.WriteLine(Json.Serialize(new Dictionary<string, object>
+                        {
+                            { "event", "minimize-start" },
+                            { "hwnd", hwnd.ToInt64().ToString() }
+                        }));
+                        Console.Out.Flush();
+                    }
+                }
+                catch { }
+            };
+            IntPtr minHook = SetWinEventHook(0x0016, 0x0016, IntPtr.Zero, minProc, 0, 0, 0x0002);
+
+            WinEventDelegate fgProc = (hHook, evType, hwnd, idObj, idChild, thread, time) =>
+            {
+                try
+                {
+                    if (hwnd == IntPtr.Zero || idObj != 0) return;
+                    bool overlay = IsScreenshotOverlay(hwnd, parentPid);
+                    lock (Console.Out)
+                    {
+                        Console.WriteLine(Json.Serialize(new Dictionary<string, object>
+                        {
+                            { "event", "foreground" },
+                            { "hwnd", hwnd.ToInt64().ToString() },
+                            { "overlay", overlay }
+                        }));
+                        Console.Out.Flush();
+                    }
+                }
+                catch { }
+            };
+            IntPtr fgHook = SetWinEventHook(0x0003 /* EVENT_SYSTEM_FOREGROUND */, 0x0003, IntPtr.Zero, fgProc, 0, 0, 0x0002);
+
+            Application.Run();
+            if (minHook != IntPtr.Zero) UnhookWinEvent(minHook);
+            if (fgHook != IntPtr.Zero) UnhookWinEvent(fgHook);
+            GC.KeepAlive(minProc);
+            GC.KeepAlive(fgProc);
+            if (_kbHookId != IntPtr.Zero) UnhookWindowsHookEx(_kbHookId);
+        }
+
+        static bool IsForegroundFullscreen(IntPtr fg, int excludePid)
+        {
+            if (fg == IntPtr.Zero) return false;
+            try
+            {
+                string cls = GetWindowClassName(fg);
+                if (cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd")
+                    return false;
+
+                uint pid;
+                GetWindowThreadProcessId(fg, out pid);
+                if (excludePid > 0 && pid == (uint)excludePid) return false;
+                if (GetProcInfo(pid).Name.Equals("electron", StringComparison.OrdinalIgnoreCase)) return false;
+
+                // 1. Shell notification state (QUNS_RUNNING_D3D_FULL_SCREEN=3, QUNS_PRESENTATION_MODE=4)
+                int quns = 0;
+                if (SHQueryUserNotificationState(out quns) == 0 && (quns == 3 || quns == 4))
+                {
+                    return true;
+                }
+
+                // 截图工具的遮罩不算全屏应用（由 IsScreenshotOverlay 单独处理：只把 MacGlass 变透明，截完马上回来）
+                if (IsScreenshotOverlay(fg, excludePid)) return false;
+                if (!IsWindowVisible(fg)) return false;
+
+                // A standard maximized desktop app (with WS_THICKFRAME + WS_MAXIMIZE) is NOT a fullscreen video/game!
+                int style = GetWindowLong(fg, GWL_STYLE);
+                bool hasThickFrame = (style & WS_THICKFRAME) != 0;
+                bool hasCaption = (style & WS_CAPTION) == WS_CAPTION;
+                if (IsZoomed(fg) && (hasThickFrame || hasCaption))
+                {
+                    return false;
+                }
+
+                // 2. Borderless fullscreen check (e.g. F11 browser video, borderless game)
+                RECT winRect;
+                if (!GetWindowRect(fg, out winRect)) return false;
+                IntPtr hMon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+                var mi = new MONITORINFO { cbSize = Marshal.SizeOf(typeof(MONITORINFO)) };
+                if (!GetMonitorInfo(hMon, ref mi)) return false;
+
+                bool exactMonitorCover =
+                    winRect.Left == mi.rcMonitor.Left &&
+                    winRect.Top == mi.rcMonitor.Top &&
+                    winRect.Right == mi.rcMonitor.Right &&
+                    winRect.Bottom == mi.rcMonitor.Bottom;
+
+                return exactMonitorCover;
+            }
+            catch { return false; }
+        }
+
+
+
+        // ================= 2026-12-02：截图遮罩识别、壁纸、睡眠、桌面图标让开菜单栏、应用清单 =================
+
+        // 截图工具的全屏遮罩（PixPin、Snipaste、微信/QQ 截图、Win+Shift+S…）：前台是置顶窗口且盖住整个主屏，或是已知截图进程
+        // 其他文件里的命令：static readonly bool _reg = AddCommandHandler(Handler); Handler 认得命令就处理并返回 true
+        static System.Collections.Generic.List<Func<string[], bool>> extraCommandHandlers;
+        static bool AddCommandHandler(Func<string[], bool> h)
+        {
+            if (extraCommandHandlers == null) extraCommandHandlers = new System.Collections.Generic.List<Func<string[], bool>>();
+            extraCommandHandlers.Add(h);
+            return true;
+        }
+        static bool DispatchExtraCommand(string[] args)
+        {
+            if (extraCommandHandlers == null) return false;
+            foreach (var h in extraCommandHandlers) if (h(args)) return true;
+            return false;
+        }
+
+        static bool IsScreenshotOverlay(IntPtr fg, int excludePid)
+        {
+            if (fg == IntPtr.Zero) return false;
+            try
+            {
+                string cls = GetWindowClassName(fg);
+                if (cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd") return false;
+                // 截完以后截图工具的窗口常常还是「前台」但已经藏起来了，这时不能再算遮罩
+                if (!IsWindowVisible(fg) || IsIconic(fg)) return false;
+                uint pid;
+                GetWindowThreadProcessId(fg, out pid);
+                if (excludePid > 0 && pid == (uint)excludePid) return false;
+                string pn = GetProcInfo(pid).Name.ToLowerInvariant();
+                if (pn == "screenclippinghost" || pn == "snippingtool" || pn == "snipaste" || pn == "pixpin" ||
+                    pn == "sharex" || pn == "fscapture" || pn == "qqscreenshot" || pn == "screencapture" || pn == "feishu_screenshot")
+                {
+                    // 截图工具平时也有普通窗口（设置窗口等），要盖住屏幕才算
+                    RECT rr;
+                    IntPtr hm = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+                    var mi0 = new MONITORINFO { cbSize = Marshal.SizeOf(typeof(MONITORINFO)) };
+                    if (GetWindowRect(fg, out rr) && GetMonitorInfo(hm, ref mi0) &&
+                        (rr.Right - rr.Left) >= (mi0.rcMonitor.Right - mi0.rcMonitor.Left) * 9 / 10 &&
+                        (rr.Bottom - rr.Top) >= (mi0.rcMonitor.Bottom - mi0.rcMonitor.Top) * 9 / 10) return true;
+                }
+                int ex = GetWindowLong(fg, GWL_EXSTYLE);
+                if ((ex & 0x00000008 /* WS_EX_TOPMOST */) == 0) return false;
+                int st = GetWindowLong(fg, GWL_STYLE);
+                if ((st & WS_CAPTION) == WS_CAPTION) return false;
+                RECT r;
+                if (!GetWindowRect(fg, out r)) return false;
+                IntPtr hMon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+                var mi = new MONITORINFO { cbSize = Marshal.SizeOf(typeof(MONITORINFO)) };
+                if (!GetMonitorInfo(hMon, ref mi)) return false;
+                return r.Left <= mi.rcMonitor.Left && r.Top <= mi.rcMonitor.Top && r.Right >= mi.rcMonitor.Right && r.Bottom >= mi.rcMonitor.Bottom;
+            }
+            catch { return false; }
+        }
+
+        // 当前壁纸文件（幻灯片 / Windows 聚焦时用系统转码后的那张）
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "SystemParametersInfoW")]
+        private static extern bool SystemParametersInfoStr(uint action, uint param, StringBuilder buf, uint winIni);
+
+        static void PrintWallpaper()
+        {
+            string p = "";
+            try
+            {
+                var sb = new StringBuilder(1024);
+                if (SystemParametersInfoStr(0x0073 /* SPI_GETDESKWALLPAPER */, (uint)sb.Capacity, sb, 0)) p = sb.ToString();
+            }
+            catch { }
+            if (string.IsNullOrEmpty(p) || !File.Exists(p))
+            {
+                string t = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), @"Microsoft\Windows\Themes\TranscodedWallpaper");
+                if (File.Exists(t)) p = t;
+            }
+            long mtime = 0;
+            try { if (File.Exists(p)) mtime = File.GetLastWriteTimeUtc(p).Ticks; } catch { }
+            Console.WriteLine(Json.Serialize(new Dictionary<string, object> { { "path", p ?? "" }, { "mtime", mtime.ToString() } }));
+        }
+
+        [DllImport("powrprof.dll", SetLastError = true)]
+        private static extern bool SetSuspendState(bool hibernate, bool forceCritical, bool disableWakeEvent);
+
+        // ---------- 桌面图标：被菜单栏挡住的挪到下面空格子里（只动挡住的那几个） ----------
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr VirtualAllocEx(IntPtr hProcess, IntPtr addr, UIntPtr size, uint allocType, uint protect);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool VirtualFreeEx(IntPtr hProcess, IntPtr addr, UIntPtr size, uint freeType);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool ReadProcessMemory(IntPtr hProcess, IntPtr baseAddr, byte[] buffer, int size, out IntPtr read);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool WriteProcessMemory(IntPtr hProcess, IntPtr baseAddr, byte[] buffer, int size, out IntPtr written);
+
+        // 被菜单栏挡住的桌面图标挪到同一列下面的空位。只看主屏范围内的图标（多屏时别的屏上的不动）。
+        // 坐标：LVM_GETITEMPOSITION 给的是「视图坐标」，减去 LVM_GETORIGIN 才是列表控件里的坐标，再加控件左上角才是屏幕坐标
+        static int DesktopClearTop(int topPx)
+        {
+            IntPtr defView = FindDesktopDefView();
+            if (defView == IntPtr.Zero) return 0;
+            IntPtr lv = FindWindowEx(defView, IntPtr.Zero, "SysListView32", "FolderView");
+            if (lv == IntPtr.Zero) lv = FindWindowEx(defView, IntPtr.Zero, "SysListView32", null);
+            if (lv == IntPtr.Zero) return 0;
+            int count = (int)SendMessage(lv, 0x1004 /* LVM_GETITEMCOUNT */, IntPtr.Zero, IntPtr.Zero);
+            if (count <= 0) return 0;
+            RECT lvRect;
+            GetWindowRect(lv, out lvRect);
+            var pb = System.Windows.Forms.Screen.PrimaryScreen.Bounds;
+            int bandScreen = pb.Top + topPx;
+
+            uint pid;
+            GetWindowThreadProcessId(lv, out pid);
+            IntPtr hProc = OpenProcess(0x0008 | 0x0010 | 0x0020 /* VM_OPERATION|VM_READ|VM_WRITE */, false, pid);
+            if (hProc == IntPtr.Zero) return 0;
+            IntPtr remote = VirtualAllocEx(hProc, IntPtr.Zero, (UIntPtr)16, 0x1000 | 0x2000, 0x04);
+            int moved = 0;
+            try
+            {
+                if (remote == IntPtr.Zero) return 0;
+                byte[] buf = new byte[8];
+                IntPtr read;
+                int ox = 0, oy = 0;
+                if (SendMessage(lv, 0x1029 /* LVM_GETORIGIN */, IntPtr.Zero, remote) != IntPtr.Zero || true)
+                {
+                    if (ReadProcessMemory(hProc, remote, buf, 8, out read))
+                    {
+                        ox = BitConverter.ToInt32(buf, 0);
+                        oy = BitConverter.ToInt32(buf, 4);
+                    }
+                }
+                // 视图坐标 → 屏幕坐标：sx = vx - ox + lvRect.Left
+                var sxs = new int[count];
+                var sys = new int[count];
+                var vxs = new int[count];
+                var vys = new int[count];
+                for (int i = 0; i < count; i++)
+                {
+                    SendMessage(lv, 0x1010 /* LVM_GETITEMPOSITION */, new IntPtr(i), remote);
+                    ReadProcessMemory(hProc, remote, buf, 8, out read);
+                    vxs[i] = BitConverter.ToInt32(buf, 0);
+                    vys[i] = BitConverter.ToInt32(buf, 4);
+                    sxs[i] = vxs[i] - ox + lvRect.Left;
+                    sys[i] = vys[i] - oy + lvRect.Top;
+                }
+                int spacing = (int)SendMessage(lv, 0x1033 /* LVM_GETITEMSPACING */, IntPtr.Zero, IntPtr.Zero);
+                int cellW = Math.Max(60, spacing & 0xFFFF);
+                int cellH = Math.Max(60, (spacing >> 16) & 0xFFFF);
+                for (int i = 0; i < count; i++)
+                {
+                    // 只管主屏上、图标顶边在菜单栏里的
+                    if (sxs[i] < pb.Left - cellW / 2 || sxs[i] >= pb.Right) continue;
+                    if (sys[i] < pb.Top - cellH / 2 || sys[i] >= bandScreen) continue;
+                    // 「将图标与网格对齐」默认开着：只往下挪几十像素会被吸回第一行，所以至少往下挪一整格
+                    int ny = Math.Max(bandScreen + 2, sys[i] + cellH);
+                    bool placed = false;
+                    while (ny + cellH < pb.Bottom)
+                    {
+                        bool busy = false;
+                        for (int j = 0; j < count; j++)
+                        {
+                            if (j == i) continue;
+                            if (Math.Abs(sxs[j] - sxs[i]) < cellW / 2 && Math.Abs(sys[j] - ny) < cellH * 3 / 4) { busy = true; break; }
+                        }
+                        if (!busy) { placed = true; break; }
+                        ny += cellH;
+                    }
+                    if (!placed) continue;
+                    int nvy = ny - lvRect.Top + oy;
+                    SendMessage(lv, 0x100F /* LVM_SETITEMPOSITION */, new IntPtr(i), new IntPtr(((nvy & 0xFFFF) << 16) | (vxs[i] & 0xFFFF)));
+                    sys[i] = ny;
+                    moved++;
+                }
+            }
+            finally
+            {
+                if (remote != IntPtr.Zero) VirtualFreeEx(hProc, remote, UIntPtr.Zero, 0x8000);
+                CloseHandle(hProc);
+            }
+            return moved;
+        }
+
+        // ---------- 应用清单：开始菜单快捷方式（带目标路径、所在文件夹）+ 商店应用（shell:AppsFolder 里的 AUMID） ----------
+        static void ListInstalledAppsV2()
+        {
+            var results = new List<Dictionary<string, object>>();
+            var seenLnk = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            string[] roots = new[]
+            {
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), @"Microsoft\Windows\Start Menu\Programs"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), @"Microsoft\Windows\Start Menu\Programs")
+            };
+            dynamic wsh = null;
+            try { wsh = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell")); } catch { }
+            foreach (var root in roots)
+            {
+                if (!Directory.Exists(root)) continue;
+                var files = new List<string>();
+                CollectLnkFiles(root, files);
+                foreach (var file in files)
+                {
+                    if (!seenLnk.Add(file)) continue;
+                    string target = "", args = "";
+                    if (wsh != null && file.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase))
+                    {
+                        try
+                        {
+                            dynamic sc = wsh.CreateShortcut(file);
+                            target = (string)sc.TargetPath ?? "";
+                            args = (string)sc.Arguments ?? "";
+                        }
+                        catch { }
+                    }
+                    string rel = file.Substring(root.Length).TrimStart('\\');
+                    string folder = Path.GetDirectoryName(rel) ?? "";
+                    results.Add(new Dictionary<string, object>
+                    {
+                        { "name", Path.GetFileNameWithoutExtension(file) },
+                        { "path", file },
+                        { "target", target },
+                        { "args", args },
+                        { "folder", folder },
+                        { "source", "startmenu" }
+                    });
+                }
+            }
+            // 商店应用（计算器、照片、设置、Spotify…）开始菜单里没有 .lnk
+            try
+            {
+                dynamic shellApp = Activator.CreateInstance(Type.GetTypeFromProgID("Shell.Application"));
+                dynamic apps = shellApp.NameSpace("shell:AppsFolder");
+                if (apps != null)
+                {
+                    foreach (dynamic item in apps.Items())
+                    {
+                        string p = "", n = "";
+                        try { p = (string)item.Path; n = (string)item.Name; } catch { continue; }
+                        if (string.IsNullOrEmpty(p) || p.IndexOf('!') < 0) continue;
+                        results.Add(new Dictionary<string, object>
+                        {
+                            { "name", n },
+                            { "path", "shell:AppsFolder\\" + p },
+                            { "target", "" },
+                            { "args", "" },
+                            { "folder", "" },
+                            { "aumid", p },
+                            { "source", "store" }
+                        });
+                    }
+                }
+            }
+            catch { }
+            Console.WriteLine(Json.Serialize(results));
+        }
+
+        // ---------- 进程信息：不枚举全部进程（Process.GetProcessById 每次都会），直接按 pid 查路径；结果缓存 20 秒 ----------
+        class ProcInfo
+        {
+            public string Name = "";
+            public string Path = "";
+            public string AppName = "";
+            public DateTime At;
+        }
+        static readonly Dictionary<uint, ProcInfo> procCache = new Dictionary<uint, ProcInfo>();
+        static readonly Dictionary<string, string> appNameCache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        static ProcInfo GetProcInfo(uint pid)
+        {
+            ProcInfo hit;
+            lock (procCache)
+            {
+                if (procCache.TryGetValue(pid, out hit) && (DateTime.UtcNow - hit.At).TotalSeconds < 20) return hit;
+            }
+            var info = new ProcInfo { At = DateTime.UtcNow };
+            IntPtr h = OpenProcess(0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */, false, pid);
+            if (h != IntPtr.Zero)
+            {
+                try
+                {
+                    var sb = new StringBuilder(1024);
+                    int size = sb.Capacity;
+                    if (QueryFullProcessImageName(h, 0, sb, ref size)) info.Path = sb.ToString();
+                }
+                finally { CloseHandle(h); }
+            }
+            if (info.Path.Length > 0) info.Name = System.IO.Path.GetFileNameWithoutExtension(info.Path);
+            else
+            {
+                try { using (var p = Process.GetProcessById((int)pid)) info.Name = p.ProcessName; } catch { }
+            }
+            info.AppName = GetAppDisplayName(info.Path, info.Name);
+            lock (procCache)
+            {
+                if (procCache.Count > 400) procCache.Clear();
+                procCache[pid] = info;
+            }
+            return info;
+        }
+
+        // 菜单栏 / Dock 上显示的应用名：用 exe 的「文件说明」（Microsoft Edge、微信），没有就用进程名
+        static string GetAppDisplayName(string exePath, string procName)
+        {
+            if (string.Equals(procName, "explorer", StringComparison.OrdinalIgnoreCase)) return "访达";
+            if (string.IsNullOrEmpty(exePath)) return procName;
+            string cached;
+            lock (appNameCache) { if (appNameCache.TryGetValue(exePath, out cached)) return cached; }
+            string name = procName;
+            try
+            {
+                var vi = FileVersionInfo.GetVersionInfo(exePath);
+                string d = (vi.FileDescription ?? "").Trim();
+                string p = (vi.ProductName ?? "").Trim();
+                if (d.Length > 0 && d.Length <= 32 && !d.ToLowerInvariant().EndsWith(".exe")) name = d;
+                else if (p.Length > 0 && p.Length <= 32) name = p;
+            }
+            catch { }
+            lock (appNameCache) { appNameCache[exePath] = name; }
+            return name;
+        }
+
+        // UWP 应用（计算器、设置、照片…）的顶层窗口属于 ApplicationFrameHost，真正的应用在子窗口 Windows.UI.Core.CoreWindow 里
+        static uint ResolveAppPid(IntPtr hWnd, uint pid, ref ProcInfo info)
+        {
+            if (!string.Equals(info.Name, "ApplicationFrameHost", StringComparison.OrdinalIgnoreCase)) return pid;
+            uint found = 0;
+            EnumChildWindows(hWnd, (child, lp) =>
+            {
+                uint cpid;
+                GetWindowThreadProcessId(child, out cpid);
+                if (cpid != 0 && cpid != pid) { found = cpid; return false; }
+                return true;
+            }, IntPtr.Zero);
+            if (found == 0) return pid;
+            info = GetProcInfo(found);
+            return found;
+        }
+
+        // UWP 应用的彩色图标：从 AppxManifest.xml 找 Square44x44Logo，取最大的 targetsize 版本
+        static string GetUwpIconPath(string exePath, string procName)
+        {
+            try
+            {
+                string dir = System.IO.Path.GetDirectoryName(exePath);
+                string manifest = System.IO.Path.Combine(dir ?? "", "AppxManifest.xml");
+                if (!File.Exists(manifest)) return "";
+                string safeName = string.Join("_", procName.Split(System.IO.Path.GetInvalidFileNameChars()));
+                string outFile = System.IO.Path.Combine(IconCacheDir, "uwp-" + safeName + ".png");
+                if (File.Exists(outFile)) return outFile;
+                string xml = File.ReadAllText(manifest);
+                var m = System.Text.RegularExpressions.Regex.Match(xml, "Square44x44Logo=\"([^\"]+)\"");
+                if (!m.Success) m = System.Text.RegularExpressions.Regex.Match(xml, "<Logo>([^<]+)</Logo>");
+                if (!m.Success) return "";
+                string rel = m.Groups[1].Value.Replace('/', '\\');
+                string logoDir = System.IO.Path.Combine(dir, System.IO.Path.GetDirectoryName(rel) ?? "");
+                string baseName = System.IO.Path.GetFileNameWithoutExtension(rel);
+                if (!Directory.Exists(logoDir)) return "";
+                string best = "";
+                int bestScore = -1;
+                foreach (var file in Directory.GetFiles(logoDir, baseName + "*.png"))
+                {
+                    string fn = System.IO.Path.GetFileName(file).ToLowerInvariant();
+                    int score = 0;
+                    var t = System.Text.RegularExpressions.Regex.Match(fn, "targetsize-(\\d+)");
+                    var sc = System.Text.RegularExpressions.Regex.Match(fn, "scale-(\\d+)");
+                    if (t.Success) score = Math.Min(int.Parse(t.Groups[1].Value), 256) * 10;
+                    else if (sc.Success) score = int.Parse(sc.Groups[1].Value) * 44 / 100 * 10;
+                    if (fn.Contains("altform-unplated")) score += 5; // 不带底板的版本，和 Dock 上别的图标一致
+                    if (fn.Contains("contrast-")) score -= 10000;
+                    if (fn.Contains("altform-lightunplated")) score -= 3;
+                    if (score > bestScore) { bestScore = score; best = file; }
+                }
+                if (best.Length == 0) return "";
+                Directory.CreateDirectory(IconCacheDir);
+                File.Copy(best, outFile, true);
+                return outFile;
+            }
+            catch { return ""; }
+        }
+
+        static string GetWindowTitleText(IntPtr h)
+        {
+            int len = GetWindowTextLength(h);
+            if (len <= 0) return "";
+            var sb = new StringBuilder(len + 1);
+            GetWindowText(h, sb, sb.Capacity);
+            return sb.ToString();
+        }
+
+        static void ListWindows(int excludePid)
+        {
+            IntPtr fg = GetForegroundWindow();
+            var list = new List<Dictionary<string, object>>();
+
+            EnumWindows((hWnd, lParam) =>
+            {
+                if (!IsWindowVisible(hWnd)) return true;
+                int len = GetWindowTextLength(hWnd);
+                if (len == 0) return true;
+
+                int exStyle = GetWindowLong(hWnd, GWL_EXSTYLE);
+                if ((exStyle & WS_EX_TOOLWINDOW) != 0) return true;
+                if (GetWindow(hWnd, GW_OWNER) != IntPtr.Zero && (exStyle & WS_EX_APPWINDOW) == 0) return true;
+
+                int cloaked = 0;
+                DwmGetWindowAttribute(hWnd, DWMWA_CLOAKED, out cloaked, Marshal.SizeOf(typeof(int)));
+                if (cloaked != 0) return true;
+
+                uint pid;
+                GetWindowThreadProcessId(hWnd, out pid);
+                if (excludePid > 0 && pid == (uint)excludePid) return true;
+
+                var sb = new StringBuilder(len + 1);
+                GetWindowText(hWnd, sb, sb.Capacity);
+                string title = sb.ToString();
+                if (string.IsNullOrWhiteSpace(title)) return true;
+
+                ProcInfo info = GetProcInfo(pid);
+                if (info.Name.Length == 0) return true;
+                if (info.Name.Equals("TextInputHost", StringComparison.OrdinalIgnoreCase)) return true;
+                if (title == "Program Manager" || title == "Windows Input Experience") return true;
+                bool isUwp = info.Name.Equals("ApplicationFrameHost", StringComparison.OrdinalIgnoreCase);
+                pid = ResolveAppPid(hWnd, pid, ref info);
+                string procName = info.Name;
+                string exePath = info.Path;
+                string appName = isUwp ? title : info.AppName;
+
+                string iconPath = isUwp ? GetUwpIconPath(exePath, procName) : "";
+                if (iconPath.Length == 0) iconPath = GetCachedIconPath(exePath, procName);
+                string clsName = GetWindowClassName(hWnd);
+                bool minimized = IsIconic(hWnd);
+                // 「未响应」的程序截图会卡住整个列表，跳过，用上次的缩略图
+                string thumbPath;
+                if (IsHungAppWindow(hWnd))
+                {
+                    string cached = Path.Combine(ThumbCacheDir, "win-" + hWnd.ToInt64().ToString() + ".jpg");
+                    thumbPath = File.Exists(cached) ? cached : "";
+                }
+                else thumbPath = CaptureWindowThumb(hWnd, minimized);
+                list.Add(new Dictionary<string, object>
+                {
+                    { "hwnd", hWnd.ToInt64().ToString() },
+                    { "pid", pid },
+                    { "title", title },
+                    { "processName", procName },
+                    { "appName", appName },
+                    { "isUwp", isUwp },
+                    { "isHung", IsHungAppWindow(hWnd) },
+                    { "className", clsName },
+                    { "exePath", exePath },
+                    { "isMinimized", minimized },
+                    { "isMaximized", IsZoomed(hWnd) },
+                    { "isForeground", hWnd == fg },
+                    { "iconPath", iconPath },
+                    { "iconDataUrl", "" },
+                    { "thumbPath", thumbPath }
+                });
+                return true;
+            }, IntPtr.Zero);
+
+            Console.WriteLine(Json.Serialize(list));
+        }
+
+        static string FileToDataUrl(string filePath)
+        {
+            if (string.IsNullOrEmpty(filePath) || !File.Exists(filePath)) return "";
+            try
+            {
+                byte[] bytes = File.ReadAllBytes(filePath);
+                return "data:image/png;base64," + Convert.ToBase64String(bytes);
+            }
+            catch { return ""; }
+        }
+
+        // ---------- 大图标：系统图标列表的 256px（SHIL_JUMBO），程序没带大图标时退回 48px；Dock 放大后也清晰 ----------
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct SHFILEINFOW
+        {
+            public IntPtr hIcon;
+            public int iIcon;
+            public uint dwAttributes;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string szDisplayName;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 80)] public string szTypeName;
+        }
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+        private static extern IntPtr SHGetFileInfo(string path, uint attrs, ref SHFILEINFOW info, uint size, uint flags);
+        [DllImport("shell32.dll", EntryPoint = "#727")]
+        private static extern int SHGetImageList(int iImageList, ref Guid riid, out IImageList ppv);
+        [DllImport("user32.dll")]
+        private static extern bool DestroyIcon(IntPtr hIcon);
+
+        [ComImport, Guid("46EB5926-582E-4017-9FDF-E8998DAA0950"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IImageList
+        {
+            [PreserveSig] int Add(IntPtr hbmImage, IntPtr hbmMask, ref int pi);
+            [PreserveSig] int ReplaceIcon(int i, IntPtr hicon, ref int pi);
+            [PreserveSig] int SetOverlayImage(int iImage, int iOverlay);
+            [PreserveSig] int Replace(int i, IntPtr hbmImage, IntPtr hbmMask);
+            [PreserveSig] int AddMasked(IntPtr hbmImage, int crMask, ref int pi);
+            [PreserveSig] int Draw(IntPtr pimldp);
+            [PreserveSig] int Remove(int i);
+            [PreserveSig] int GetIcon(int i, int flags, ref IntPtr picon);
+        }
+
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct ICONINFO { public bool fIcon; public int xHotspot; public int yHotspot; public IntPtr hbmMask; public IntPtr hbmColor; }
+        [StructLayout(LayoutKind.Sequential)]
+        struct BITMAPINFOHEADER
+        {
+            public int biSize; public int biWidth; public int biHeight; public short biPlanes; public short biBitCount;
+            public int biCompression; public int biSizeImage; public int biXPelsPerMeter; public int biYPelsPerMeter; public int biClrUsed; public int biClrImportant;
+        }
+        [StructLayout(LayoutKind.Sequential)]
+        struct BITMAPSIMPLE { public int bmType; public int bmWidth; public int bmHeight; public int bmWidthBytes; public short bmPlanes; public short bmBitsPixel; public IntPtr bmBits; }
+        [DllImport("user32.dll")] private static extern bool GetIconInfo(IntPtr hIcon, out ICONINFO info);
+        [DllImport("gdi32.dll")] private static extern int GetObject(IntPtr h, int size, out BITMAPSIMPLE bmp);
+        [DllImport("gdi32.dll")] private static extern int GetDIBits(IntPtr hdc, IntPtr hbm, uint start, uint lines, byte[] bits, ref BITMAPINFOHEADER bmi, uint usage);
+        [DllImport("gdi32.dll")] private static extern bool DeleteObject(IntPtr h);
+        [DllImport("user32.dll")] private static extern IntPtr GetDC(IntPtr hWnd);
+        [DllImport("user32.dll")] private static extern int ReleaseDC(IntPtr hWnd, IntPtr hdc);
+
+        // HICON → 带透明通道的 Bitmap（Icon.ToBitmap 在部分系统上会丢透明，背景变黑）
+        static Bitmap IconToArgbBitmap(IntPtr hIcon)
+        {
+            ICONINFO ii;
+            if (!GetIconInfo(hIcon, out ii)) return null;
+            try
+            {
+                if (ii.hbmColor == IntPtr.Zero) return Icon.FromHandle(hIcon).ToBitmap();
+                BITMAPSIMPLE bm;
+                GetObject(ii.hbmColor, Marshal.SizeOf(typeof(BITMAPSIMPLE)), out bm);
+                int w = bm.bmWidth, h = bm.bmHeight;
+                if (w <= 0 || h <= 0) return null;
+                var bmi = new BITMAPINFOHEADER { biSize = Marshal.SizeOf(typeof(BITMAPINFOHEADER)), biWidth = w, biHeight = -h, biPlanes = 1, biBitCount = 32 };
+                byte[] px = new byte[w * h * 4];
+                IntPtr dc = GetDC(IntPtr.Zero);
+                try { GetDIBits(dc, ii.hbmColor, 0, (uint)h, px, ref bmi, 0); }
+                finally { ReleaseDC(IntPtr.Zero, dc); }
+                bool hasAlpha = false;
+                for (int i = 3; i < px.Length; i += 4) if (px[i] != 0) { hasAlpha = true; break; }
+                if (!hasAlpha) return Icon.FromHandle(hIcon).ToBitmap(); // 老式无透明通道图标，用遮罩
+                var bmp = new Bitmap(w, h, PixelFormat.Format32bppArgb);
+                var data = bmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+                for (int y = 0; y < h; y++) Marshal.Copy(px, y * w * 4, new IntPtr(data.Scan0.ToInt64() + y * data.Stride), w * 4);
+                bmp.UnlockBits(data);
+                return bmp;
+            }
+            finally
+            {
+                if (ii.hbmColor != IntPtr.Zero) DeleteObject(ii.hbmColor);
+                if (ii.hbmMask != IntPtr.Zero) DeleteObject(ii.hbmMask);
+            }
+        }
+
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+        private static extern int SHParseDisplayName(string name, IntPtr bindCtx, out IntPtr pidl, uint sfgaoIn, out uint sfgaoOut);
+        [DllImport("shell32.dll", EntryPoint = "SHGetFileInfoW")]
+        private static extern IntPtr SHGetFileInfoPidl(IntPtr pidl, uint attrs, ref SHFILEINFOW info, uint size, uint flags);
+        [DllImport("ole32.dll")]
+        private static extern void CoTaskMemFree(IntPtr p);
+
+        static Bitmap GetSystemIcon(string path, int listId)
+        {
+            var info = new SHFILEINFOW();
+            // SHGFI_SYSICONINDEX = 0x4000；shell: 开头（商店应用）先解析成 PIDL，再加 SHGFI_PIDL = 0x8
+            if (path.StartsWith("shell:", StringComparison.OrdinalIgnoreCase))
+            {
+                IntPtr pidl; uint outAttr;
+                if (SHParseDisplayName(path, IntPtr.Zero, out pidl, 0, out outAttr) != 0 || pidl == IntPtr.Zero) return null;
+                try
+                {
+                    if (SHGetFileInfoPidl(pidl, 0, ref info, (uint)Marshal.SizeOf(typeof(SHFILEINFOW)), 0x4000 | 0x8) == IntPtr.Zero) return null;
+                }
+                finally { CoTaskMemFree(pidl); }
+            }
+            else if (SHGetFileInfo(path, 0, ref info, (uint)Marshal.SizeOf(typeof(SHFILEINFOW)), 0x4000) == IntPtr.Zero) return null;
+            Guid iid = new Guid("46EB5926-582E-4017-9FDF-E8998DAA0950");
+            IImageList list;
+            if (SHGetImageList(listId, ref iid, out list) != 0 || list == null) return null;
+            IntPtr hIcon = IntPtr.Zero;
+            try
+            {
+                if (list.GetIcon(info.iIcon, 1 /* ILD_TRANSPARENT */, ref hIcon) != 0 || hIcon == IntPtr.Zero) return null;
+                return IconToArgbBitmap(hIcon);
+            }
+            finally
+            {
+                if (hIcon != IntPtr.Zero) DestroyIcon(hIcon);
+                Marshal.ReleaseComObject(list);
+            }
+        }
+
+        // 不透明像素的范围（判断 256 的图里是不是只有左上角一个小图标）
+        static Rectangle OpaqueBounds(Bitmap bmp)
+        {
+            int minX = bmp.Width, minY = bmp.Height, maxX = -1, maxY = -1;
+            var data = bmp.LockBits(new Rectangle(0, 0, bmp.Width, bmp.Height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            try
+            {
+                byte[] px = new byte[data.Stride * bmp.Height];
+                Marshal.Copy(data.Scan0, px, 0, px.Length);
+                for (int y = 0; y < bmp.Height; y++)
+                    for (int x = 0; x < bmp.Width; x++)
+                        if (px[y * data.Stride + x * 4 + 3] > 16)
+                        {
+                            if (x < minX) minX = x;
+                            if (y < minY) minY = y;
+                            if (x > maxX) maxX = x;
+                            if (y > maxY) maxY = y;
+                        }
+            }
+            finally { bmp.UnlockBits(data); }
+            return maxX < 0 ? Rectangle.Empty : Rectangle.FromLTRB(minX, minY, maxX + 1, maxY + 1);
+        }
+
+        static string ResolveAppsFolderShortcut(string path)
+        {
+            if (string.IsNullOrEmpty(path) || !path.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase) || !File.Exists(path)) return path;
+            try
+            {
+                dynamic wsh = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
+                dynamic sc = wsh.CreateShortcut(path);
+                string target = (string)sc.TargetPath ?? "";
+                string a = ((string)sc.Arguments ?? "").Trim().Trim('"');
+                if (Path.GetFileName(target).Equals("explorer.exe", StringComparison.OrdinalIgnoreCase) &&
+                    a.StartsWith("shell:AppsFolder\\", StringComparison.OrdinalIgnoreCase) && a.IndexOf(' ') < 0)
+                    return a;
+            }
+            catch { }
+            return path;
+        }
+
+        static string GetCachedIconPath(string exePath, string procName)
+        {
+            bool isShell = exePath != null && exePath.StartsWith("shell:", StringComparison.OrdinalIgnoreCase);
+            if (string.IsNullOrEmpty(exePath) || (!isShell && !File.Exists(exePath))) return "";
+            try
+            {
+                string safeName = string.Join("_", procName.Split(Path.GetInvalidFileNameChars()));
+                // 商店应用换了取法，用新文件名，旧缓存里的黄色文件夹图标不再用
+                string outFile = Path.Combine(IconCacheDir, safeName + (isShell ? "-v3.png" : "-xl.png"));
+                if (File.Exists(outFile)) return outFile;
+                Bitmap best = null;
+                try
+                {
+                    // 商店应用：先直接拿安装包里的 Logo 文件（最可靠），再试资源管理器画的图标
+                    if (isShell)
+                    {
+                        string logo = GetPackagedAppLogo(exePath.Substring(exePath.LastIndexOf('\\') + 1));
+                        if (logo.Length > 0)
+                        {
+                            try { using (var src = new Bitmap(logo)) best = new Bitmap(src); } catch { best = null; }
+                        }
+                    }
+                    if (isShell && best == null) best = GetShellItemImage(exePath, 256);
+                    if (best == null) best = GetSystemIcon(exePath, 4 /* SHIL_JUMBO 256 */);
+                    if (best != null)
+                    {
+                        var r = OpaqueBounds(best);
+                        if (r.Width <= 64 && r.Height <= 64) { best.Dispose(); best = null; } // 程序只带小图标
+                    }
+                    if (best == null) best = GetSystemIcon(exePath, 2 /* SHIL_EXTRALARGE 48 */);
+                }
+                catch { best = null; }
+                if (best == null && !isShell)
+                {
+                    using (Icon ico = Icon.ExtractAssociatedIcon(exePath))
+                    {
+                        if (ico != null) best = ico.ToBitmap();
+                    }
+                }
+                if (best != null)
+                {
+                    using (best) best.Save(outFile, ImageFormat.Png);
+                }
+                return File.Exists(outFile) ? outFile : "";
+            }
+            catch { return ""; }
+        }
+
+        static void FocusWindow(IntPtr hWnd)
+        {
+            if (IsIconic(hWnd)) ShowWindow(hWnd, SW_RESTORE);
+            SetForegroundWindow(hWnd);
+        }
+
+        static string GetFriendlyAppName(string procName, string exePath)
+        {
+            var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                { "Weixin", "微信" },
+                { "WeChat", "微信" },
+                { "clash-verge", "Clash Verge" },
+                { "Clash for Windows", "Clash" },
+                { "v2rayN", "v2rayN" },
+                { "QQ", "QQ" },
+                { "Feishu", "飞书" },
+                { "DingTalk", "钉钉" },
+                { "Snipaste", "Snipaste" },
+                { "PixPin", "PixPin" },
+                { "cloudmusic", "网易云音乐" },
+                { "QQMusic", "QQ音乐" },
+                { "Spotify", "Spotify" },
+                { "steam", "Steam" },
+                { "obs64", "OBS Studio" },
+                { "Everything", "Everything" },
+                { "OneDrive", "OneDrive" },
+                { "utools", "uTools" },
+                { "PowerToys", "PowerToys" }
+            };
+            if (map.ContainsKey(procName)) return map[procName];
+            try
+            {
+                if (!string.IsNullOrEmpty(exePath) && File.Exists(exePath))
+                {
+                    var vi = FileVersionInfo.GetVersionInfo(exePath);
+                    if (!string.IsNullOrWhiteSpace(vi.FileDescription) && vi.FileDescription.Length <= 28)
+                        return vi.FileDescription.Trim();
+                }
+            }
+            catch { }
+            return procName;
+        }
+
+        static void ListTrayApps(int excludePid)
+        {
+            // Collect any existing top-level window handle per PID (including hidden tray-minimized windows)
+            var pidToHwnd = new Dictionary<uint, IntPtr>();
+            var pidHasVisible = new HashSet<uint>();
+            EnumWindows((hWnd, lParam) =>
+            {
+                uint pid;
+                GetWindowThreadProcessId(hWnd, out pid);
+                if (pid == 0 || (excludePid > 0 && pid == (uint)excludePid)) return true;
+                int len = GetWindowTextLength(hWnd);
+                if (len > 0)
+                {
+                    if (IsWindowVisible(hWnd))
+                    {
+                        pidHasVisible.Add(pid);
+                        pidToHwnd[pid] = hWnd;
+                    }
+                    else if (!pidToHwnd.ContainsKey(pid))
+                    {
+                        pidToHwnd[pid] = hWnd;
+                    }
+                }
+                return true;
+            }, IntPtr.Zero);
+
+            var knownTrayNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                "Weixin", "WeChat", "clash-verge", "Clash", "v2rayN", "mihomo", "QQ", "TIM",
+                "Feishu", "Lark", "DingTalk", "Snipaste", "PixPin", "ShareX", "steam", "Discord",
+                "Telegram", "obs64", "Everything", "OneDrive", "cloudmusic", "QQMusic", "Spotify",
+                "utools", "PowerToys", "Listary", "Ditto", "Flameshot", "Raycast", "SunloginClient",
+                "ToDesk", "BaiduNetdisk", "AliyunDrive"
+            };
+
+            string winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows).ToLowerInvariant();
+            var results = new List<Dictionary<string, object>>();
+            var seenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var p in Process.GetProcesses())
+            {
+                try
+                {
+                    if (excludePid > 0 && p.Id == excludePid) continue;
+                    string pname = p.ProcessName;
+                    string plower = pname.ToLowerInvariant();
+                    if (plower == "electron" || plower == "win32-bridge" || plower == "explorer" ||
+                        plower.Contains("service") || plower.Contains("helper") || plower.Contains("updater") ||
+                        plower.Contains("crash") || plower.Contains("watcher") || plower == "wechatappex" ||
+                        plower == "conhost" || plower == "svchost" || plower == "runtimebroker")
+                        continue;
+
+                    string exePath = "";
+                    try { exePath = p.MainModule.FileName; } catch { continue; }
+                    if (string.IsNullOrEmpty(exePath)) continue;
+                    if (exePath.ToLowerInvariant().StartsWith(winDir)) continue;
+
+                    uint upid = (uint)p.Id;
+                    bool isKnown = knownTrayNames.Contains(pname);
+                    bool hasHiddenWin = pidToHwnd.ContainsKey(upid) && !pidHasVisible.Contains(upid);
+                    if (!isKnown && !hasHiddenWin) continue;
+
+                    if (!seenNames.Add(pname)) continue;
+
+                    IntPtr hwnd = pidToHwnd.ContainsKey(upid) ? pidToHwnd[upid] : IntPtr.Zero;
+                    string iconPath = GetCachedIconPath(exePath, pname);
+                    results.Add(new Dictionary<string, object>
+                    {
+                        { "pid", p.Id },
+                        { "processName", pname },
+                        { "name", GetFriendlyAppName(pname, exePath) },
+                        { "exePath", exePath },
+                        { "hwnd", hwnd.ToInt64().ToString() },
+                        { "iconPath", iconPath },
+                        { "iconDataUrl", FileToDataUrl(iconPath) },
+                        { "isKnown", isKnown }
+                    });
+                }
+                catch { }
+            }
+
+            // Sort known tray apps (WeChat, Clash, etc.) first
+            results.Sort((a, b) =>
+            {
+                int ka = (bool)a["isKnown"] ? 0 : 1;
+                int kb = (bool)b["isKnown"] ? 0 : 1;
+                if (ka != kb) return ka - kb;
+                return string.Compare((string)a["name"], (string)b["name"], StringComparison.OrdinalIgnoreCase);
+            });
+
+            Console.WriteLine(Json.Serialize(results));
+        }
+
+        static IntPtr FindBestMainWindowForPid(int targetPid)
+        {
+            if (targetPid <= 0) return IntPtr.Zero;
+            IntPtr best = IntPtr.Zero;
+            long bestScore = -1;
+
+            EnumWindows((hWnd, lParam) =>
+            {
+                uint pid;
+                GetWindowThreadProcessId(hWnd, out pid);
+                if (pid != (uint)targetPid) return true;
+
+                string cls = GetWindowClassName(hWnd);
+                if (cls == "IME" || cls == "MSCTFIME UI" || cls == "Default IME" ||
+                    cls.IndexOf("OleMainThread", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    cls.IndexOf("GDI+", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    cls.IndexOf("Tooltip", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    cls.IndexOf("Shadow", StringComparison.OrdinalIgnoreCase) >= 0)
+                    return true;
+
+                if (GetWindow(hWnd, GW_OWNER) != IntPtr.Zero) return true;
+
+                RECT r;
+                long area = 0;
+                if (GetWindowRect(hWnd, out r))
+                {
+                    long w = Math.Max(0, r.Right - r.Left);
+                    long h = Math.Max(0, r.Bottom - r.Top);
+                    area = w * h;
+                }
+                int titleLen = GetWindowTextLength(hWnd);
+                if (area < 40000 && titleLen == 0) return true;
+
+                long score = area + (titleLen > 0 ? 500000 : 0) + (IsWindowVisible(hWnd) ? 1000000 : 0);
+                if (score > bestScore)
+                {
+                    bestScore = score;
+                    best = hWnd;
+                }
+                return true;
+            }, IntPtr.Zero);
+
+            return best;
+        }
+
+        static bool TryInvokeTrayIconByUia(string appName, string procName)
+        {
+            try
+            {
+                var targets = new[]
+                {
+                    FindExplorerTrayWnd(),
+                    FindWindow("NotifyIconOverflowWindow", null),
+                    FindWindow("TopLevelWindowForOverflowXamlIsland", null)
+                };
+                foreach (var rootHwnd in targets)
+                {
+                    if (rootHwnd == IntPtr.Zero) continue;
+                    var root = AutomationElement.FromHandle(rootHwnd);
+                    if (root == null) continue;
+                    var buttons = root.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button));
+                    foreach (AutomationElement btn in buttons)
+                    {
+                        string bn = btn.Current.Name ?? "";
+                        if (string.IsNullOrEmpty(bn)) continue;
+                        bool match = (!string.IsNullOrEmpty(appName) && bn.IndexOf(appName, StringComparison.OrdinalIgnoreCase) >= 0) ||
+                                     (!string.IsNullOrEmpty(procName) && bn.IndexOf(procName, StringComparison.OrdinalIgnoreCase) >= 0);
+                        if (match)
+                        {
+                            object patObj;
+                            if (btn.TryGetCurrentPattern(InvokePattern.Pattern, out patObj))
+                            {
+                                ((InvokePattern)patObj).Invoke();
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        static bool GetVisibleRect(IntPtr hWnd, out RECT vis, out RECT win)
+        {
+            vis = new RECT();
+            if (!GetWindowRect(hWnd, out win)) return false;
+            RECT ext;
+            if (DwmGetWindowAttributeRect(hWnd, DWMWA_EXTENDED_FRAME_BOUNDS, out ext, Marshal.SizeOf(typeof(RECT))) == 0 &&
+                ext.Right - ext.Left > 0 && ext.Bottom - ext.Top > 0)
+                vis = ext;
+            else
+                vis = win;
+            return true;
+        }
+
+        static void SaveJpeg(Bitmap bmp, string path, long quality)
+        {
+            ImageCodecInfo codec = null;
+            foreach (var c in ImageCodecInfo.GetImageEncoders())
+            {
+                if (c.FormatID == ImageFormat.Jpeg.Guid) { codec = c; break; }
+            }
+            if (codec == null) { bmp.Save(path, ImageFormat.Jpeg); return; }
+            using (var ep = new EncoderParameters(1))
+            {
+                ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, quality);
+                bmp.Save(path, codec, ep);
+            }
+        }
+
+        // 截取窗口看得见的部分（裁掉看不见的缩放边框），按原始分辨率（最宽 maxW）存成 JPEG，返回可见区域
+        static bool CaptureVisibleToFile(IntPtr hWnd, string outPath, int maxW, out RECT vis)
+        {
+            RECT win;
+            vis = new RECT();
+            if (hWnd == IntPtr.Zero || IsIconic(hWnd) || !GetVisibleRect(hWnd, out vis, out win)) return false;
+            int ww = win.Right - win.Left, wh = win.Bottom - win.Top;
+            int vw = vis.Right - vis.Left, vh = vis.Bottom - vis.Top;
+            if (ww < 60 || wh < 60 || ww > 8000 || wh > 6000 || vw < 40 || vh < 40) return false;
+            try
+            {
+                Directory.CreateDirectory(ThumbCacheDir);
+                using (var full = new Bitmap(ww, wh, PixelFormat.Format32bppArgb))
+                {
+                    bool ok = false;
+                    using (var g = Graphics.FromImage(full))
+                    {
+                        IntPtr hdc = g.GetHdc();
+                        try { ok = PrintWindow(hWnd, hdc, 2); } // PW_RENDERFULLCONTENT
+                        finally { g.ReleaseHdc(hdc); }
+                        if (!ok)
+                        {
+                            try
+                            {
+                                g.CopyFromScreen(win.Left, win.Top, 0, 0, new Size(ww, wh), CopyPixelOperation.SourceCopy);
+                                ok = true;
+                            }
+                            catch { }
+                        }
+                    }
+                    if (!ok) return false;
+                    int ox = Math.Max(0, vis.Left - win.Left), oy = Math.Max(0, vis.Top - win.Top);
+                    int cw = Math.Min(vw, ww - ox), ch = Math.Min(vh, wh - oy);
+                    if (cw < 20 || ch < 20) return false;
+                    double scale = cw > maxW ? (double)maxW / cw : 1.0;
+                    int tw = Math.Max(1, (int)Math.Round(cw * scale)), th = Math.Max(1, (int)Math.Round(ch * scale));
+                    using (var outBmp = new Bitmap(tw, th, PixelFormat.Format24bppRgb))
+                    {
+                        using (var og = Graphics.FromImage(outBmp))
+                        {
+                            og.InterpolationMode = scale < 1 ? InterpolationMode.HighQualityBicubic : InterpolationMode.NearestNeighbor;
+                            og.PixelOffsetMode = PixelOffsetMode.Half;
+                            og.DrawImage(full, new Rectangle(0, 0, tw, th), new Rectangle(ox, oy, cw, ch), GraphicsUnit.Pixel);
+                        }
+                        string tmp = outPath + ".tmp";
+                        SaveJpeg(outBmp, tmp, 90);
+                        if (File.Exists(outPath)) File.Delete(outPath);
+                        File.Move(tmp, outPath);
+                    }
+                }
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        static Dictionary<string, int> RectJson(RECT r)
+        {
+            return new Dictionary<string, int> { { "left", r.Left }, { "top", r.Top }, { "right", r.Right }, { "bottom", r.Bottom } };
+        }
+
+        static void CaptureWindowForGenie(IntPtr hWnd)
+        {
+            RECT vis;
+            string outPath = Path.Combine(ThumbCacheDir, "genie-" + hWnd.ToInt64().ToString() + ".jpg");
+            if (!CaptureVisibleToFile(hWnd, outPath, 3840, out vis))
+            {
+                Console.WriteLine("{\"ok\":false}");
+                return;
+            }
+            Console.WriteLine(Json.Serialize(new Dictionary<string, object>
+            {
+                { "ok", true },
+                { "path", outPath },
+                { "rect", RectJson(vis) }
+            }));
+        }
+
+        // 关掉 Windows 自带的最小化/还原动画（只改本次登录，不写注册表），MacGlass 退出或崩溃都会恢复
+        static int GetMinAnimate()
+        {
+            var ai = new ANIMATIONINFO();
+            ai.cbSize = (uint)Marshal.SizeOf(typeof(ANIMATIONINFO));
+            SystemParametersInfoAnim(SPI_GETANIMATION, ai.cbSize, ref ai, 0);
+            return ai.iMinAnimate;
+        }
+
+        static void SetMinAnimate(int on)
+        {
+            var ai = new ANIMATIONINFO();
+            ai.cbSize = (uint)Marshal.SizeOf(typeof(ANIMATIONINFO));
+            ai.iMinAnimate = on;
+            SystemParametersInfoAnim(SPI_SETANIMATION, ai.cbSize, ref ai, SPIF_SENDCHANGE);
+        }
+
+        // restoreTo：MacGlass 记下的用户原设置（-1 = 没记过，用现在的值）。上一个守护进程被强杀时（比如更新覆盖文件），
+        // 现在读到的 0 可能是它没来得及恢复，所以以记下的值为准
+        static void RunAnimGuard(int parentPid, int restoreTo)
+        {
+            // 平时保持用户原来的系统动画（应用打开/关闭的缩放淡入也靠这个开关，一直关着打开软件会很生硬）；
+            // 只在 MacGlass 自己播神奇效果的那几百毫秒里收到 pause 才临时关，resume 恢复
+            int cur = GetMinAnimate();
+            int orig = restoreTo >= 0 ? restoreTo : cur;
+            if (cur != orig) SetMinAnimate(orig);
+            Console.WriteLine("{\"ok\":true,\"orig\":" + orig + "}");
+            Console.Out.Flush();
+            var done = new ManualResetEvent(false);
+            if (parentPid > 0)
+            {
+                new Thread(() =>
+                {
+                    try { Process.GetProcessById(parentPid).WaitForExit(); } catch { }
+                    done.Set();
+                }) { IsBackground = true }.Start();
+            }
+            new Thread(() =>
+            {
+                // 一行一条：pause = 临时关系统动画，resume = 恢复；其他内容或关掉标准输入 = 恢复并退出
+                try
+                {
+                    string line;
+                    while ((line = Console.In.ReadLine()) != null)
+                    {
+                        line = line.Trim();
+                        if (line == "pause") { if (orig != 0 && GetMinAnimate() != 0) SetMinAnimate(0); }
+                        else if (line == "resume") { if (orig != 0 && GetMinAnimate() == 0) SetMinAnimate(orig); }
+                        else break;
+                    }
+                }
+                catch { }
+                done.Set();
+            }) { IsBackground = true }.Start();
+            done.WaitOne();
+            if (orig != 0 && GetMinAnimate() != orig) SetMinAnimate(orig);
+        }
+
+        static void TileWindow(IntPtr hWnd, string mode)
+        {
+            if (hWnd == IntPtr.Zero) return;
+            IntPtr hMon = MonitorFromWindow(hWnd, MONITOR_DEFAULTTONEAREST);
+            MONITORINFO mi = new MONITORINFO();
+            mi.cbSize = Marshal.SizeOf(typeof(MONITORINFO));
+            if (!GetMonitorInfo(hMon, ref mi)) return;
+
+            int pad = 8;
+            int wx = mi.rcWork.Left + pad;
+            int wy = Math.Max(mi.rcWork.Top, mi.rcMonitor.Top + 34) + pad;
+            int ww = (mi.rcWork.Right - mi.rcWork.Left) - pad * 2;
+            int wh = (mi.rcWork.Bottom - wy) - pad;
+            if (ww < 320 || wh < 240) return;
+
+            ShowWindow(hWnd, SW_RESTORE);
+            string m = (mode ?? "fill").ToLowerInvariant();
+            int x = wx, y = wy, w = ww, h = wh;
+            if (m == "left")
+            {
+                w = (ww - pad) / 2;
+            }
+            else if (m == "right")
+            {
+                w = (ww - pad) / 2;
+                x = wx + w + pad;
+            }
+            else if (m == "top")
+            {
+                h = (wh - pad) / 2;
+            }
+            else if (m == "bottom")
+            {
+                h = (wh - pad) / 2;
+                y = wy + h + pad;
+            }
+            else if (m == "center")
+            {
+                w = (int)(ww * 0.74);
+                h = (int)(wh * 0.78);
+                x = wx + (ww - w) / 2;
+                y = wy + (wh - h) / 2;
+            }
+
+            SetWindowPos(hWnd, IntPtr.Zero, x, y, w, h, SWP_NOZORDER);
+            SetForegroundWindow(hWnd);
+        }
+
+        static void WakeApp(int pid, string appName, string exePath, long hwndVal)
+        {
+            string procName = !string.IsNullOrEmpty(exePath) ? Path.GetFileNameWithoutExtension(exePath) : "";
+            bool isWeChat = procName.Equals("Weixin", StringComparison.OrdinalIgnoreCase) ||
+                            procName.Equals("WeChat", StringComparison.OrdinalIgnoreCase) ||
+                            (appName != null && appName.Contains("微信"));
+
+            // Tier 1: Restore & focus existing hidden/minimized main window of this running PID
+            IntPtr hWnd = hwndVal != 0 ? new IntPtr(hwndVal) : FindBestMainWindowForPid(pid);
+            if (hWnd == IntPtr.Zero && pid > 0) hWnd = FindBestMainWindowForPid(pid);
+            if (hWnd != IntPtr.Zero)
+            {
+                ShowWindow(hWnd, SW_SHOW);
+                ShowWindow(hWnd, SW_RESTORE);
+                SetForegroundWindow(hWnd);
+                if (IsWindowVisible(hWnd)) return;
+            }
+
+            // Tier 2: For WeChat / Weixin (already logged in, hidden to tray), trigger native global hotkey Ctrl+Alt+W
+            // NEVER launch Weixin.exe again (which opens a duplicate login / shortcut window!)
+            if (isWeChat && pid > 0)
+            {
+                SendThreeKeyCombo(0x11, 0x12, 0x57); // Ctrl + Alt + W
+                return;
+            }
+
+            // Tier 3: Programmatically invoke the real Windows System Tray button via UI Automation
+            if (TryInvokeTrayIconByUia(appName, procName))
+            {
+                return;
+            }
+
+            // Tier 4: Only launch exe if process is NOT already running (prevents opening duplicate login/shortcut)
+            if (pid <= 0 && !string.IsNullOrEmpty(exePath) && File.Exists(exePath))
+            {
+                try
+                {
+                    Process.Start(new ProcessStartInfo(exePath) { UseShellExecute = true });
+                }
+                catch { }
+            }
+        }
+
+        static void KillProcessById(int pid)
+        {
+            try
+            {
+                using (var p = Process.GetProcessById(pid))
+                {
+                    p.Kill();
+                }
+            }
+            catch { }
+        }
+
+        // Arrange Windows Desktop SysListView32 icons in macOS style (top-right, vertical columns going left)
+        // Never deletes, hides, or modifies any user file!
+        static int ArrangeDesktopIcons(string mode)
+        {
+            try
+            {
+                IntPtr defView = FindDesktopDefView();
+                if (defView == IntPtr.Zero) return 0;
+                IntPtr listView = FindWindowEx(defView, IntPtr.Zero, "SysListView32", "FolderView");
+                if (listView == IntPtr.Zero) listView = FindWindowEx(defView, IntPtr.Zero, "SysListView32", null);
+                if (listView == IntPtr.Zero) return 0;
+
+                const uint LVM_GETITEMCOUNT = 0x1004;
+                const uint LVM_SETITEMPOSITION = 0x100F;
+                const uint LVM_GETITEMSPACING = 0x1033;
+                const int LVS_AUTOARRANGE = 0x0100;
+
+                int count = (int)SendMessage(listView, LVM_GETITEMCOUNT, IntPtr.Zero, IntPtr.Zero);
+                if (count <= 0) return 0;
+
+                // Ensure auto-arrange does not block manual macOS right-aligned positioning
+                int style = GetWindowLong(listView, GWL_STYLE);
+                if ((style & LVS_AUTOARRANGE) != 0)
+                {
+                    SetWindowLong(listView, GWL_STYLE, style & ~LVS_AUTOARRANGE);
+                }
+
+                RECT lvRect;
+                GetWindowRect(listView, out lvRect);
+                int lvW = Math.Max(800, lvRect.Right - lvRect.Left);
+                int lvH = Math.Max(500, lvRect.Bottom - lvRect.Top);
+
+                int spacing = (int)SendMessage(listView, LVM_GETITEMSPACING, IntPtr.Zero, IntPtr.Zero);
+                int cellW = Math.Max(88, Math.Min(140, spacing & 0xFFFF));
+                int cellH = Math.Max(92, Math.Min(140, (spacing >> 16) & 0xFFFF));
+
+                int padTop = 44; // cleanly below the 30px top Menu Bar
+                int padBottom = 104; // leave clean breathing room above bottom Dock
+                int padSide = 24;
+                int usableH = Math.Max(cellH, lvH - padTop - padBottom);
+                int maxRows = Math.Max(1, usableH / cellH);
+
+                // Build index order (for mac-grouped: keep clean column separation by grouping desktop items)
+                var indices = new List<int>();
+                for (int i = 0; i < count; i++) indices.Add(i);
+
+                if (mode == "mac-grouped")
+                {
+                    // Place every 6 items in tidy macOS right-aligned columns with generous breathing room
+                    int groupRows = Math.Min(maxRows, Math.Max(4, maxRows - 1));
+                    for (int k = 0; k < indices.Count; k++)
+                    {
+                        int col = k / groupRows;
+                        int row = k % groupRows;
+                        int x = Math.Max(padSide, lvW - padSide - cellW - col * (cellW + 8));
+                        int y = padTop + row * (cellH + 4);
+                        IntPtr lParam = new IntPtr(((y & 0xFFFF) << 16) | (x & 0xFFFF));
+                        SendMessage(listView, LVM_SETITEMPOSITION, new IntPtr(indices[k]), lParam);
+                    }
+                }
+                else
+                {
+                    for (int i = 0; i < count; i++)
+                    {
+                        int col = i / maxRows;
+                        int row = i % maxRows;
+                        int x = (mode == "win")
+                            ? padSide + col * cellW
+                            : Math.Max(padSide, lvW - padSide - cellW - col * cellW);
+                        int y = padTop + row * cellH;
+                        IntPtr lParam = new IntPtr(((y & 0xFFFF) << 16) | (x & 0xFFFF));
+                        SendMessage(listView, LVM_SETITEMPOSITION, new IntPtr(i), lParam);
+                    }
+                }
+
+                InvalidateRect(listView, IntPtr.Zero, true);
+                return count;
+            }
+            catch
+            {
+                return 0;
+            }
+        }
+
+        static void ToggleMaximizeWindow(IntPtr hWnd)
+        {
+            if (hWnd == IntPtr.Zero) return;
+            ShowWindow(hWnd, IsZoomed(hWnd) ? SW_RESTORE : 3); // SW_MAXIMIZE = 3
+        }
+
+        static void GetAboutInfo()
+        {
+            var mem = new MEMORYSTATUSEX();
+            GlobalMemoryStatusEx(mem);
+            double totalGb = Math.Round(mem.ullTotalPhys / (1024.0 * 1024.0 * 1024.0), 1);
+            var bounds = Screen.PrimaryScreen.Bounds;
+            var info = new Dictionary<string, object>
+            {
+                { "osVersion", Environment.OSVersion.VersionString },
+                { "machineName", Environment.MachineName },
+                { "cpuCount", Environment.ProcessorCount },
+                { "totalRamGb", totalGb },
+                { "resolution", bounds.Width + " × " + bounds.Height },
+                { "macGlassVersion", "v2.0 (macOS 26 Tahoe 风格)" }
+            };
+            Console.WriteLine(Json.Serialize(info));
+        }
+
+        static void SetTaskbarVisible(bool visible)
+        {
+            int cmd = visible ? SW_SHOW : SW_HIDE;
+            IntPtr tray = FindExplorerTrayWnd();
+            if (tray != IntPtr.Zero) ShowWindow(tray, cmd);
+
+            IntPtr sec = IntPtr.Zero;
+            while ((sec = FindWindowEx(IntPtr.Zero, sec, "Shell_SecondaryTrayWnd", null)) != IntPtr.Zero)
+            {
+                ShowWindow(sec, cmd);
+            }
+        }
+
+        // Native macOS windowing ceiling:
+        // 1. Floating (non-maximized) windows can NEVER be dragged above the fixed top Menu Bar (y >= topPx).
+        // 2. Maximized / Fullscreen windows are allowed to cover 100% of the screen (Menu Bar & Dock auto-hide like macOS Fullscreen!).
+        static void EnforceTopCeilingForWindows(int topPx, int excludePid)
+        {
+            if (topPx <= 0) return;
+            EnumWindows((hWnd, lParam) => { ClampWindowBelowBar(hWnd, topPx, excludePid); return true; }, IntPtr.Zero);
+        }
+
+        // 一个窗口的顶边压在菜单栏里就挪到菜单栏下面（新窗口一出现就调，不用等定时检查，免得先出现在顶上再跳下来）
+        static void ClampWindowBelowBar(IntPtr hWnd, int topPx, int excludePid)
+        {
+            var bounds = Screen.PrimaryScreen.Bounds;
+            if (!IsWindowVisible(hWnd) || IsIconic(hWnd)) return;
+            // Maximized or true fullscreen windows enter macOS Fullscreen (full screen coverage)
+            if (IsZoomed(hWnd)) return;
+
+            int exStyle = GetWindowLong(hWnd, GWL_EXSTYLE);
+            if ((exStyle & WS_EX_TOOLWINDOW) != 0) return;
+
+            string cls = GetWindowClassName(hWnd);
+            if (cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd")
+                return;
+
+            uint pid;
+            GetWindowThreadProcessId(hWnd, out pid);
+            if (pid == 0 || (excludePid > 0 && pid == (uint)excludePid)) return;
+            {
+                string pn = GetProcInfo(pid).Name;
+                if (pn.Length == 0 || pn.Equals("electron", StringComparison.OrdinalIgnoreCase) ||
+                    pn.Equals("win32-bridge", StringComparison.OrdinalIgnoreCase))
+                    return;
+            }
+
+            if (IsForegroundFullscreen(hWnd, excludePid)) return;
+
+            RECT r;
+            if (!GetWindowRect(hWnd, out r)) return;
+            if (r.Left >= bounds.Right || r.Right <= bounds.Left) return;
+
+            int workTop = bounds.Top + topPx;
+            if (r.Top < workTop && r.Top >= bounds.Top - 200)
+            {
+                int w = r.Right - r.Left;
+                int h = r.Bottom - r.Top;
+                int maxH = Math.Max(200, bounds.Bottom - workTop);
+                SetWindowPos(hWnd, IntPtr.Zero, r.Left, workTop, w, Math.Min(h, maxH), SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        }
+
+        private class TopAppBarForm : Form
+        {
+            private readonly int _topPx;
+            private readonly int _parentPid;
+            private APPBARDATA _abd;
+            private bool _registered = false;
+            private System.Windows.Forms.Timer _safetyTimer;
+            private IntPtr _moveHook = IntPtr.Zero;
+            private IntPtr _showHook = IntPtr.Zero;
+            private WinEventDelegate _showHookProc;
+            private WinEventDelegate _moveHookProc;
+            private bool _isDraggingWindow = false;
+            private bool _cursorClipped = false;
+
+            private const uint EVENT_SYSTEM_MOVESIZESTART = 0x000A;
+            private const uint EVENT_SYSTEM_MOVESIZEEND = 0x000B;
+            private const uint WINEVENT_OUTOFCONTEXT = 0x0000;
+            private const int VK_LBUTTON = 0x01;
+
+            public TopAppBarForm(int topPx, int parentPid)
+            {
+                _topPx = topPx;
+                _parentPid = parentPid;
+                FormBorderStyle = FormBorderStyle.None;
+                ShowInTaskbar = false;
+                Opacity = 0.0;
+                StartPosition = FormStartPosition.Manual;
+                var b = Screen.PrimaryScreen.Bounds;
+                Location = new Point(b.Left, b.Top);
+                Size = new Size(b.Width, Math.Max(1, topPx));
+                Text = "MacGlassTopAppBar";
+            }
+
+            private uint _abMsg;
+
+            // 和 Dock/其他工具栏一样向系统登记「顶部这一条是我的」：最大化窗口停在菜单栏下面，资源管理器也不会再把工作区改回去
+            private void RegisterTopAppBar()
+            {
+                try
+                {
+                    _abMsg = RegisterWindowMessageW("MacGlassAppBarMsg");
+                    _abd = new APPBARDATA();
+                    _abd.cbSize = Marshal.SizeOf(typeof(APPBARDATA));
+                    _abd.hWnd = Handle;
+                    _abd.uCallbackMessage = _abMsg;
+                    if (SHAppBarMessage(0 /* ABM_NEW */, ref _abd) != 0) _registered = true;
+                    PositionTopAppBar();
+                }
+                catch { }
+            }
+
+            private void PositionTopAppBar()
+            {
+                if (!_registered) return;
+                var b = Screen.PrimaryScreen.Bounds;
+                _abd.uEdge = 1; // ABE_TOP
+                _abd.rc.Left = b.Left;
+                _abd.rc.Right = b.Right;
+                _abd.rc.Top = b.Top;
+                _abd.rc.Bottom = b.Top + _topPx;
+                SHAppBarMessage(2 /* ABM_QUERYPOS */, ref _abd);
+                _abd.rc.Bottom = _abd.rc.Top + _topPx;
+                SHAppBarMessage(3 /* ABM_SETPOS */, ref _abd);
+                try { SetBounds(_abd.rc.Left, _abd.rc.Top, _abd.rc.Right - _abd.rc.Left, _topPx); } catch { }
+            }
+
+            protected override void WndProc(ref Message m)
+            {
+                if (_abMsg != 0 && m.Msg == (int)_abMsg)
+                {
+                    if (m.WParam.ToInt32() == 1 /* ABN_POSCHANGED */) PositionTopAppBar();
+                    return;
+                }
+                if (m.Msg == 0x007E /* WM_DISPLAYCHANGE */) { base.WndProc(ref m); PositionTopAppBar(); return; }
+                base.WndProc(ref m);
+            }
+
+            protected override CreateParams CreateParams
+            {
+                get
+                {
+                    var cp = base.CreateParams;
+                    cp.ExStyle |= WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | 0x00000020 | 0x00080000;
+                    return cp;
+                }
+            }
+
+            protected override void OnLoad(EventArgs e)
+            {
+                base.OnLoad(e);
+                RegisterTopAppBar();
+                OffsetDesktopIcons(_topPx);
+                EnforceTopCeilingForWindows(_topPx, _parentPid);
+
+                // Hook window drag start/end for a 100% solid, zero-bounce macOS top Menu Bar wall!
+                _moveHookProc = new WinEventDelegate(OnMoveSizeEvent);
+                _moveHook = SetWinEventHook(EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND, IntPtr.Zero, _moveHookProc, 0, 0, WINEVENT_OUTOFCONTEXT);
+
+                // Safety timer: release ClipCursor immediately if mouse button was released, and clamp newly opened windows (never while dragging!)
+                // 新窗口出现（EVENT_OBJECT_SHOW）马上检查一次；定时检查只做兜底
+                _showHookProc = new WinEventDelegate((hh, ev, h, idObj, idChild, th, tm) =>
+                {
+                    if (idObj != 0 || h == IntPtr.Zero || _isDraggingWindow) return;
+                    // 只管顶层窗口（子控件也会发 SHOW，绝不能挪）
+                    if ((GetWindowLong(h, -16 /* GWL_STYLE */) & 0x40000000 /* WS_CHILD */) != 0) return;
+                    try { ClampWindowBelowBar(h, _topPx, _parentPid); } catch { }
+                });
+                _showHook = SetWinEventHook(0x8002, 0x8002, IntPtr.Zero, _showHookProc, 0, 0, WINEVENT_OUTOFCONTEXT | 0x0002 /* SKIPOWNPROCESS */);
+                _safetyTimer = new System.Windows.Forms.Timer { Interval = 1000 };
+                _safetyTimer.Tick += (s, ev) =>
+                {
+                    bool lbtnDown = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+                    if (_cursorClipped && !lbtnDown)
+                    {
+                        UnlockCursor();
+                        _isDraggingWindow = false;
+                    }
+                    if (!_isDraggingWindow && !lbtnDown)
+                    {
+                        EnforceTopCeilingForWindows(_topPx, _parentPid);
+                    }
+                };
+                _safetyTimer.Start();
+            }
+
+            private void UnlockCursor()
+            {
+                if (_cursorClipped)
+                {
+                    ReleaseClipCursor(IntPtr.Zero);
+                    _cursorClipped = false;
+                }
+            }
+
+            private void OnMoveSizeEvent(IntPtr hWinEventHook, uint eventType, IntPtr hwnd, int idObject, int idChild, uint dwEventThread, uint dwmsEventTime)
+            {
+                try
+                {
+                    if (eventType == EVENT_SYSTEM_MOVESIZESTART)
+                    {
+                        if (hwnd == IntPtr.Zero || IsZoomed(hwnd)) return;
+                        RECT r;
+                        POINT pt;
+                        if (!GetWindowRect(hwnd, out r) || !GetCursorPos(out pt)) return;
+
+                        var b = Screen.PrimaryScreen.Bounds;
+                        // Only clip if user is grabbing the title bar / top region of a floating window on primary monitor
+                        int grabOffsetY = pt.Y - r.Top;
+                        if (grabOffsetY >= 0 && grabOffsetY <= 72 && pt.X >= b.Left && pt.X <= b.Right)
+                        {
+                            _isDraggingWindow = true;
+                            int minCursorY = b.Top + _topPx + grabOffsetY;
+                            // Allow dragging across all monitors horizontally, but hard-stop at the top Menu Bar ceiling!
+                            var vs = SystemInformation.VirtualScreen;
+                            var clip = new RECT
+                            {
+                                Left = vs.Left,
+                                Top = Math.Min(pt.Y, minCursorY),
+                                Right = vs.Right,
+                                Bottom = vs.Bottom
+                            };
+                            // If already below ceiling, lock top ceiling cleanly at minCursorY
+                            if (pt.Y >= minCursorY) clip.Top = minCursorY;
+                            ClipCursor(ref clip);
+                            _cursorClipped = true;
+                        }
+                    }
+                    else if (eventType == EVENT_SYSTEM_MOVESIZEEND)
+                    {
+                        _isDraggingWindow = false;
+                        UnlockCursor();
+                        // Single clean final clamp if needed
+                        if (hwnd != IntPtr.Zero && !IsZoomed(hwnd))
+                        {
+                            RECT r;
+                            var b = Screen.PrimaryScreen.Bounds;
+                            if (GetWindowRect(hwnd, out r) && r.Top < b.Top + _topPx && r.Top >= b.Top - 200)
+                            {
+                                int w = r.Right - r.Left;
+                                int h = r.Bottom - r.Top;
+                                SetWindowPos(hwnd, IntPtr.Zero, r.Left, b.Top + _topPx, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+                            }
+                        }
+                    }
+                }
+                catch
+                {
+                    UnlockCursor();
+                    _isDraggingWindow = false;
+                }
+            }
+
+            public void Cleanup()
+            {
+                UnlockCursor();
+                if (_showHook != IntPtr.Zero)
+                {
+                    try { UnhookWinEvent(_showHook); } catch { }
+                    _showHook = IntPtr.Zero;
+                }
+                if (_moveHook != IntPtr.Zero)
+                {
+                    try { UnhookWinEvent(_moveHook); } catch { }
+                    _moveHook = IntPtr.Zero;
+                }
+                if (_safetyTimer != null)
+                {
+                    try { _safetyTimer.Stop(); _safetyTimer.Dispose(); } catch { }
+                }
+                if (_registered)
+                {
+                    try { SHAppBarMessage(1 /* ABM_REMOVE */, ref _abd); } catch { }
+                    _registered = false;
+                }
+            }
+        }
+
+        static void RunWatchdog(int parentPid, int topBarPhysicalPx, int origAutoHide = -1)
+        {
+            TopAppBarForm barForm = null;
+            // 任务栏藏起来期间，每 3 秒撤一次「自动隐藏栏」登记（资源管理器重启、换显示器后会重新登记）
+            var edgeLoop = new Thread(() =>
+            {
+                while (true)
+                {
+                    try { AutoHideEdge.Release(); } catch { }
+                    Thread.Sleep(3000);
+                }
+            }) { IsBackground = true };
+            edgeLoop.Start();
+            TaskbarGuard.Start();
+            try
+            {
+                if (topBarPhysicalPx > 0)
+                {
+                    barForm = new TopAppBarForm(topBarPhysicalPx, parentPid);
+                    var watcher = new Thread(() =>
+                    {
+                        try { Process.GetProcessById(parentPid).WaitForExit(); } catch { }
+                        try
+                        {
+                            if (barForm != null && !barForm.IsDisposed && barForm.IsHandleCreated)
+                                barForm.BeginInvoke(new Action(() => { barForm.Cleanup(); barForm.Close(); Application.Exit(); }));
+                            else
+                                Application.Exit();
+                        }
+                        catch { Application.Exit(); }
+                    }) { IsBackground = true };
+                    watcher.Start();
+
+                    Application.Run(barForm);
+                }
+                else
+                {
+                    Process.GetProcessById(parentPid).WaitForExit();
+                }
+            }
+            catch { }
+            finally
+            {
+                TaskbarGuard.Stop();
+                if (barForm != null) barForm.Cleanup();
+                // 任务栏原来不是自动隐藏的，就关掉自动隐藏（必须在显示任务栏之前，不然会先缩到底下）
+                try { AutoHideEdge.Restore(); } catch { }
+                if (origAutoHide == 0) { try { SetTaskbarAutoHide(false); } catch { } }
+                SetTaskbarVisible(true);
+                if (origAutoHide != 1) RestoreDefaultWorkArea();
+                OffsetDesktopIcons(0);
+            }
+        }
+
+
+        // ---------- Wi-Fi / 蓝牙状态（控制中心显示用），5 秒查一次 ----------
+        [DllImport("wlanapi.dll")]
+        private static extern int WlanOpenHandle(uint clientVersion, IntPtr reserved, out uint negotiatedVersion, out IntPtr clientHandle);
+        [DllImport("wlanapi.dll")]
+        private static extern int WlanCloseHandle(IntPtr clientHandle, IntPtr reserved);
+        [DllImport("wlanapi.dll")]
+        private static extern int WlanEnumInterfaces(IntPtr clientHandle, IntPtr reserved, out IntPtr interfaceList);
+        [DllImport("wlanapi.dll")]
+        private static extern int WlanQueryInterface(IntPtr clientHandle, ref Guid interfaceGuid, int opCode, IntPtr reserved, out int dataSize, out IntPtr data, IntPtr opcodeValueType);
+        [DllImport("wlanapi.dll")]
+        private static extern void WlanFreeMemory(IntPtr memory);
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct BLUETOOTH_FIND_RADIO_PARAMS { public uint dwSize; }
+        [DllImport("bthprops.cpl", SetLastError = true)]
+        private static extern IntPtr BluetoothFindFirstRadio(ref BLUETOOTH_FIND_RADIO_PARAMS p, out IntPtr radio);
+        [DllImport("bthprops.cpl")]
+        private static extern bool BluetoothFindRadioClose(IntPtr find);
+        [DllImport("bthprops.cpl")]
+        private static extern bool BluetoothIsConnectable(IntPtr radio);
+
+        static DateTime netCheckedAt = DateTime.MinValue;
+        static bool netHasWifi = false, netWifiOn = false, netHasBt = false, netBtOn = false;
+        static string netSsid = "";
+
+        static void RefreshNetState()
+        {
+            if ((DateTime.UtcNow - netCheckedAt).TotalSeconds < 5) return;
+            netCheckedAt = DateTime.UtcNow;
+            // Wi-Fi：有无线网卡 → 是否连接 → SSID
+            bool hasWifi = false, wifiOn = false;
+            string ssid = "";
+            IntPtr client = IntPtr.Zero, list = IntPtr.Zero;
+            try
+            {
+                uint ver;
+                if (WlanOpenHandle(2, IntPtr.Zero, out ver, out client) == 0 && WlanEnumInterfaces(client, IntPtr.Zero, out list) == 0)
+                {
+                    int count = Marshal.ReadInt32(list, 0);
+                    // WLAN_INTERFACE_INFO_LIST: dwNumberOfItems, dwIndex, then items of 532 bytes (GUID 16 + desc 512 + state 4)
+                    for (int i = 0; i < count; i++)
+                    {
+                        hasWifi = true;
+                        IntPtr item = new IntPtr(list.ToInt64() + 8 + i * 532);
+                        byte[] g = new byte[16];
+                        Marshal.Copy(item, g, 0, 16);
+                        var guid = new Guid(g);
+                        int state = Marshal.ReadInt32(item, 16 + 512);
+                        if (state != 1) { if (state != 0) wifiOn = true; continue; } // 1 = connected, 0 = not ready（关着）
+                        wifiOn = true;
+                        int size; IntPtr data;
+                        // wlan_intf_opcode_current_connection = 7
+                        if (WlanQueryInterface(client, ref guid, 7, IntPtr.Zero, out size, out data, IntPtr.Zero) == 0)
+                        {
+                            // WLAN_CONNECTION_ATTRIBUTES: isState 4, wlanConnectionMode 4, strProfileName 512, then WLAN_ASSOCIATION_ATTRIBUTES: DOT11_SSID { uLen 4, ucSSID 32 }
+                            int off = 4 + 4 + 512;
+                            int len = Marshal.ReadInt32(data, off);
+                            if (len > 0 && len <= 32)
+                            {
+                                byte[] b = new byte[len];
+                                Marshal.Copy(new IntPtr(data.ToInt64() + off + 4), b, 0, len);
+                                ssid = Encoding.UTF8.GetString(b);
+                            }
+                            WlanFreeMemory(data);
+                        }
+                    }
+                }
+            }
+            catch { }
+            finally
+            {
+                if (list != IntPtr.Zero) WlanFreeMemory(list);
+                if (client != IntPtr.Zero) WlanCloseHandle(client, IntPtr.Zero);
+            }
+            netHasWifi = hasWifi; netWifiOn = wifiOn; netSsid = ssid;
+
+            // 蓝牙：找得到无线电 = 有；可连接 = 开着
+            bool hasBt = false, btOn = false;
+            try
+            {
+                var p = new BLUETOOTH_FIND_RADIO_PARAMS { dwSize = (uint)Marshal.SizeOf(typeof(BLUETOOTH_FIND_RADIO_PARAMS)) };
+                IntPtr radio;
+                IntPtr find = BluetoothFindFirstRadio(ref p, out radio);
+                if (find != IntPtr.Zero)
+                {
+                    hasBt = true;
+                    btOn = BluetoothIsConnectable(radio);
+                    CloseHandle(radio);
+                    BluetoothFindRadioClose(find);
+                }
+            }
+            catch { }
+            netHasBt = hasBt; netBtOn = btOn;
+        }
+
+        static void GetSystemInfo(int excludePid)
+        {
+            var power = SystemInformation.PowerStatus;
+            int batteryPct = (int)Math.Round(power.BatteryLifePercent * 100);
+            if (batteryPct > 100 || batteryPct < 0) batteryPct = 100;
+            bool isCharging = power.PowerLineStatus == PowerLineStatus.Online;
+            bool hasBattery = (power.BatteryChargeStatus & BatteryChargeStatus.NoSystemBattery) == 0;
+
+            var mem = new MEMORYSTATUSEX();
+            GlobalMemoryStatusEx(mem);
+
+            var rb = new SHQUERYRBINFO();
+            rb.cbSize = Marshal.SizeOf(typeof(SHQUERYRBINFO));
+            SHQueryRecycleBin(null, ref rb);
+
+            try { RefreshNetState(); } catch { }
+            string fgApp = "访达";
+            string fgProcess = "explorer";
+            string fgTitle = "";
+            string fgHwnd = "";
+            string fgSnap = "";
+            bool isFullscreen = false;
+            bool isOverlay = false;
+            bool fgMaximized = false;
+            int fgLeft = 0, fgTop = 0, fgRight = 0, fgBottom = 0;
+
+            try
+            {
+                IntPtr fg = GetForegroundWindow();
+                if (fg != IntPtr.Zero)
+                {
+                    isFullscreen = IsForegroundFullscreen(fg, excludePid);
+                    isOverlay = IsScreenshotOverlay(fg, excludePid);
+                    uint pid;
+                    GetWindowThreadProcessId(fg, out pid);
+                    ProcInfo fgInfo = GetProcInfo(pid);
+                    bool fgUwp = fgInfo.Name.Equals("ApplicationFrameHost", StringComparison.OrdinalIgnoreCase);
+                    pid = ResolveAppPid(fg, pid, ref fgInfo);
+                    {
+                        // "Minimize all" leaves the foreground on a minimized window: treat that as the desktop (Finder), like macOS
+                        if (!fgInfo.Name.Equals("electron", StringComparison.OrdinalIgnoreCase) && (excludePid <= 0 || pid != (uint)excludePid) && !IsIconic(fg))
+                        {
+                            fgApp = fgUwp ? GetWindowTitleText(fg) : fgInfo.AppName;
+                            fgProcess = fgInfo.Name;
+                            fgHwnd = fg.ToInt64().ToString();
+                            fgMaximized = IsZoomed(fg);
+                            RECT fgR, fgWin;
+                            if (GetVisibleRect(fg, out fgR, out fgWin))
+                            {
+                                fgLeft = fgR.Left;
+                                fgTop = fgR.Top;
+                                fgRight = fgR.Right;
+                                fgBottom = fgR.Bottom;
+                            }
+                            int len = GetWindowTextLength(fg);
+                            if (len > 0)
+                            {
+                                var sb = new StringBuilder(len + 1);
+                                GetWindowText(fg, sb, sb.Capacity);
+                                fgTitle = sb.ToString();
+                            }
+                            if (!isFullscreen && !IsIconic(fg))
+                            {
+                                string snap = Path.Combine(ThumbCacheDir, "genie-fg-" + fg.ToInt64().ToString() + ".jpg");
+                                bool fresh = File.Exists(snap) && (DateTime.UtcNow - File.GetLastWriteTimeUtc(snap)).TotalMilliseconds < 1500;
+                                RECT snapRect;
+                                if (fresh || CaptureVisibleToFile(fg, snap, 1920, out snapRect)) fgSnap = snap;
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            POINT pt;
+            GetCursorPos(out pt);
+
+            var info = new Dictionary<string, object>
+            {
+                { "batteryPercent", batteryPct },
+                { "isCharging", isCharging },
+                { "hasBattery", hasBattery },
+                { "memoryLoad", mem.dwMemoryLoad },
+                { "recycleCount", rb.i64NumItems },
+                { "foregroundApp", fgApp },
+                { "foregroundProcess", fgProcess },
+                { "isOverlay", isOverlay },
+                { "hasWifi", netHasWifi },
+                { "wifi", netWifiOn },
+                { "wifiName", netSsid },
+                { "hasBluetooth", netHasBt },
+                { "bluetooth", netBtOn },
+                { "foregroundTitle", fgTitle },
+                { "foregroundHwnd", fgHwnd },
+                { "fgRect", new Dictionary<string, int> { { "left", fgLeft }, { "top", fgTop }, { "right", fgRight }, { "bottom", fgBottom } } },
+                { "isFullscreen", isFullscreen },
+                { "fgMaximized", fgMaximized },
+                { "fgSnap", fgSnap },
+                { "cursorX", pt.X },
+                { "cursorY", pt.Y }
+            };
+            Console.WriteLine(Json.Serialize(info));
+        }
+
+        static void SendMediaKey(string action)
+        {
+            byte vk = 0xB3;
+            switch (action)
+            {
+                case "playpause": vk = 0xB3; break;
+                case "next": vk = 0xB0; break;
+                case "prev": vk = 0xB1; break;
+                case "volup": vk = 0xAF; break;
+                case "voldown": vk = 0xAE; break;
+                case "mute": vk = 0xAD; break;
+            }
+            keybd_event(vk, 0, 0, UIntPtr.Zero);
+            keybd_event(vk, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+        }
+
+        static void CollectLnkFiles(string dir, List<string> acc)
+        {
+            try { acc.AddRange(Directory.GetFiles(dir, "*.lnk")); } catch { }
+            try
+            {
+                foreach (var sub in Directory.GetDirectories(dir)) CollectLnkFiles(sub, acc);
+            }
+            catch { }
+        }
+
+        static void ListInstalledApps()
+        {
+            var results = new List<Dictionary<string, object>>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            string[] dirs = new[]
+            {
+                Environment.GetFolderPath(Environment.SpecialFolder.CommonStartMenu),
+                Environment.GetFolderPath(Environment.SpecialFolder.StartMenu),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), @"Microsoft\Windows\Start Menu\Programs"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), @"Microsoft\Windows\Start Menu\Programs")
+            };
+
+            foreach (var dir in dirs)
+            {
+                if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) continue;
+                var files = new List<string>();
+                CollectLnkFiles(dir, files);
+                foreach (var file in files)
+                {
+                    string name = Path.GetFileNameWithoutExtension(file);
+                    if (name.IndexOf("Uninstall", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        name.IndexOf("卸载", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        name.IndexOf("Help", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        name.IndexOf("README", StringComparison.OrdinalIgnoreCase) >= 0)
+                        continue;
+                    if (seen.Add(name))
+                    {
+                        results.Add(new Dictionary<string, object>
+                        {
+                            { "name", name },
+                            { "path", file }
+                        });
+                    }
+                }
+            }
+            Console.WriteLine(Json.Serialize(results));
+        }
+    }
+}

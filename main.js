@@ -1,0 +1,3391 @@
+const { app, BrowserWindow, ipcMain, screen, globalShortcut, Tray, Menu, nativeImage, nativeTheme, clipboard, shell, desktopCapturer } = require('electron');
+
+// 菜单栏高度（DIP）：和 macOS 无刘海屏的菜单栏一样 24pt；renderer/menubar.html 的 --bar-h 同步改
+const MENUBAR_H = 24;
+const path = require('path');
+const fs = require('fs');
+const http = require('http');
+const win32 = require('./services/win32-service');
+const diag = require('./services/diagnostics');
+const { LocalStore } = require('./services/store');
+const lyricsService = require('./services/lyrics-service');
+const updater = require('./services/updater-service');
+const { createGenieController } = require('./services/genie-controller');
+
+// 数据目录固定为 %APPDATA%\mac-glass-shell：源码运行和安装版共用同一份待办、设置
+app.setPath('userData', path.join(app.getPath('appData'), 'mac-glass-shell'));
+
+// Enable native GPU rasterization & zero-copy compositing for silky 60Hz-240Hz animations
+app.commandLine.appendSwitch('enable-gpu-rasterization');
+app.commandLine.appendSwitch('enable-zero-copy');
+// 程序坞、菜单栏这些透明浮层被启动台这类全屏窗口盖住时，Chromium 会算成「完全被挡住」而暂停绘制和动画；
+// 盖着的窗口关掉后又没及时恢复，程序坞就停在悬停放大的样子（点一下桌面才动）。外壳的窗口要一直活着，关掉这项检测
+app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
+app.commandLine.appendSwitch('disable-renderer-backgrounding');
+app.commandLine.appendSwitch('disable-background-timer-throttling');
+
+// Prevent duplicate Dock / MenuBar instances if user launches twice
+let gotLock = app.requestSingleInstanceLock();
+// 更新后重启：旧进程可能还没完全退出，等它放开单实例锁（最多 15 秒），别一启动就因为「已经开着」退掉
+if (!gotLock && process.argv.includes('--mg-after-update')) {
+  const pause = new Int32Array(new SharedArrayBuffer(4));
+  const until = Date.now() + 15000;
+  while (!gotLock && Date.now() < until) {
+    Atomics.wait(pause, 0, 0, 300);
+    gotLock = app.requestSingleInstanceLock();
+  }
+}
+if (!gotLock) {
+  app.quit();
+  process.exit(0);
+}
+
+const windows = {
+  top: null,
+  dock: null,
+  controlCenter: null,
+  spotlight: null,
+  launchpad: null,
+  quickLook: null,
+  stageManager: null,
+  trafficLights: null,
+  widgets: null,
+};
+
+let store = null;
+let tray = null;
+let httpServer = null;
+let cachedInstalledApps = [];
+let cachedLocalFiles = [];
+let lastNowPlaying = { hasSession: false };
+let currentLyrics = { title: '', lines: [], startedAt: 0 };
+let lastClipboardText = '';
+let islandFeeds = null; // 灵动岛的系统事件（services/island-feeds.js）
+let lastQuickLookPath = '';
+let isFullscreenHidden = false;
+let cursorWasInDock = false;
+let dockIgnoring = true; // Dock 现在是不是鼠标穿透（页面通过 set-ignore-mouse 告诉主进程）
+let dockPtrLast = '';
+
+// Dock 穿透时靠 Electron 转发鼠标移动来知道「鼠标进来了」，但启动台这类全屏窗口盖过一次之后转发经常断掉：
+// 鼠标停在 Dock 上，Dock 却一直穿透，点下去点到了桌面（触发显示桌面，窗口全被推开）。
+// 所以主进程自己每 50ms 看一眼鼠标，在 Dock 窗口范围里动了就直接把位置告诉 Dock
+// Dock 在哪块屏（null = 主屏）。macOS：鼠标在哪块屏的底边往下推一下，Dock 就挪到那块屏
+let dockDisplayId = null;
+function dockDisplay() {
+  return screen.getAllDisplays().find((d) => d.id === dockDisplayId) || screen.getPrimaryDisplay();
+}
+function dockBoundsOn(d) {
+  const { x, y, width, height } = d.bounds;
+  return { x, y: y + height - 320, width, height: 320 };
+}
+let dockEdgeSince = 0;
+let dockEdgeDisp = null;
+let dockHopBusy = false;
+let dockFgHereSent = null;
+let dockBusyFlag = false; // Dock 正在拖图标 / 开着菜单或弹层（renderer/dock.js 报来的）
+ipcMain.on('dock-busy', (_e, busy) => { dockBusyFlag = Boolean(busy); });
+function watchDockEdge() {
+  const d = windows.dock;
+  if (!d || d.isDestroyed() || isQuitting || overlayActive) return;
+  const cur = dockDisplay();
+  // 最大化窗口在别的屏上时，这块屏的 Dock 不用藏
+  const here = fgDisplayId == null || fgDisplayId === cur.id;
+  if (here !== dockFgHereSent && !d.webContents.isLoading()) { dockFgHereSent = here; d.webContents.send('dock-fg-here', here); }
+  if (dockHopBusy || dockBusyFlag || screen.getAllDisplays().length < 2) { dockEdgeSince = 0; return; }
+  const lp = windows.launchpad;
+  if (lp && !lp.isDestroyed() && lp.isVisible()) { dockEdgeSince = 0; return; }
+  const cp = screen.getCursorScreenPoint();
+  const disp = screen.getDisplayNearestPoint(cp);
+  const atBottom = cp.y >= disp.bounds.y + disp.bounds.height - 2 && cp.x >= disp.bounds.x && cp.x < disp.bounds.x + disp.bounds.width;
+  if (!atBottom || disp.id === cur.id) { dockEdgeSince = 0; dockEdgeDisp = null; return; }
+  if (dockEdgeDisp !== disp.id || !dockEdgeSince) { dockEdgeDisp = disp.id; dockEdgeSince = Date.now(); return; }
+  // 在底边停一下才换（路过底边不算）
+  if (Date.now() - dockEdgeSince < 200) return;
+  dockEdgeSince = 0;
+  moveDockTo(disp);
+}
+function moveDockTo(disp) {
+  const d = windows.dock;
+  if (!d || d.isDestroyed() || dockHopBusy) return;
+  dockHopBusy = true;
+  diag.log('dock-display', { to: disp.id });
+  // 先在原来的屏上滑下去，换到新屏后再滑上来
+  d.webContents.send('dock-hop', 'out');
+  setTimeout(() => {
+    try {
+      dockDisplayId = disp.id === screen.getPrimaryDisplay().id ? null : disp.id;
+      if (!d.isDestroyed()) setBoundsIfChanged(d, dockBoundsOn(dockDisplay()), 'hop');
+      dockPtrLast = '';
+    } catch { }
+    setTimeout(() => {
+      dockHopBusy = false;
+      if (!d.isDestroyed()) d.webContents.send('dock-hop', 'in');
+    }, 50);
+  }, 230);
+}
+
+function syncDockPointer(force) {
+  const d = windows.dock;
+  if (!d || d.isDestroyed() || !d.isVisible()) return;
+  if (!dockIgnoring && !force) return;
+  const lp = windows.launchpad;
+  if (lp && !lp.isDestroyed() && lp.isVisible()) return; // 启动台开着时它盖在 Dock 上
+  const cp = screen.getCursorScreenPoint();
+  const db = d.getBounds();
+  if (cp.x < db.x || cp.x >= db.x + db.width || cp.y < db.y || cp.y >= db.y + db.height) { dockPtrLast = ''; return; }
+  const key = cp.x + ',' + cp.y;
+  if (key === dockPtrLast && !force) return;
+  dockPtrLast = key;
+  d.webContents.send('dock-pointer-at', { x: cp.x - db.x, y: cp.y - db.y });
+}
+
+let isQuitting = false;
+let screenshotHideUntil = 0;
+
+function getResolvedTheme() {
+  const mode = (store && store.getState().settings && store.getState().settings.themeMode) || 'dark';
+  if (mode === 'light') return 'light';
+  if (mode === 'auto') return nativeTheme.shouldUseDarkColors ? 'dark' : 'light';
+  return 'dark';
+}
+
+function syncLoginItem() {
+  try {
+    const enabled = Boolean(store && store.getState().settings && store.getState().settings.autoStart);
+    app.setLoginItemSettings({ openAtLogin: enabled });
+  } catch {
+    // ignore in dev mode if restricted
+  }
+}
+
+function getPrimaryScale() {
+  try {
+    return screen.getPrimaryDisplay().scaleFactor || 1;
+  } catch {
+    return 1;
+  }
+}
+
+function getWinHwnd(bw) {
+  if (!bw || bw.isDestroyed()) return null;
+  try {
+    const buf = bw.getNativeWindowHandle();
+    if (buf.length >= 8) return buf.readBigInt64LE(0).toString();
+    return String(buf.readInt32LE(0));
+  } catch {
+    return null;
+  }
+}
+
+// 位置没变就不重设：给透明窗口反复 setBounds 会让它重画一下，看起来就是在抖
+function setBoundsIfChanged(win, b, why) {
+  if (!win || win.isDestroyed()) return;
+  const c = win.getBounds();
+  if (c.x === b.x && c.y === b.y && c.width === b.width && c.height === b.height) return;
+  win.setBounds(b);
+  try { diag.log('move', { w: win === windows.top ? 'top' : win === windows.dock ? 'dock' : 'other', why, from: c, to: b }); } catch { }
+}
+
+let pinningLock = false;
+async function pinTopAndDockToEdges() {
+  if (pinningLock) return;
+  pinningLock = true;
+  try {
+    const display = screen.getPrimaryDisplay();
+    const { x, y, width, height } = display.bounds;
+    const dockHeight = 320;
+
+    // Use Electron's native DIP-aware setBounds ONLY (never raw Win32 SetWindowPos with SWP_NOSENDCHANGING,
+    // which desyncs Chromium's viewport width at 125%/150%/200% Windows DPI scaling!)
+    setBoundsIfChanged(windows.top, { x, y, width, height: 560 }, 'pin');
+    setBoundsIfChanged(windows.dock, dockBoundsOn(dockDisplay()), 'pin');
+  } finally {
+    setTimeout(() => { pinningLock = false; }, 120);
+  }
+}
+
+// 桌面图标和 macOS 一样：菜单栏正下方、右上角开始，从上往下排满一列再往左。
+// 图标数变了（新建/删除）就重排；压到菜单栏下面也重排；用户自己拖开的位置不管。设置 macDesktopIcons=false 时不管桌面
+let desktopIconCount = -1;
+let desktopTidyBusy = false;
+// 桌面小组件占的位置（小组件窗口里的坐标 = 主屏 DIP），排桌面图标时让开
+let widgetRectsDip = [];
+let lastAvoidSig = '';
+function widgetAvoid() {
+  const s = (store && store.getState().settings) || {};
+  if (!s.widgetsEnabled || !Array.isArray(widgetRectsDip)) return '';
+  const sf = getPrimaryScale();
+  const b = screen.getPrimaryDisplay().bounds;
+  return widgetRectsDip
+    .filter((r) => Array.isArray(r) && r.length === 4)
+    .map((r) => [b.x + r[0], b.y + r[1], b.x + r[2], b.y + r[3]].map((v) => Math.round(v * sf)).join(','))
+    .join(';');
+}
+
+async function tidyDesktopIcons(force) {
+  if (desktopTidyBusy || !store) return;
+  const s = store.getState().settings || {};
+  if (s.macDesktopIcons === false) {
+    // 按 Windows 方式：只保证不压在菜单栏下面
+    win32.desktopClearTop(Math.ceil(36 * getPrimaryScale())).catch(() => { });
+    return;
+  }
+  desktopTidyBusy = true;
+  try {
+    const sf = getPrimaryScale();
+    const avoid = widgetAvoid();
+    // 小组件挪了 / 加了 / 删了：图标整体重排一次
+    const avoidChanged = avoid !== lastAvoidSig;
+    lastAvoidSig = avoid;
+    const r = await win32.desktopMacLayout(MENUBAR_H * sf, 96 * sf, force || avoidChanged ? -1 : desktopIconCount, '', avoid);
+    if (r && typeof r.count === 'number') desktopIconCount = r.count;
+    if (r && (r.moved || r.relayout)) diag.log('desktop-layout', r);
+  } catch { } finally {
+    desktopTidyBusy = false;
+  }
+}
+
+async function applyTaskbarAndWorkArea() {
+  if (!store) return;
+  const s = store.getState().settings || {};
+  const sf = getPrimaryScale();
+  // When dockAutoHide is OFF, reserve 76 logical px at bottom so maximized windows never overlap Dock!
+  const bottomReserve = s.dockAutoHide === false ? Math.ceil(56 * (s.dockScale || 1) * 1.38) + 2 : 0;
+  win32.setStoredAutoHideOrig(typeof s.taskbarAutoHideOrig === 'number' ? s.taskbarAutoHideOrig : -1);
+  win32.setReserveTop(s.maximizeCoversMenubar === false);
+  await win32.setTaskbarVisible(!s.hideWindowsTaskbar, sf, bottomReserve);
+  // 记下任务栏原来是不是自动隐藏，万一 MacGlass 和守护进程都被强杀，下次启动/退出时也能按原样恢复
+  if (s.hideWindowsTaskbar && typeof s.taskbarAutoHideOrig !== 'number' && win32.getTaskbarAutoHideOrig() >= 0) {
+    store.updateSettings({ taskbarAutoHideOrig: win32.getTaskbarAutoHideOrig() });
+  } else if (!s.hideWindowsTaskbar && typeof s.taskbarAutoHideOrig === 'number') {
+    store.updateSettings({ taskbarAutoHideOrig: null }); // 已经按原样恢复了
+  }
+  // Immediately re-pin top MenuBar to y=0 and Dock to bottom (Windows SPI_SETWORKAREA shifts windows!)
+  await pinTopAndDockToEdges();
+  setTimeout(() => pinTopAndDockToEdges(), 180);
+  // 资源管理器收到工作区变化会重设桌面图标的排列范围，等它弄完再把范围改回菜单栏下面
+  setTimeout(() => tidyDesktopIcons(true), 1500);
+}
+
+// 资源管理器有时会把任务栏占的那一条（底部 48）又加回工作区：最大化的窗口底下就会露出一条壁纸。
+// 轮询时发现工作区和我们设的不一样就重新设
+let lastWorkAreaFix = 0;
+function checkWorkAreaDrift() {
+  // 0.6.13 起工作区靠「顶部 appbar + 任务栏自动隐藏」由系统自己维护，这里只记录，不再用 SPI 去改（会和资源管理器来回抢）
+  if (workAreaGaveUp || !store || !store.getState().settings.hideWindowsTaskbar) return;
+  if (!checkWorkAreaDrift.logged) {
+    checkWorkAreaDrift.logged = true;
+    setTimeout(() => { try { diag.log('workarea', screen.getPrimaryDisplay().workArea); } catch { } }, 8000);
+  }
+  return;
+  if (Date.now() - lastWorkAreaFix < 5000) return;
+  const s = store.getState().settings || {};
+  const d = screen.getPrimaryDisplay();
+  const reserve = s.dockAutoHide === false ? Math.ceil(56 * (s.dockScale || 1) * 1.38) + 2 : 0;
+  const wantTop = d.bounds.y + MENUBAR_H;
+  const wantBottom = d.bounds.y + d.bounds.height - reserve;
+  const wa = d.workArea;
+  if (Math.abs(wa.y - wantTop) > 2 || Math.abs(wa.y + wa.height - wantBottom) > 2) {
+    // 连着纠正 2 次还被改回去：这台电脑上资源管理器不让改，这次运行就不再抢了
+    // （每抢一次，所有最大化窗口、菜单栏和 Dock 都会跟着动一下，看起来就是一直在抖）
+    workAreaFixStreak = Date.now() - lastWorkAreaFix < 60000 ? workAreaFixStreak + 1 : 1;
+    if (workAreaFixStreak > 2) {
+      if (!workAreaGaveUp) diag.log('workarea-giveup', { wa });
+      workAreaGaveUp = true;
+      return;
+    }
+    lastWorkAreaFix = Date.now();
+    diag.log('workarea-fix', { wa, wantTop, wantBottom, streak: workAreaFixStreak });
+    // 只重设工作区，不动 Dock 和菜单栏的位置
+    win32.setWorkArea(Math.round(MENUBAR_H * getPrimaryScale()), Math.round(reserve * getPrimaryScale()));
+  }
+}
+let workAreaFixStreak = 0;
+let workAreaGaveUp = false;
+
+function repositionAllWindows() {
+  const display = screen.getPrimaryDisplay();
+  const { x, y, width, height } = display.bounds;
+
+  setBoundsIfChanged(windows.top, { x, y, width, height: 560 }, 'display');
+  setBoundsIfChanged(windows.dock, dockBoundsOn(dockDisplay()), 'display');
+  if (windows.controlCenter && !windows.controlCenter.isDestroyed()) {
+    const ccWidth = 368;
+    const ccHeight = 560;
+    windows.controlCenter.setBounds({ x: x + width - ccWidth - 12, y: y + MENUBAR_H + 6, width: ccWidth, height: ccHeight });
+  }
+  if (windows.spotlight && !windows.spotlight.isDestroyed()) {
+    const spWidth = 680;
+    const spHeight = 476;
+    windows.spotlight.setBounds({
+      x: Math.round(x + (width - spWidth) / 2),
+      y: Math.round(y + Math.max(96, height * 0.16)),
+      width: spWidth,
+      height: spHeight,
+    });
+  }
+  if (windows.quickLook && !windows.quickLook.isDestroyed()) {
+    const qlWidth = Math.min(920, Math.round(width * 0.72));
+    const qlHeight = Math.min(680, Math.round(height * 0.76));
+    windows.quickLook.setBounds({
+      x: Math.round(x + (width - qlWidth) / 2),
+      y: Math.round(y + (height - qlHeight) / 2),
+      width: qlWidth,
+      height: qlHeight,
+    });
+  }
+}
+
+// 分辨率、缩放、接拔显示器之后再设一次任务栏和工作区（合并成一次，1 秒后）
+let taskbarApplyTimer = null;
+function scheduleTaskbarApply() {
+  clearTimeout(taskbarApplyTimer);
+  taskbarApplyTimer = setTimeout(() => { workAreaGaveUp = false; workAreaFixStreak = 0; applyTaskbarAndWorkArea(); }, 1000);
+}
+
+function broadcast(channel, payload) {
+  Object.values(windows).forEach((win) => {
+    if (win && !win.isDestroyed()) {
+      win.webContents.send(channel, payload);
+    }
+  });
+}
+
+// 副屏的菜单栏：和 macOS 一样每块屏都有一条（内容一样，前台窗口不在这块屏上时变淡）。key = 'top2:<显示器 id>'
+const SECOND_TOP = 'top2:';
+function secondaryTops() {
+  return Object.keys(windows).filter((k) => k.startsWith(SECOND_TOP)).map((k) => windows[k]).filter((w) => w && !w.isDestroyed());
+}
+function allTops() {
+  return [windows.top, ...secondaryTops()].filter((w) => w && !w.isDestroyed());
+}
+function isTopWin(w) {
+  return Boolean(w) && (w === windows.top || secondaryTops().includes(w));
+}
+function senderTop(e) {
+  try {
+    const w = BrowserWindow.fromWebContents(e.sender);
+    if (isTopWin(w)) return w;
+  } catch { }
+  return windows.top;
+}
+function displayOfWin(w) {
+  try { return screen.getDisplayMatching(w.getBounds()); } catch { return screen.getPrimaryDisplay(); }
+}
+// 接上 / 拔掉显示器、改分辨率：副屏菜单栏跟着增减、贴回各自屏幕的上沿
+function syncSecondaryTops() {
+  if (isQuitting || !windows.top) return;
+  const prim = screen.getPrimaryDisplay();
+  const want = store.getState().settings.menubarAllDisplays === false ? [] : screen.getAllDisplays().filter((d) => d.id !== prim.id);
+  const keys = new Set(want.map((d) => SECOND_TOP + d.id));
+  for (const k of Object.keys(windows)) {
+    if (!k.startsWith(SECOND_TOP) || keys.has(k)) continue;
+    const w = windows[k];
+    delete windows[k];
+    secondBar.delete(k);
+    if (w && !w.isDestroyed()) w.destroy();
+  }
+  // 神奇效果的动画窗口：每块副屏一个（不受菜单栏开关影响）
+  const others = screen.getAllDisplays().filter((d) => d.id !== prim.id);
+  const gKeys = new Set(others.map((d) => 'genie2:' + d.id));
+  for (const k of Object.keys(windows)) {
+    if (!k.startsWith('genie2:') || gKeys.has(k)) continue;
+    const w = windows[k];
+    delete windows[k];
+    if (w && !w.isDestroyed()) w.destroy();
+  }
+  for (const d of others) {
+    const k = 'genie2:' + d.id;
+    if (!windows[k] || windows[k].isDestroyed()) createGenieWindow(d, k);
+  }
+  if (genie) genie.park();
+  for (const d of want) {
+    const k = SECOND_TOP + d.id;
+    const w = windows[k];
+    if (!w || w.isDestroyed()) createTopWindow(d, k);
+    else setBoundsIfChanged(w, { x: d.bounds.x, y: d.bounds.y, width: d.bounds.width, height: 560 }, 'display');
+  }
+}
+
+function createTopWindow(display = screen.getPrimaryDisplay(), key = 'top') {
+  const { x, y, width } = display.bounds;
+  const secondary = key !== 'top';
+
+  const win = new BrowserWindow({
+    x,
+    y,
+    width,
+    height: 560,
+    title: '',
+    frame: false,
+    thickFrame: false,
+    roundedCorners: false,
+    autoHideMenuBar: true,
+    transparent: true,
+    resizable: false,
+    movable: false,
+    minimizable: false,
+    maximizable: false,
+    skipTaskbar: true,
+    alwaysOnTop: true,
+    hasShadow: false,
+    show: false,
+    focusable: true,
+    backgroundColor: '#00000000',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      backgroundThrottling: false,
+    },
+  });
+
+  win.setMenu(null);
+  win.setAlwaysOnTop(true, 'screen-saver');
+  win.setIgnoreMouseEvents(true, { forward: true });
+  win.once('ready-to-show', () => {
+    win.showInactive();
+    if (secondary) syncSecondaryTops(); else pinTopAndDockToEdges();
+  });
+  win.on('move', () => {
+    const b = win.getBounds();
+    if (b.y !== y) {
+      if (secondary) setTimeout(syncSecondaryTops, 50); else pinTopAndDockToEdges();
+    }
+  });
+  win.loadFile(path.join(__dirname, 'renderer', 'menubar.html'), secondary ? { query: { secondary: '1' } } : undefined);
+  windows[key] = win;
+}
+
+function createDockWindow() {
+  const display = screen.getPrimaryDisplay();
+  const { x, y, width, height } = display.bounds;
+  const dockHeight = 320;
+
+  const win = new BrowserWindow({
+    x,
+    y: y + height - dockHeight,
+    width,
+    height: dockHeight,
+    title: '',
+    frame: false,
+    thickFrame: false,
+    roundedCorners: false,
+    autoHideMenuBar: true,
+    transparent: true,
+    resizable: false,
+    movable: false,
+    minimizable: false,
+    maximizable: false,
+    skipTaskbar: true,
+    alwaysOnTop: true,
+    hasShadow: false,
+    show: false,
+    focusable: false,
+    backgroundColor: '#00000000',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      backgroundThrottling: false,
+    },
+  });
+
+  win.setMenu(null);
+  win.setAlwaysOnTop(true, 'screen-saver');
+  win.setIgnoreMouseEvents(true, { forward: true });
+  win.once('ready-to-show', () => {
+    win.showInactive();
+    pinTopAndDockToEdges();
+  });
+  win.loadFile(path.join(__dirname, 'renderer', 'dock.html'));
+  windows.dock = win;
+}
+
+function createControlCenterWindow() {
+  const display = screen.getPrimaryDisplay();
+  const { x, y, width } = display.bounds;
+  const ccWidth = 368;
+  const ccHeight = 560;
+
+  const win = new BrowserWindow({
+    x: x + width - ccWidth - 12,
+    y: y + MENUBAR_H + 6,
+    width: ccWidth,
+    height: ccHeight,
+    title: '',
+    frame: false,
+    thickFrame: false,
+    roundedCorners: false,
+    autoHideMenuBar: true,
+    transparent: true,
+    resizable: false,
+    movable: false,
+    skipTaskbar: true,
+    alwaysOnTop: true,
+    show: false,
+    hasShadow: false,
+    backgroundColor: '#00000000',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      backgroundThrottling: false,
+    },
+  });
+
+  win.setAlwaysOnTop(true, 'screen-saver');
+  win.on('blur', () => {
+    if (!win.isDestroyed()) win.hide();
+  });
+  win.loadFile(path.join(__dirname, 'renderer', 'control-center.html'));
+  windows.controlCenter = win;
+}
+
+function createSpotlightWindow() {
+  const display = screen.getPrimaryDisplay();
+  const { x, y, width, height } = display.bounds;
+  const spWidth = 680;
+  const spHeight = 476;
+
+  const win = new BrowserWindow({
+    x: Math.round(x + (width - spWidth) / 2),
+    y: Math.round(y + Math.max(96, height * 0.16)),
+    width: spWidth,
+    height: spHeight,
+    title: '',
+    frame: false,
+    thickFrame: false,
+    roundedCorners: false,
+    autoHideMenuBar: true,
+    transparent: true,
+    resizable: false,
+    movable: false,
+    skipTaskbar: true,
+    alwaysOnTop: true,
+    show: false,
+    hasShadow: false,
+    backgroundColor: '#00000000',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      backgroundThrottling: false,
+    },
+  });
+
+  win.setAlwaysOnTop(true, 'screen-saver');
+  win.on('blur', () => {
+    if (!win.isDestroyed()) win.hide();
+  });
+  win.loadFile(path.join(__dirname, 'renderer', 'spotlight.html'));
+  windows.spotlight = win;
+}
+
+function createQuickLookWindow() {
+  const display = screen.getPrimaryDisplay();
+  const { x, y, width, height } = display.bounds;
+  const qlWidth = Math.min(920, Math.round(width * 0.72));
+  const qlHeight = Math.min(680, Math.round(height * 0.76));
+
+  const win = new BrowserWindow({
+    x: Math.round(x + (width - qlWidth) / 2),
+    y: Math.round(y + (height - qlHeight) / 2),
+    width: qlWidth,
+    height: qlHeight,
+    frame: false,
+    transparent: true,
+    resizable: true,
+    movable: true,
+    skipTaskbar: true,
+    alwaysOnTop: true,
+    show: false,
+    hasShadow: false,
+    backgroundColor: '#00000000',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      backgroundThrottling: false,
+    },
+  });
+
+  win.setAlwaysOnTop(true, 'floating');
+  win.loadFile(path.join(__dirname, 'renderer', 'quicklook.html'));
+  // 藏起来以后停掉视频/音频、清空内容，Esc 还给别的软件
+  win.on('hide', () => {
+    setQuickLookEsc(false);
+    if (!win.isDestroyed()) win.webContents.send('quicklook-hidden');
+  });
+  windows.quickLook = win;
+}
+
+// 快速查看和 macOS 一样：从文件图标的位置放大出来，关掉时缩回去；Esc / 空格关闭（窗口没拿到焦点时也能用 Esc）
+let quickLookOrigin = null; // 文件图标位置（主屏 DIP，{x,y,width,height}）
+let quickLookBusy = false;
+function originToDip(origin) {
+  if (!Array.isArray(origin) || origin.length < 4) return null;
+  try {
+    const d = screen.getPrimaryDisplay();
+    const r = screen.screenToDipRect(null, { x: origin[0], y: origin[1], width: origin[2] - origin[0], height: origin[3] - origin[1] });
+    return { x: r.x - d.bounds.x, y: r.y - d.bounds.y, width: Math.max(16, r.width), height: Math.max(16, r.height) };
+  } catch {
+    return null;
+  }
+}
+function quickLookWindowRect() {
+  const b = windows.quickLook.getBounds();
+  const d = screen.getPrimaryDisplay().bounds;
+  return { x: b.x - d.x, y: b.y - d.y, width: b.width, height: b.height };
+}
+async function snapQuickLook() {
+  const img = await windows.quickLook.webContents.capturePage();
+  if (!img || img.isEmpty()) return null;
+  const file = path.join(app.getPath('temp'), `macglass-ql-${Date.now()}.png`);
+  fs.writeFileSync(file, img.toPNG());
+  setTimeout(() => { try { fs.unlinkSync(file); } catch { } }, 4000);
+  return file;
+}
+// 全局 Esc 只注册一次，谁需要就登记一下（快速查看、托盘菜单……）；按下时交给最后登记的那个
+const escOwners = new Map();
+let escRegistered = false;
+function setEscOwner(name, fn) {
+  escOwners.delete(name);
+  if (fn) escOwners.set(name, fn);
+  try {
+    if (escOwners.size && !escRegistered) {
+      escRegistered = globalShortcut.register('Escape', () => {
+        const last = [...escOwners.values()].pop();
+        if (last) { try { last(); } catch { } }
+      });
+    } else if (!escOwners.size && escRegistered) {
+      escRegistered = false;
+      globalShortcut.unregister('Escape');
+    }
+  } catch { }
+}
+function setQuickLookEsc(on) {
+  setEscOwner('quicklook', on ? () => closeQuickLook() : null);
+}
+
+async function closeQuickLook() {
+  const w = windows.quickLook;
+  if (!w || w.isDestroyed() || !w.isVisible() || quickLookBusy) return;
+  quickLookBusy = true;
+  setQuickLookEsc(false);
+  try {
+    const origin = quickLookOrigin;
+    const img = origin && genie ? await snapQuickLook().catch(() => null) : null;
+    if (img) {
+      const anim = await genie.zoom({ imgPath: img, windowRect: quickLookWindowRect(), iconRect: origin, direction: 'close' });
+      await anim.ready; // 动画第一帧已经盖在窗口上，再藏窗口
+      w.hide();
+      await anim.done;
+    } else {
+      w.webContents.send('quicklook-close-anim');
+      await new Promise((r) => setTimeout(r, 150));
+      w.hide();
+    }
+  } finally {
+    lastQuickLookPath = '';
+    quickLookBusy = false;
+  }
+}
+
+async function showQuickLook(filePath, toggleIfSame = false, origin = null) {
+  const w = windows.quickLook;
+  if (!w || w.isDestroyed() || !filePath || quickLookBusy) return;
+  if (toggleIfSame && w.isVisible() && lastQuickLookPath === filePath) {
+    closeQuickLook();
+    return;
+  }
+  const payload = win32.buildQuickLookPayload(filePath);
+  if (!payload.ok) return;
+  lastQuickLookPath = filePath;
+  const wasVisible = w.isVisible();
+  quickLookOrigin = originToDip(origin) || (wasVisible ? quickLookOrigin : null);
+  const zoomIn = !wasVisible && quickLookOrigin && genie;
+  w.webContents.send('quicklook-data', { ...payload, silentOpen: Boolean(zoomIn) });
+  setQuickLookEsc(true);
+  if (!zoomIn) {
+    w.show();
+    w.focus();
+    return;
+  }
+  quickLookBusy = true;
+  try {
+    // 先不透明度 0 显示出来让页面画好，截一张，再从图标位置放大到窗口位置，最后把真窗口亮出来
+    w.setOpacity(0);
+    w.show();
+    w.focus();
+    await new Promise((r) => setTimeout(r, 90));
+    const img = await snapQuickLook().catch(() => null);
+    if (img) {
+      const anim = await genie.zoom({ imgPath: img, windowRect: quickLookWindowRect(), iconRect: quickLookOrigin, direction: 'open' });
+      await anim.done;
+    }
+  } finally {
+    if (!w.isDestroyed()) w.setOpacity(1);
+    quickLookBusy = false;
+  }
+}
+
+function toggleSpotlight() {
+  if (!windows.spotlight || windows.spotlight.isDestroyed()) return;
+  if (windows.spotlight.isVisible()) {
+    windows.spotlight.hide();
+  } else {
+    // macOS：在鼠标所在的那块屏上打开（屏幕中间偏上）
+    try {
+      const d = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+      const { x, y, width, height } = d.bounds;
+      const sb = windows.spotlight.getBounds();
+      windows.spotlight.setBounds({ x: Math.round(x + (width - sb.width) / 2), y: Math.round(y + Math.max(96, height * 0.16)), width: sb.width, height: sb.height });
+    } catch { }
+    windows.spotlight.show();
+    windows.spotlight.focus();
+    windows.spotlight.webContents.send('spotlight-focus');
+  }
+}
+
+function createLaunchpadWindow() {
+  const display = screen.getPrimaryDisplay();
+  const { x, y, width, height } = display.bounds;
+  // 和 macOS 一样铺满整个屏幕
+  const win = new BrowserWindow({
+    x,
+    y,
+    width,
+    height,
+    title: '',
+    frame: false,
+    thickFrame: false,
+    roundedCorners: false,
+    autoHideMenuBar: true,
+    transparent: true,
+    resizable: false,
+    movable: false,
+    skipTaskbar: true,
+    alwaysOnTop: true,
+    show: false,
+    hasShadow: false,
+    backgroundColor: '#00000000',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      backgroundThrottling: false,
+    },
+  });
+
+  win.setAlwaysOnTop(true, 'screen-saver');
+  win.on('blur', () => {
+    if (!win.isDestroyed()) win.hide();
+  });
+  win.loadFile(path.join(__dirname, 'renderer', 'launchpad.html'));
+  windows.launchpad = win;
+  // 启动台不管怎么关（点空白、Esc、打开了应用、失焦）都让 Dock 复原
+  win.on('hide', () => {
+    if (windows.dock && !windows.dock.isDestroyed()) windows.dock.webContents.send('dock-pointer-out');
+    // 鼠标还停在 Dock 上：马上让 Dock 重新接住它（不然要等鼠标动了才行）
+    setTimeout(() => syncDockPointer(true), 30);
+  });
+}
+
+function createStageManagerWindow() {
+  const display = screen.getPrimaryDisplay();
+  const { x, y, height } = display.bounds;
+
+  const win = new BrowserWindow({
+    x: x + 4,
+    y: y + 48,
+    width: 214,
+    height: Math.max(400, height - 160),
+    title: '',
+    frame: false,
+    thickFrame: false,
+    roundedCorners: false,
+    autoHideMenuBar: true,
+    transparent: true,
+    resizable: false,
+    movable: false,
+    skipTaskbar: true,
+    alwaysOnTop: true,
+    show: false,
+    focusable: false,
+    hasShadow: false,
+    backgroundColor: '#00000000',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      backgroundThrottling: false,
+    },
+  });
+
+  win.setAlwaysOnTop(true, 'floating');
+  win.setIgnoreMouseEvents(true, { forward: true });
+  win.loadFile(path.join(__dirname, 'renderer', 'stage-manager.html'));
+  windows.stageManager = win;
+}
+
+function createTrafficLightsWindow() {
+  const win = new BrowserWindow({
+    x: -500,
+    y: -500,
+    width: 72,
+    height: 26,
+    title: '',
+    frame: false,
+    thickFrame: false,
+    roundedCorners: false,
+    autoHideMenuBar: true,
+    transparent: true,
+    resizable: false,
+    movable: false,
+    skipTaskbar: true,
+    alwaysOnTop: true,
+    show: false,
+    focusable: false,
+    hasShadow: false,
+    backgroundColor: '#00000000',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      backgroundThrottling: false,
+    },
+  });
+
+  win.setAlwaysOnTop(true, 'floating');
+  win.loadFile(path.join(__dirname, 'renderer', 'traffic-lights.html'));
+  windows.trafficLights = win;
+}
+
+// ── 桌面小组件（macOS 27 桌面小组件）：铺满主屏的透明窗口，只有小组件和编辑面板接鼠标；
+//    平时压在所有应用窗口后面（bridge z-bottom），点「编辑小组件…」时临时浮到最前面并显示小组件库 ──
+let widgetsEditing = false;
+let widgetsDesktopState = { desktop: true, cpu: null };
+let widgetsZTimer = null;
+let widgetsCpuPrev = null;
+let widgetsCpuTick = 0;
+let widgetsFramed = false;
+
+function widgetsWin() {
+  const w = windows.widgets;
+  return w && !w.isDestroyed() ? w : null;
+}
+
+// 把小组件窗口压回桌面层（稍等一下，等 Windows 把点到的窗口提到前面以后再压）
+function widgetsToBottom(delay = 40) {
+  clearTimeout(widgetsZTimer);
+  widgetsZTimer = setTimeout(() => {
+    const w = widgetsWin();
+    if (!w || widgetsEditing || !w.isVisible()) return;
+    const hwnd = getWinHwnd(w);
+    if (hwnd && typeof win32.zBottom === 'function') win32.zBottom(hwnd);
+  }, delay);
+}
+
+function setWidgetsEditing(on) {
+  const w = widgetsWin();
+  widgetsEditing = Boolean(on);
+  if (!w) return;
+  if (widgetsEditing) {
+    if (!w.isVisible()) w.showInactive();
+    w.setAlwaysOnTop(true, 'floating');
+    w.setIgnoreMouseEvents(false);
+    w.focus();
+    // 菜单栏留在最上面（macOS 编辑小组件时菜单栏还在）
+    if (windows.top && !windows.top.isDestroyed()) windows.top.moveTop();
+  } else {
+    w.setAlwaysOnTop(false);
+    w.setIgnoreMouseEvents(true, { forward: true });
+    widgetsToBottom(10);
+  }
+}
+
+// 从设置 / 托盘 / 主进程任何地方打开「编辑小组件」
+function openWidgetsEditor() {
+  if (!store) return;
+  if (!store.getState().settings.widgetsEnabled) {
+    store.updateSettings({ widgetsEnabled: true });
+    syncOptionalOverlays();
+    broadcast('state-update', store.getState());
+  }
+  const w = widgetsWin();
+  if (!w) return;
+  if (windows.settings && !windows.settings.isDestroyed() && windows.settings.isVisible()) windows.settings.hide();
+  setWidgetsEditing(true);
+  w.webContents.send('widgets-edit');
+}
+
+// CPU 占用（Node 自己算，system-info 里没有）
+function sampleCpuPercent() {
+  const cpus = require('os').cpus() || [];
+  let idle = 0;
+  let total = 0;
+  cpus.forEach((c) => {
+    const t = c.times || {};
+    idle += t.idle || 0;
+    total += (t.user || 0) + (t.nice || 0) + (t.sys || 0) + (t.irq || 0) + (t.idle || 0);
+  });
+  const prev = widgetsCpuPrev;
+  widgetsCpuPrev = { idle, total };
+  if (!prev || total <= prev.total) return null;
+  return Math.max(0, Math.min(100, Math.round((1 - (idle - prev.idle) / (total - prev.total)) * 100)));
+}
+
+// 每轮系统轮询调用：桌面是不是在前台（决定小组件彩色还是单色）、Win+D 之后重新显示、CPU
+function syncWidgetsDesktop(sysInfo) {
+  const w = widgetsWin();
+  if (!w || !store) return;
+  const s = store.getState().settings || {};
+  if (!s.widgetsEnabled) return;
+  if (!w.isVisible() || w.isMinimized()) {
+    // Win+D「显示桌面」会把它一起藏掉：重新显示，再压回底层
+    w.showInactive();
+    widgetsToBottom(60);
+  }
+  let desktop = widgetsDesktopState.desktop;
+  if (sysInfo) {
+    const hwnd = String(sysInfo.foregroundHwnd || '');
+    const proc = String(sysInfo.foregroundProcess || '').toLowerCase();
+    const title = String(sysInfo.foregroundTitle || '');
+    if (!hwnd) {
+      // 前台是 MacGlass 自己的窗口：小组件窗口算桌面，设置窗口算应用，其余（菜单栏、程序坞）维持原样
+      const fw = BrowserWindow.getFocusedWindow();
+      if (fw && fw === w) desktop = true;
+      else if (fw && windows.settings && fw === windows.settings) desktop = false;
+      // 应用窗口全都最小化了（或一个都没有）：和 macOS 一样算回到桌面，小组件恢复彩色
+      else if (Array.isArray(mcWindowCache) && mcWindowCache.every((x) => x && x.isMinimized)) desktop = true;
+    } else {
+      desktop = proc === 'explorer' && (title === '' || title === 'Program Manager');
+      // 「全部最小化」后 Windows 会把前台留在一个已经最小化的窗口上：这时也算回到桌面
+      if (!desktop && (windowMinimized.get(hwnd) === true || (Array.isArray(mcWindowCache) && mcWindowCache.length && mcWindowCache.every((x) => x && x.isMinimized)))) desktop = true;
+    }
+  }
+  if (widgetsEditing) desktop = true;
+  widgetsCpuTick++;
+  let cpu = widgetsDesktopState.cpu;
+  if (widgetsCpuTick % 4 === 1) {
+    const v = sampleCpuPercent();
+    if (v != null) cpu = v;
+  }
+  if (desktop !== widgetsDesktopState.desktop || cpu !== widgetsDesktopState.cpu) {
+    widgetsDesktopState = { desktop, cpu };
+    w.webContents.send('widgets-desktop', widgetsDesktopState);
+  }
+}
+
+function createWidgetsWindow() {
+  const display = screen.getPrimaryDisplay();
+  const { x, y, width, height } = display.bounds;
+
+  const win = new BrowserWindow({
+    x,
+    y,
+    width,
+    height,
+    title: '',
+    frame: false,
+    thickFrame: false,
+    roundedCorners: false,
+    autoHideMenuBar: true,
+    transparent: true,
+    resizable: false,
+    movable: false,
+    skipTaskbar: true,
+    alwaysOnTop: false,
+    show: false,
+    hasShadow: false,
+    backgroundColor: '#00000000',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      backgroundThrottling: false,
+    },
+  });
+
+  win.setIgnoreMouseEvents(true, { forward: true });
+  win.loadFile(path.join(__dirname, 'renderer', 'widgets.html'));
+  windows.widgets = win;
+
+  // 点了小组件（窗口被激活）以后，立刻压回所有应用窗口后面
+  win.on('focus', () => { if (!widgetsEditing) widgetsToBottom(40); });
+  win.on('blur', () => {
+    if (widgetsEditing) return;
+    widgetsToBottom(20);
+  });
+  win.on('show', () => {
+    // 去掉 Alt+Tab 里的这一项（工具窗口样式），只做一次
+    if (!widgetsFramed) {
+      const hwnd = getWinHwnd(win);
+      if (hwnd) { widgetsFramed = true; win32.stripOverlayFrame(hwnd, false); }
+    }
+    if (!widgetsEditing) widgetsToBottom(60);
+  });
+  // 分辨率 / 缩放变了：继续铺满主屏
+  const refit = () => {
+    if (win.isDestroyed()) return;
+    const b = screen.getPrimaryDisplay().bounds;
+    win.setBounds({ x: b.x, y: b.y, width: b.width, height: b.height });
+  };
+  screen.on('display-metrics-changed', (_e, _d, changed) => {
+    if (Array.isArray(changed) && changed.length && changed.every((c) => c === 'workArea')) return;
+    refit();
+  });
+  screen.on('display-added', refit);
+  screen.on('display-removed', refit);
+}
+
+let trafficLightsExpanded = false;
+let lastSysInfoCache = null;
+const liveWindowMeta = new Map(); // hwnd -> { path, rect }：前台窗口最近的清晰快照（标题栏原生最小化时用）
+// 进程名 -> { hwnd, path, rect }：每个应用最近一次在前台时的窗口快照。窗口收进托盘后也留着（liveWindowMeta 会被清掉），
+// 从菜单栏右上角点它的图标时，窗口用神奇效果从图标里展开
+const trayWinMeta = new Map();
+// 存到磁盘：重启 MacGlass 后第一次点图标也有快照可用（窗口句柄还在、截图文件还在才会用上）
+let trayWinMetaLoaded = false;
+let trayWinMetaSaveTimer = null;
+function trayWinMetaFile() { return path.join(app.getPath('userData'), 'tray-win-meta.json'); }
+function loadTrayWinMeta() {
+  if (trayWinMetaLoaded) return;
+  trayWinMetaLoaded = true;
+  try {
+    const o = JSON.parse(fs.readFileSync(trayWinMetaFile(), 'utf8')) || {};
+    for (const [k, v] of Object.entries(o)) if (v && v.hwnd && v.path && v.rect && !trayWinMeta.has(k)) trayWinMeta.set(k, v);
+  } catch { }
+}
+function saveTrayWinMetaSoon() {
+  if (trayWinMetaSaveTimer) return;
+  trayWinMetaSaveTimer = setTimeout(() => {
+    trayWinMetaSaveTimer = null;
+    try {
+      const f = trayWinMetaFile();
+      fs.writeFileSync(f + '.tmp', JSON.stringify(Object.fromEntries(trayWinMeta)));
+      fs.renameSync(f + '.tmp', f);
+    } catch { }
+  }, 5000);
+}
+function procKey(name) { return String(name || '').toLowerCase().replace(/\.exe$/, ''); }
+// 进程名 -> true/false：左键点它的托盘图标会不会把它的窗口带到前台（第一次点时看一眼记下来）。
+// 左键只弹小面板、什么都不开的应用（Realtek）不能播展开动画，不然动画放完什么都没出来
+let trayLeftLearned = null;
+function trayLeftFile() { return path.join(app.getPath('userData'), 'tray-left-learned.json'); }
+function trayLeft() {
+  if (!trayLeftLearned) {
+    try { trayLeftLearned = JSON.parse(fs.readFileSync(trayLeftFile(), 'utf8')) || {}; } catch { trayLeftLearned = {}; }
+  }
+  return trayLeftLearned;
+}
+function learnTrayLeft(proc) {
+  const check = (final) => {
+    const si = lastSysInfoCache || {};
+    const r = si.fgRect || {};
+    // 点托盘图标时，应用托盘背后的隐藏小窗口会短暂拿到前台：要真正打开了一个像样的窗口才算
+    const real = (r.right - r.left) >= 200 && (r.bottom - r.top) >= 150;
+    // 记过「不会」的以后每次点还会再看：哪次真打开了窗口就改成「会」（第一次可能是冷启动太慢）；「会」不再改回去
+    if (procKey(si.foregroundProcess) === proc && real) { trayLeft()[proc] = true; } else if (final && trayLeft()[proc] === undefined) { trayLeft()[proc] = false; } else return;
+    try { fs.writeFileSync(trayLeftFile(), JSON.stringify(trayLeftLearned)); } catch { }
+  };
+  setTimeout(() => { if (trayLeft()[proc] !== true) check(false); }, 900);
+  setTimeout(() => { if (trayLeft()[proc] !== true) check(true); }, 2000);
+}
+const windowMinimized = new Map(); // hwnd -> 最近一次列表里是否最小化
+let genie = null; // 神奇效果调度（services/genie-controller.js）
+
+function createGenieWindow(display = screen.getPrimaryDisplay(), key = 'genie') {
+  const { x, y, width, height } = display.bounds;
+
+  const win = new BrowserWindow({
+    x,
+    y,
+    width,
+    height,
+    frame: false,
+    titleBarStyle: 'hidden',
+    transparent: true,
+    roundedCorners: false,
+    thickFrame: false,
+    resizable: false,
+    movable: false,
+    focusable: false,
+    skipTaskbar: true,
+    alwaysOnTop: true,
+    show: false,
+    hasShadow: false,
+    backgroundColor: '#00000000',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      backgroundThrottling: false,
+    },
+  });
+
+  win.setAlwaysOnTop(true, 'screen-saver', 4);
+  win.setIgnoreMouseEvents(true);
+  win.loadFile(path.join(__dirname, 'renderer', 'genie.html'));
+  windows[key] = win;
+  // 一开始就显示出来、停在屏幕外，播动画时只挪位置（见 genie-controller 的 park）
+  win.webContents.once('did-finish-load', () => { if (genie) genie.park(); });
+}
+
+function createSwitcherWindow() {
+  const display = screen.getPrimaryDisplay();
+  const { x, y, width, height } = display.bounds;
+  const swW = Math.min(width - 80, 1600);
+  const swH = 240;
+
+  const win = new BrowserWindow({
+    x: x + Math.round((width - swW) / 2),
+    y: y + Math.round((height - swH) / 2),
+    width: swW,
+    height: swH,
+    frame: false,
+    titleBarStyle: 'hidden',
+    transparent: true,
+    roundedCorners: false,
+    thickFrame: false,
+    resizable: false,
+    movable: false,
+    skipTaskbar: true,
+    alwaysOnTop: true,
+    show: false,
+    hasShadow: false,
+    backgroundColor: '#00000000',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      backgroundThrottling: false,
+    },
+  });
+
+  win.setAlwaysOnTop(true, 'screen-saver', 3);
+  win.on('blur', () => win.hide());
+  win.loadFile(path.join(__dirname, 'renderer', 'switcher.html'));
+  windows.switcher = win;
+}
+
+async function toggleSwitcher() {
+  if (!windows.switcher || windows.switcher.isDestroyed()) return;
+  if (windows.switcher.isVisible()) {
+    windows.switcher.webContents.send('switcher-open', { stepOnly: true });
+    return;
+  }
+  const wins = await win32.listWindows();
+  const map = new Map();
+  (wins || []).forEach((w) => {
+    const key = (w.processName || '').toLowerCase();
+    if (!key) return;
+    if (!map.has(key) || w.isForeground) map.set(key, w);
+  });
+  const apps = Array.from(map.values()).sort((a, b) => (b.isForeground ? 1 : 0) - (a.isForeground ? 1 : 0));
+  windows.switcher.show();
+  windows.switcher.focus();
+  windows.switcher.webContents.send('switcher-open', { apps });
+}
+
+function createForceQuitWindow() {
+  const display = screen.getPrimaryDisplay();
+  const { x, y, width, height } = display.bounds;
+  const fqW = 390;
+  const fqH = 420;
+
+  const win = new BrowserWindow({
+    x: x + Math.round((width - fqW) / 2),
+    y: y + Math.round((height - fqH) / 2) - 40,
+    width: fqW,
+    height: fqH,
+    frame: false,
+    titleBarStyle: 'hidden',
+    transparent: true,
+    roundedCorners: false,
+    thickFrame: false,
+    resizable: false,
+    movable: true,
+    skipTaskbar: true,
+    alwaysOnTop: true,
+    show: false,
+    hasShadow: false,
+    backgroundColor: '#00000000',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      backgroundThrottling: false,
+    },
+  });
+
+  win.setAlwaysOnTop(true, 'screen-saver', 3);
+  win.loadFile(path.join(__dirname, 'renderer', 'force-quit.html'));
+  windows.forceQuit = win;
+}
+
+function toggleForceQuit() {
+  if (!windows.forceQuit || windows.forceQuit.isDestroyed()) return;
+  if (windows.forceQuit.isVisible()) {
+    windows.forceQuit.hide();
+  } else {
+    windows.forceQuit.show();
+    windows.forceQuit.focus();
+    windows.forceQuit.webContents.send('force-quit-open');
+  }
+}
+
+function createSettingsWindow() {
+  const display = screen.getPrimaryDisplay();
+  const { x, y, width, height } = display.bounds;
+  const stW = 760;
+  const stH = 520;
+
+  const win = new BrowserWindow({
+    x: x + Math.round((width - stW) / 2),
+    y: y + Math.round((height - stH) / 2) - 16,
+    width: stW,
+    height: stH,
+    title: '',
+    frame: false,
+    titleBarStyle: 'hidden',
+    transparent: true,
+    roundedCorners: false,
+    thickFrame: false,
+    resizable: false,
+    movable: true,
+    skipTaskbar: true,
+    alwaysOnTop: true,
+    show: false,
+    hasShadow: false,
+    backgroundColor: '#00000000',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      backgroundThrottling: false,
+    },
+  });
+
+  win.setAlwaysOnTop(true, 'floating');
+  win.loadFile(path.join(__dirname, 'renderer', 'settings.html'));
+  windows.settings = win;
+}
+
+function openSettings(pane = 'update') {
+  if (!windows.settings || windows.settings.isDestroyed()) return;
+  windows.settings.show();
+  windows.settings.focus();
+  windows.settings.webContents.send('settings-open', pane);
+}
+
+function toggleLaunchpad() {
+  if (!windows.launchpad || windows.launchpad.isDestroyed()) return;
+  if (windows.dock && !windows.dock.isDestroyed()) windows.dock.webContents.send('dock-pointer-out'); setTimeout(() => syncDockPointer(true), 30);
+  if (windows.launchpad.isVisible()) {
+    // 和点空白处一样：页面里放完 macOS 的缩小淡出再收起；页面没反应（卡住了）就直接收
+    const lp = windows.launchpad;
+    lp.webContents.send('launchpad-close');
+    clearTimeout(toggleLaunchpad.fallback);
+    toggleLaunchpad.fallback = setTimeout(() => { if (!lp.isDestroyed() && lp.isVisible()) lp.hide(); }, 700);
+  } else {
+    clearTimeout(toggleLaunchpad.fallback);
+    // 显示器分辨率可能变过：每次打开都铺满主屏
+    const b = screen.getPrimaryDisplay().bounds;
+    windows.launchpad.setBounds({ x: b.x, y: b.y, width: b.width, height: b.height });
+    windows.launchpad.show();
+    windows.launchpad.focus();
+    windows.launchpad.webContents.send('launchpad-focus');
+  }
+}
+
+// ---------- 调度中心（Mission Control）：所有窗口不重叠地平铺开，点哪个就去哪个（renderer/mission-control.*） ----------
+// F3 / Ctrl+Alt+Up / 菜单栏「调度中心」/ 左上角热角都走 toggleMissionControl；mode 'app' 只看前台应用的窗口（App Exposé）
+let mcWindowCache = []; // refreshWindowList 最近一次的窗口列表（Dock 用的那份），打开时不用再等一轮枚举
+let mcSeq = 0;
+let mcBusy = false;
+let mcHideTimer = null;
+let mcReadyWaiter = null;
+
+function createMissionControlWindow() {
+  const { x, y, width, height } = screen.getPrimaryDisplay().bounds;
+  const win = new BrowserWindow({
+    x,
+    y,
+    width,
+    height,
+    title: '',
+    frame: false,
+    thickFrame: false,
+    roundedCorners: false,
+    autoHideMenuBar: true,
+    transparent: true,
+    resizable: false,
+    movable: false,
+    skipTaskbar: true,
+    alwaysOnTop: true,
+    show: false,
+    hasShadow: false,
+    backgroundColor: '#00000000',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      backgroundThrottling: false,
+    },
+  });
+  win.setAlwaysOnTop(true, 'screen-saver');
+  win.on('blur', () => {
+    if (!win.isDestroyed() && win.isVisible()) win.hide();
+  });
+  win.on('hide', () => {
+    clearTimeout(mcHideTimer);
+    if (windows.dock && !windows.dock.isDestroyed()) windows.dock.webContents.send('dock-pointer-out'); setTimeout(() => syncDockPointer(true), 30);
+  });
+  win.loadFile(path.join(__dirname, 'renderer', 'mission-control.html'));
+  windows.missionControl = win;
+}
+
+// 物理像素的屏幕矩形 -> 相对主屏左上角的 DIP（混合 DPI 多屏时用系统换算）
+function mcToDip(r) {
+  if (!r) return null;
+  const b = screen.getPrimaryDisplay().bounds;
+  let d = null;
+  try {
+    if (process.platform === 'win32' && typeof screen.screenToDipRect === 'function') {
+      const q = screen.screenToDipRect(null, { x: r.left, y: r.top, width: r.right - r.left, height: r.bottom - r.top });
+      d = { left: q.x, top: q.y, right: q.x + q.width, bottom: q.y + q.height };
+    }
+  } catch { d = null; }
+  if (!d) {
+    const sf = getPrimaryScale();
+    d = { left: r.left / sf, top: r.top / sf, right: r.right / sf, bottom: r.bottom / sf };
+  }
+  return { left: Math.round(d.left - b.x), top: Math.round(d.top - b.y), right: Math.round(d.right - b.x), bottom: Math.round(d.bottom - b.y) };
+}
+
+function hideMissionControl() {
+  const win = windows.missionControl;
+  if (win && !win.isDestroyed() && win.isVisible()) win.hide();
+}
+
+async function toggleMissionControl(mode) {
+  const appMode = mode === 'app' || Boolean(mode && typeof mode === 'object' && mode.mode === 'app');
+  if (!windows.missionControl || windows.missionControl.isDestroyed()) createMissionControlWindow();
+  const win = windows.missionControl;
+  if (win.isVisible()) {
+    // 再按一次：界面先把窗口飞回原位再关；界面没响应也保证关掉
+    win.webContents.send('mission-control-show', { type: 'close' });
+    clearTimeout(mcHideTimer);
+    mcHideTimer = setTimeout(() => hideMissionControl(), 900);
+    return;
+  }
+  if (mcBusy) return;
+  mcBusy = true;
+  try {
+    if (windows.dock && !windows.dock.isDestroyed()) windows.dock.webContents.send('dock-pointer-out'); setTimeout(() => syncDockPointer(true), 30);
+    let list = mcWindowCache.length ? mcWindowCache : await win32.listWindows();
+    // 和 macOS 一样：最小化的窗口在 Dock 里，不在调度中心
+    list = (Array.isArray(list) ? list : []).filter((w) => w && w.hwnd && !w.isMinimized);
+    if (appMode) {
+      const fgHwnd = String((lastSysInfoCache && lastSysInfoCache.foregroundHwnd) || '');
+      const fg = list.find((w) => String(w.hwnd) === fgHwnd) || list.find((w) => w.isForeground) || list[0];
+      const appKey = (w) => String(w.exePath || w.processName || '').toLowerCase();
+      if (fg) list = list.filter((w) => appKey(w) === appKey(fg));
+    }
+    list = list.slice(0, 40);
+    const hwnds = list.map((w) => String(w.hwnd));
+    const seq = ++mcSeq;
+    // 截新图和取位置同时开始；位置几十毫秒就回来，先用已有的缩略图把界面摆出来，新截图到了再换上
+    const capP = win32.captureMany(hwnds, 1280).catch(() => []);
+    const rects = await win32.windowRects(hwnds).catch(() => []);
+    const rectMap = new Map();
+    (Array.isArray(rects) ? rects : []).forEach((r) => { if (r && r.ok && r.rect) rectMap.set(String(r.hwnd), r.rect); });
+    let freshCaps = null;
+    if (!rectMap.size && hwnds.length) {
+      // 老版本 bridge 没有 window-rects：等截图结果里的位置
+      freshCaps = await capP;
+      (freshCaps || []).forEach((r) => { if (r && r.ok && r.rect) rectMap.set(String(r.hwnd), r.rect); });
+    }
+    const stamp = Date.now();
+    const items = [];
+    list.forEach((w, i) => {
+      const key = String(w.hwnd);
+      const rect = mcToDip(rectMap.get(key));
+      if (!rect || rect.right - rect.left < 40 || rect.bottom - rect.top < 30) return;
+      const meta = liveWindowMeta.get(key);
+      const fresh = freshCaps && freshCaps.find((c) => c && c.ok && String(c.hwnd) === key);
+      items.push({
+        hwnd: key,
+        title: w.title || '',
+        appName: w.appName || w.processName || '',
+        iconPath: w.iconPath || '',
+        thumbPath: (fresh && fresh.path) || (meta && meta.path) || w.thumbPath || '',
+        rect,
+        z: i,
+        isForeground: Boolean(w.isForeground),
+      });
+    });
+    const b = screen.getPrimaryDisplay().bounds;
+    win.setBounds({ x: b.x, y: b.y, width: b.width, height: b.height });
+    const wallKey = (wallpaperState && wallpaperState.key) || '';
+    const ready = new Promise((resolve) => {
+      mcReadyWaiter = resolve;
+      setTimeout(resolve, 150);
+    });
+    win.webContents.send('mission-control-show', {
+      type: 'open',
+      seq,
+      mode: appMode ? 'app' : 'all',
+      stamp,
+      windows: items,
+      display: { width: b.width, height: b.height },
+      wallpaperPath: wallKey ? wallKey.slice(0, wallKey.lastIndexOf('|') > 0 ? wallKey.lastIndexOf('|') : wallKey.length) : '',
+    });
+    await ready; // 界面把窗口摆在原位以后再显示，避免先闪一下上一次的画面
+    mcReadyWaiter = null;
+    if (seq !== mcSeq || win.isDestroyed()) return;
+    // 截图遮罩那段逻辑会把所有窗口设成穿透鼠标再恢复成穿透，这里要能点
+    try { win.setIgnoreMouseEvents(false); win.setOpacity(1); } catch { }
+    win.show();
+    win.focus();
+    if (!freshCaps) {
+      capP.then((res) => {
+        if (seq !== mcSeq || win.isDestroyed() || !win.isVisible()) return;
+        const thumbs = (res || []).filter((r) => r && r.ok && r.path).map((r) => ({ hwnd: String(r.hwnd), thumbPath: r.path, rect: mcToDip(r.rect) }));
+        if (thumbs.length) win.webContents.send('mission-control-show', { type: 'update', seq, stamp: Date.now(), thumbs });
+      });
+    }
+  } catch {
+    // ignore
+  } finally {
+    mcBusy = false;
+  }
+}
+
+function syncOptionalOverlays() {
+  if (!store) return;
+  const s = store.getState().settings || {};
+  if (windows.stageManager && !windows.stageManager.isDestroyed()) {
+    if (s.stageManagerEnabled) windows.stageManager.showInactive();
+    else windows.stageManager.hide();
+  }
+  if (windows.widgets && !windows.widgets.isDestroyed()) {
+    if (s.widgetsEnabled) windows.widgets.showInactive();
+    else { if (widgetsEditing) setWidgetsEditing(false); windows.widgets.hide(); }
+  }
+  if (windows.trafficLights && !windows.trafficLights.isDestroyed() && !s.trafficLightsEnabled) {
+    windows.trafficLights.hide();
+  }
+}
+
+function toggleControlCenter(anchorX, fromTop) {
+  if (!windows.controlCenter || windows.controlCenter.isDestroyed()) return;
+  if (windows.controlCenter.isVisible()) {
+    windows.controlCenter.hide();
+  } else {
+    // 从哪块屏的菜单栏点的，就在哪块屏上打开
+    const display = fromTop && fromTop !== windows.top ? displayOfWin(fromTop) : screen.getPrimaryDisplay();
+    const { x, y, width } = display.bounds;
+    const ccWidth = 368;
+    const ccHeight = 560;
+    let targetX = x + width - ccWidth - 12;
+    if (typeof anchorX === 'number' && anchorX > 0) {
+      targetX = Math.max(x + 12, Math.min(x + width - ccWidth - 12, Math.round(x + anchorX - ccWidth / 2)));
+    }
+    windows.controlCenter.setBounds({ x: targetX, y: y + MENUBAR_H + 4, width: ccWidth, height: ccHeight });
+    windows.controlCenter.show();
+    windows.controlCenter.focus();
+  }
+}
+
+function syncQuickLookDaemon() {
+  const enabled = store && store.getState().settings.quickLookEnabled !== false;
+  if (enabled) {
+    win32.startQuickLookDaemon(
+      (filePath, origin) => showQuickLook(filePath, true, origin),
+      (hwnd) => {
+        if (genie) genie.onNativeMinimize(hwnd, liveWindowMeta.get(String(hwnd)));
+      },
+      (hwnd, overlay) => { noteForegroundForDesktop(hwnd); setScreenshotOverlay(overlay); }
+    );
+  } else {
+    win32.stopQuickLookDaemon();
+  }
+}
+
+// ───────────── 桌面交互（和 macOS 一样） ─────────────
+// · 单击墙纸显示桌面：桌面上有窗口开着时，单击墙纸空白处 → 窗口全部让开（显示桌面）；再单击一次 → 回来
+// · 右键桌面空白处 → 访达桌面那样的菜单（新建文件夹 / 更改墙纸 / 整理 / 整理方式 / 显示设置 / 更多选项）
+//   按住 Shift 右键、或点在图标上，还是 Windows 原来的菜单
+let desktopRevealed = false;
+let desktopMenuAt = null; // 物理像素，「更多选项…」在这里重新右键一次
+let desktopMenuDip = null;
+let desktopMenuOwner = null; // 小组件借用这个菜单窗口时，选中结果发回给它（小组件窗口在最底层，菜单会被别的窗口挡住）
+
+function syncDesktopMouse() {
+  const s = store && store.getState().settings;
+  // 标题栏「—」的神奇效果也靠这个钩子接管点击
+  const want = s && (s.desktopMacMenu !== false || s.clickWallpaperReveal !== false || s.minimizeEffect !== 'none');
+  if (want) win32.startDesktopMouse(onDesktopMouseEvent);
+  else win32.stopDesktopMouse();
+}
+
+function onDesktopMouseEvent(msg) {
+  const s = store && store.getState().settings;
+  if (msg && msg.event === 'min-click') {
+    // 窗口标题栏上的「—」：钩子已经把这次点击接过来了，这里一定要把窗口最小化（有神奇效果就带效果）
+    const hwnd = String(msg.hwnd || '');
+    if (!hwnd) return;
+    diag.log('min-click', { hwnd, fx: s && s.minimizeEffect });
+    // 点「—」的一定是前台窗口：轮询里刚截过它（1 秒内）就直接用，动画马上开始，不用再等一次截图（约 300ms）
+    const meta = liveWindowMeta.get(hwnd);
+    const fresh = meta && meta.path && meta.rect && Date.now() - (meta.t || 0) < 1000 ? meta : null;
+    const run = genie ? genie.minimize(hwnd, fresh) : win32.minimizeWindow(hwnd);
+    Promise.resolve(run).catch(() => win32.minimizeWindow(hwnd).catch(() => { }));
+    return;
+  }
+  if (!s || overlayActive) return;
+  if (msg.event === 'desktop-click') {
+    if (s.clickWallpaperReveal === false) return;
+    if (windows.desktopMenu && !windows.desktopMenu.isDestroyed() && windows.desktopMenu.isVisible()) return;
+    const anyOpen = Array.isArray(mcWindowCache) && mcWindowCache.some((w) => w && !w.isMinimized);
+    if (desktopRevealed || anyOpen) {
+      desktopRevealed = !desktopRevealed;
+      const on = desktopRevealed;
+      win32.revealDesktop(on ? 'on' : 'off').then((r) => {
+        diag.log('desktop-click', { mode: on ? 'reveal' : 'restore', moved: r && r.moved });
+        // 一个窗口都没推开（全是最小化的）：状态不算
+        if (on && r && r.moved === 0) desktopRevealed = false;
+      }).catch(() => { });
+    }
+  } else if (msg.event === 'desktop-menu') {
+    if (s.desktopMacMenu === false) {
+      // 设置里关了：把这次右键原样还给资源管理器
+      win32.desktopNativeMenu(msg.x, msg.y);
+      return;
+    }
+    openDesktopMenu(msg.x, msg.y);
+  }
+}
+
+// 前台换成了真正的应用窗口：之前「显示桌面」的状态就不算了
+// macOS：点了边上露出的那条窗口、或打开了别的应用，推开的窗口都滑回来
+function noteForegroundForDesktop(hwnd) {
+  if (!desktopRevealed || !hwnd) return;
+  if (Array.isArray(mcWindowCache) && mcWindowCache.some((w) => w && String(w.hwnd) === String(hwnd))) {
+    desktopRevealed = false;
+    win32.revealDesktop('off').then((r) => diag.log('desktop-click', { mode: 'restore-fg', moved: r && r.moved })).catch(() => { });
+  }
+}
+
+function createDesktopMenuWindow() {
+  const win = new BrowserWindow({
+    width: 300,
+    height: 300,
+    frame: false,
+    transparent: true,
+    roundedCorners: false,
+    thickFrame: false,
+    resizable: false,
+    movable: false,
+    minimizable: false,
+    maximizable: false,
+    skipTaskbar: true,
+    alwaysOnTop: true,
+    show: false,
+    hasShadow: false,
+    backgroundColor: '#00000000',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      backgroundThrottling: false,
+    },
+  });
+  win.setAlwaysOnTop(true, 'pop-up-menu');
+  win.loadFile(path.join(__dirname, 'renderer', 'context-menu.html'));
+  win.on('blur', () => { if (win.isVisible()) win.webContents.send('desktop-menu-close'); });
+  windows.desktopMenu = win;
+  return win;
+}
+
+function desktopMenuItems() {
+  const s = store.getState().settings;
+  return [
+    { id: 'new-folder', label: '新建文件夹' },
+    { id: 'refresh', label: '刷新' },
+    { sep: true },
+    { id: 'wallpaper', label: '更改墙纸…' },
+    { id: 'widgets', label: '编辑小组件…' },
+    { sep: true },
+    { id: 'tidy', label: '整理' },
+    {
+      label: '整理方式',
+      submenu: [
+        { id: 'sort:name', label: '名称' },
+        { id: 'sort:kind', label: '种类' },
+        { id: 'sort:modified', label: '修改日期' },
+        { id: 'sort:created', label: '创建日期' },
+        { id: 'sort:size', label: '大小' },
+      ],
+    },
+    {
+      label: '图标位置',
+      submenu: [
+        { id: 'pos:mac', label: '右上角（和 Mac 一样）', checked: s.macDesktopIcons !== false },
+        { id: 'pos:win', label: '左上角（Windows 方式）', checked: s.macDesktopIcons === false },
+      ],
+    },
+    { id: 'display', label: '显示设置…' },
+    { sep: true },
+    { id: 'native', label: '更多选项…' },
+  ];
+}
+
+function openDesktopMenu(px, py) {
+  let win = windows.desktopMenu;
+  if (!win || win.isDestroyed()) win = createDesktopMenuWindow();
+  desktopMenuOwner = null;
+  desktopMenuAt = { x: px, y: py };
+  desktopMenuDip = process.platform === 'win32' ? screen.screenToDipPoint({ x: px, y: py }) : { x: px, y: py };
+  const send = () => win.webContents.send('desktop-menu-open', { theme: getResolvedTheme(), items: desktopMenuItems() });
+  if (win.webContents.isLoading()) win.webContents.once('did-finish-load', send);
+  else send();
+}
+
+// 小组件右键：用最上层的桌面菜单窗口显示（pt 是小组件页面里的坐标）
+ipcMain.on('widgets-menu', (e, pt, items) => {
+  const src = BrowserWindow.fromWebContents(e.sender);
+  if (!src || !pt || !Array.isArray(items)) return;
+  let win = windows.desktopMenu;
+  if (!win || win.isDestroyed()) win = createDesktopMenuWindow();
+  const b = src.getContentBounds();
+  desktopMenuDip = { x: b.x + Number(pt.x || 0), y: b.y + Number(pt.y || 0) };
+  desktopMenuAt = null;
+  desktopMenuOwner = e.sender;
+  const send = () => win.webContents.send('desktop-menu-open', { theme: getResolvedTheme(), items });
+  if (win.webContents.isLoading()) win.webContents.once('did-finish-load', send);
+  else send();
+});
+
+ipcMain.handle('desktop-menu-layout', (_, size) => {
+  const win = windows.desktopMenu;
+  if (!win || win.isDestroyed() || !desktopMenuDip || !size) return null;
+  const pad = 44; // 给阴影留够边（阴影模糊 28px + 下移 10px；以前只留 14，阴影被窗口边切成一个方块）
+  const p = { x: Math.round(desktopMenuDip.x), y: Math.round(desktopMenuDip.y) };
+  const b = screen.getDisplayNearestPoint(p).bounds;
+  const mw = Math.ceil(size.mw), mh = Math.ceil(size.mh), sw = Math.ceil(size.sw || 0), sh = Math.ceil(size.sh || 0);
+  // 和 macOS 一样：菜单左上角就在鼠标处；右边放不下就开到鼠标左边，下面放不下就往上开
+  const menuX = p.x + mw <= b.x + b.width - 4 ? p.x : p.x - mw;
+  const menuY = p.y + mh <= b.y + b.height - 4 ? p.y : Math.max(b.y + MENUBAR_H, p.y - mh);
+  const subOnRight = menuX + mw + sw <= b.x + b.width - 4;
+  const winX = (subOnRight ? menuX : menuX - sw) - pad;
+  const winY = menuY - pad;
+  const W = mw + sw + pad * 2;
+  const H = Math.max(mh, (size.rowY || 0) + sh) + pad * 2;
+  win.setBounds({ x: winX, y: winY, width: W, height: Math.min(H, b.height) });
+  if (!win.isVisible()) win.show();
+  win.focus();
+  return { menuLeft: menuX - winX, menuTop: pad, subOnRight };
+});
+
+ipcMain.on('desktop-menu-choose', async (_, id) => {
+  const win = windows.desktopMenu;
+  if (win && !win.isDestroyed()) win.hide();
+  if (desktopMenuOwner) {
+    const owner = desktopMenuOwner;
+    desktopMenuOwner = null;
+    if (!owner.isDestroyed()) owner.send('widgets-menu-choose', id || null);
+    return;
+  }
+  if (!id) return;
+  diag.log('desktop-menu', id);
+  try {
+    if (id === 'new-folder') {
+      const dir = app.getPath('desktop');
+      let name = '未命名文件夹';
+      for (let i = 2; fs.existsSync(path.join(dir, name)); i++) name = `未命名文件夹 ${i}`;
+      fs.mkdirSync(path.join(dir, name));
+      setTimeout(() => tidyDesktopIcons(true), 600);
+    } else if (id === 'refresh') {
+      await win32.runBridge(['desktop-refresh']);
+      setTimeout(() => tidyDesktopIcons(true), 800);
+    } else if (id === 'wallpaper') {
+      shell.openExternal('ms-settings:personalization-background');
+    } else if (id === 'widgets') {
+      openWidgetsEditor();
+    } else if (id === 'display') {
+      shell.openExternal('ms-settings:display');
+    } else if (id === 'tidy' || id.startsWith('sort:') || id.startsWith('pos:')) {
+      const mode = id === 'tidy' ? 'mac' : id.startsWith('pos:') ? id.slice(4) : id;
+      store.updateSettings({ macDesktopIcons: mode !== 'win' });
+      if (mode === 'win') await win32.arrangeDesktop('win');
+      else {
+        const sf = getPrimaryScale();
+        const r = await win32.desktopMacLayout(MENUBAR_H * sf, 96 * sf, -1, mode.startsWith('sort:') ? mode.slice(5) : '', widgetAvoid());
+        if (r && typeof r.count === 'number') desktopIconCount = r.count;
+      }
+      broadcast('state-update', store.getState());
+    } else if (id === 'native' && desktopMenuAt) {
+      setTimeout(() => win32.desktopNativeMenu(desktopMenuAt.x, desktopMenuAt.y), 60);
+    }
+  } catch (e) {
+    diag.log('desktop-menu-error', String(e && e.message));
+  }
+});
+
+// 软件内更新只换程序文件，exe 自带的旧图标不会变：把桌面、开始菜单里指向 MacGlass 的快捷方式换成新图标
+function refreshShortcutIcons() {
+  if (process.platform !== 'win32' || !app.isPackaged) return;
+  const ico = path.join(__dirname, 'renderer', 'assets', 'app-icon.ico');
+  if (!fs.existsSync(ico)) return;
+  const dirs = [app.getPath('desktop'), path.join(app.getPath('appData'), 'Microsoft', 'Windows', 'Start Menu', 'Programs')];
+  for (const dir of dirs) {
+    let names = [];
+    try { names = fs.readdirSync(dir).filter((n) => n.toLowerCase().endsWith('.lnk')); } catch { continue; }
+    for (const n of names) {
+      const f = path.join(dir, n);
+      try {
+        const l = shell.readShortcutLink(f);
+        if (!l || path.resolve(l.target || '').toLowerCase() !== path.resolve(process.execPath).toLowerCase()) continue;
+        if (String(l.icon || '').toLowerCase() === ico.toLowerCase()) continue;
+        shell.writeShortcutLink(f, 'update', { icon: ico, iconIndex: 0 });
+        diag.log('shortcut-icon', { file: n });
+      } catch { }
+    }
+  }
+}
+
+function createTray() {
+  // 应用图标（build/icon.svg 设计稿，renderer/assets/app-icon.png 是 256px 版）
+  let img = nativeImage.createFromPath(path.join(__dirname, 'renderer', 'assets', 'app-icon.png'));
+  if (img.isEmpty()) img = nativeImage.createEmpty();
+  tray = new Tray(img.resize({ width: 16, height: 16 }));
+  tray.setToolTip('MacGlass Shell — Windows macOS 液态玻璃桌面');
+  updateTrayMenu();
+}
+
+function updateTrayMenu() {
+  if (!tray) return;
+  const hidden = win32.isTaskbarHidden();
+  const qlOn = store.getState().settings.quickLookEnabled !== false;
+  const menu = Menu.buildFromTemplate([
+    { label: 'Spotlight 搜索 (Alt+Space)', click: () => toggleSpotlight() },
+    { label: '展开 / 收起灵动岛 (Alt+I)', click: () => windows.top && windows.top.webContents.send('toggle-island') },
+    { label: '控制中心', click: () => toggleControlCenter() },
+    { type: 'separator' },
+    {
+      label: hidden ? '恢复 Windows 原生任务栏' : '隐藏 Windows 原生任务栏',
+      click: async () => {
+        await win32.setTaskbarVisible(hidden);
+        store.updateSettings({ hideWindowsTaskbar: !hidden });
+        broadcast('state-update', store.getState());
+        updateTrayMenu();
+      },
+    },
+    {
+      label: qlOn ? '✓ 空格键快速预览 (Quick Look)' : '开启空格键快速预览 (Quick Look)',
+      click: () => {
+        store.updateSettings({ quickLookEnabled: !qlOn });
+        syncQuickLookDaemon();
+        broadcast('state-update', store.getState());
+        updateTrayMenu();
+      },
+    },
+    { type: 'separator' },
+    {
+      label: '退出并恢复任务栏',
+      click: () => quitCleanly(),
+    },
+  ]);
+  tray.setContextMenu(menu);
+}
+
+// Windows 应用通知 → Mac 样式横幅 + 通知中心（逻辑在 services/notifications-service.js）
+let winNotifs = null;
+function startWinNotifications() {
+  try {
+    winNotifs = require('./services/notifications-service').create({
+      app, ipcMain, shell, win32, diag,
+      getSettings: () => (store ? store.getState().settings : {}),
+      sendTop: (ch, data) => { if (windows.top && !windows.top.isDestroyed()) windows.top.webContents.send(ch, data); },
+      sendAll: (ch, data) => allTops().forEach((w) => w.webContents.send(ch, data)),
+      isFullscreen: () => lastIsTrueFs,
+      listWindows: () => mcWindowCache,
+      installedApps: () => cachedInstalledApps,
+      focusWindow: (hwnd) => {
+        const key = String(hwnd);
+        if (genie) return genie.restore(hwnd, windowMinimized.has(key) ? windowMinimized.get(key) : true);
+        return win32.focusWindow(hwnd);
+      },
+    });
+    winNotifs.start();
+  } catch (e) {
+    winNotifs = null;
+    diag.log('win-notif', { error: String((e && e.message) || e).slice(0, 120) });
+  }
+}
+
+// Local AI Agent Notification Server (compatible with TO-DO-Panel: 127.0.0.1:43821)
+function startLocalNotifyServer() {
+  httpServer = http.createServer((req, res) => {
+    // 浏览器里的网页跨域 POST 一定带 Origin；Codex / Claude Code 的回调、curl、PowerShell 都不带。
+    // 带了就拒绝，防止随便一个网页往灵动岛塞假通知
+    if (req.headers.origin) {
+      res.writeHead(403);
+      res.end();
+      return;
+    }
+    if (req.method === 'POST' && req.url && req.url.startsWith('/notify/')) {
+      let source = req.url.replace('/notify/', '').split('?')[0];
+      try { source = decodeURIComponent(source); } catch { }
+      source = source.replace(/[<>"'&\u0000-\u001f]/g, '').slice(0, 32) || 'agent';
+      let body = '';
+      req.on('data', (chunk) => {
+        body += chunk;
+        if (body.length > 64 * 1024) req.destroy();
+      });
+      req.on('end', () => {
+        try {
+          const data = JSON.parse(body || '{}');
+          const alert = store.pushAlert({
+            source,
+            title: data.title || `${source} 任务已完成`,
+            body: data.project || data.message || '',
+          });
+          if (windows.top && !windows.top.isDestroyed()) {
+            windows.top.webContents.send('island-alert', alert);
+          }
+          broadcast('state-update', store.getState());
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, id: alert.id }));
+        } catch {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'invalid json' }));
+        }
+      });
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  httpServer.on('error', () => {
+    // port already in use
+  });
+  httpServer.listen(43821, '127.0.0.1');
+}
+
+function registerIpc() {
+  // 桌面小组件：进入 / 退出编辑模式、点过以后压回底层、从设置里打开编辑
+  ipcMain.on('widgets-set-mode', (_, mode) => setWidgetsEditing(mode === 'edit'));
+  ipcMain.on('widgets-z', () => widgetsToBottom(40));
+  ipcMain.on('widgets-rects', (_, rects) => {
+    widgetRectsDip = Array.isArray(rects) ? rects : [];
+    setTimeout(() => tidyDesktopIcons(false), 200);
+  });
+  ipcMain.on('widgets-edit-open', () => openWidgetsEditor());
+  // 小组件的数据（天气 / 照片 / 最近文件 / 常用应用）和点小组件打开对应的应用，逻辑在 services/widget-feeds.js
+  const widgetFeeds = require('./services/widget-feeds').create({
+    app, shell, net: require('electron').net, nativeImage, store: { getState: () => store.getState() }, win32,
+    focusWindow: (hwnd) => {
+      const key = String(hwnd);
+      if (genie) return genie.restore(hwnd, windowMinimized.has(key) ? windowMinimized.get(key) : true);
+      return win32.focusWindow(hwnd);
+    },
+    toggleLaunchpad: () => toggleLaunchpad(),
+    installedApps: () => cachedInstalledApps,
+  });
+  ipcMain.handle('widgets-data', (_, kind, arg) => widgetFeeds.data(kind, arg));
+  ipcMain.handle('widgets-open', (_, kind, arg) => widgetFeeds.open(kind, arg));
+
+  ipcMain.on('set-ignore-mouse', (e, name, ignore) => {
+    const win = name === 'top' ? senderTop(e) : windows[name];
+    if (name === 'dock') dockIgnoring = Boolean(ignore);
+    if (name === 'widgets' && widgetsEditing) return;
+    if (win && !win.isDestroyed()) {
+      win.setIgnoreMouseEvents(Boolean(ignore), { forward: true });
+    }
+  });
+
+  ipcMain.on('set-top-focusable', (e, focusable) => {
+    const win = senderTop(e);
+    if (win && !win.isDestroyed() && focusable) {
+      win.focus();
+    }
+  });
+
+  ipcMain.on('toggle-control-center', (e, anchorX) => toggleControlCenter(anchorX, senderTop(e)));
+  ipcMain.on('toggle-spotlight', () => toggleSpotlight());
+  ipcMain.on('toggle-launchpad', () => toggleLaunchpad());
+  ipcMain.on('hide-launchpad', () => {
+    if (windows.launchpad) windows.launchpad.hide();
+    // 点启动台空白处关掉时 Dock 收不到鼠标离开：主动让它复原
+    if (windows.dock && !windows.dock.isDestroyed()) windows.dock.webContents.send('dock-pointer-out'); setTimeout(() => syncDockPointer(true), 30);
+  });
+  ipcMain.on('hide-spotlight', () => windows.spotlight && windows.spotlight.hide());
+  ipcMain.on('hide-control-center', () => windows.controlCenter && windows.controlCenter.hide());
+  ipcMain.on('close-quicklook', () => closeQuickLook());
+  ipcMain.on('quit-app', () => quitCleanly());
+
+  ipcMain.handle('get-state', () => store.getState());
+  ipcMain.handle('update-settings', async (_, patch) => {
+    const next = store.updateSettings(patch);
+    if (typeof patch.hideWindowsTaskbar === 'boolean' || typeof patch.dockAutoHide === 'boolean' || typeof patch.maximizeCoversMenubar === 'boolean') {
+      await applyTaskbarAndWorkArea();
+    }
+    if (typeof patch.quickLookEnabled === 'boolean') {
+      syncQuickLookDaemon();
+    }
+    if (typeof patch.desktopMacMenu === 'boolean' || typeof patch.clickWallpaperReveal === 'boolean') {
+      syncDesktopMouse();
+    }
+    if (typeof patch.minimizeEffect === 'string') syncDesktopMouse();
+    if (typeof patch.minimizeEffect === 'string' && genie) {
+      genie.syncSystemAnimation();
+    }
+    if (typeof patch.autoStart === 'boolean') {
+      syncLoginItem();
+    }
+    if (typeof patch.themeMode === 'string') {
+      broadcast('theme-update', getResolvedTheme());
+    }
+    if (
+      typeof patch.stageManagerEnabled === 'boolean' ||
+      typeof patch.trafficLightsEnabled === 'boolean' ||
+      typeof patch.widgetsEnabled === 'boolean'
+    ) {
+      syncOptionalOverlays();
+    }
+    // 桌面小组件布局（desktopWidgets）已经随 store 保存，靠下面的 state-update 同步给小组件窗口
+    if (typeof patch.macKeyboard === 'boolean' && typeof syncMacKeyboard === 'function') {
+      syncMacKeyboard();
+    }
+    // 用 Mac 样式显示通知：开 = 关掉 Windows 自己的弹窗，关 = 原样还回去
+    if (typeof patch.macStyleNotifications === 'boolean' && winNotifs) {
+      winNotifs.syncNativeBanners();
+      winNotifs.refresh();
+    }
+    updateTrayMenu();
+    broadcast('state-update', store.getState());
+    return next;
+  });
+
+  ipcMain.handle('toggle-taskbar', async (_, hide) => {
+    store.updateSettings({ hideWindowsTaskbar: Boolean(hide) });
+    await applyTaskbarAndWorkArea();
+    updateTrayMenu();
+    broadcast('state-update', store.getState());
+    return { hideWindowsTaskbar: Boolean(hide) };
+  });
+
+  ipcMain.handle('pin-app', async (_, appObj) => {
+    const nextObj = { ...(appObj || {}) };
+    if (!nextObj.iconDataUrl && nextObj.target && nextObj.target !== '__spotlight__') {
+      const ico = await win32.extractIcon(nextObj.target);
+      if (ico.iconDataUrl) nextObj.iconDataUrl = ico.iconDataUrl;
+      if (ico.iconPath && !nextObj.iconPath) nextObj.iconPath = ico.iconPath;
+    }
+    store.pinApp(nextObj);
+    broadcast('state-update', store.getState());
+    return store.getState().pinnedApps;
+  });
+  ipcMain.handle('unpin-app', (_, id) => {
+    store.unpinApp(id);
+    broadcast('state-update', store.getState());
+    return store.getState().pinnedApps;
+  });
+  ipcMain.handle('reorder-pinned-apps', (_, fromIdx, toIdx) => {
+    store.reorderPinnedApps(fromIdx, toIdx);
+    broadcast('state-update', store.getState());
+    return store.getState().pinnedApps;
+  });
+  ipcMain.handle('get-resolved-theme', () => getResolvedTheme());
+  ipcMain.handle('list-local-files', () => {
+    if (!cachedLocalFiles.length) cachedLocalFiles = win32.scanLocalFiles();
+    return cachedLocalFiles;
+  });
+  ipcMain.handle('list-downloads-stack', () => win32.listDownloadsStack());
+  ipcMain.handle('set-tray-visibility', (_, procName, mode) => {
+    store.setTrayAppVisibility(procName, mode);
+    broadcast('state-update', store.getState());
+    return store.getState();
+  });
+  ipcMain.handle('set-desktop-sticky-note', (_, text) => {
+    const val = store.setDesktopStickyNote(text);
+    broadcast('state-update', store.getState());
+    return val;
+  });
+  ipcMain.handle('get-current-lyrics', () => currentLyrics);
+  ipcMain.handle('get-now-playing', () => lastNowPlaying);
+  ipcMain.handle('get-island-activity', () => ({ privacy: islandFeeds && islandFeeds.privacy ? islandFeeds.privacy() : { mic: false, cam: false } }));
+  ipcMain.handle('get-volume', () => win32.getVolume());
+  ipcMain.handle('set-volume', async (_, pct) => {
+    const res = await win32.setVolume(pct);
+    if (windows.top && !windows.top.isDestroyed()) {
+      windows.top.webContents.send('osd-hud', { kind: 'volume', value: res.volume ?? pct, muted: false });
+      windows.top.webContents.send('island-alert', {
+        source: '音量',
+        title: `系统音量 ${res.volume ?? pct}%`,
+        body: '',
+        progress: res.volume ?? pct,
+      });
+    }
+    return res;
+  });
+  ipcMain.handle('toggle-mute', async () => {
+    const res = await win32.toggleMute();
+    if (windows.top && !windows.top.isDestroyed()) {
+      windows.top.webContents.send('osd-hud', { kind: 'volume', value: res.volume ?? 0, muted: Boolean(res.muted) });
+      windows.top.webContents.send('island-alert', {
+        source: '音量',
+        title: res.muted ? '已静音 🔇' : `音量 ${res.volume}%`,
+        body: '',
+        progress: res.muted ? 0 : res.volume,
+      });
+    }
+    return res;
+  });
+  ipcMain.handle('get-brightness', () => win32.getBrightness());
+  ipcMain.handle('set-brightness', async (_, pct) => {
+    const res = await win32.setBrightness(pct);
+    if (windows.top && !windows.top.isDestroyed()) {
+      windows.top.webContents.send('osd-hud', { kind: 'brightness', value: pct, muted: false });
+      windows.top.webContents.send('island-alert', {
+        source: '亮度',
+        title: `屏幕亮度 ${pct}%`,
+        body: '',
+        progress: pct,
+      });
+    }
+    return res;
+  });
+
+  ipcMain.handle('open-quicklook', (_, filePath) => {
+    showQuickLook(filePath, false);
+    return { ok: true };
+  });
+
+  ipcMain.handle('get-system-info', () => win32.getSystemInfo());
+  ipcMain.handle('list-windows', () => win32.listWindows());
+  ipcMain.handle('list-tray-apps', () => (win32.trayHostActive() ? trayIconsToApps(win32.getTrayIcons()) : win32.listTrayApps()));
+  // 菜单栏的真托盘图标（tray-host 不可用时返回 null，菜单栏退回老办法）
+  ipcMain.handle('get-tray-icons', () => (win32.trayHostActive() ? win32.getTrayIcons() : null));
+  // 菜单栏里点了托盘图标：clientX/Y 是菜单栏窗口里的坐标（DIP），换成屏幕物理像素转给应用
+  ipcMain.on('tray-click', (e, id, button, clientX, clientY, clientLeft) => {
+    const tw = senderTop(e);
+    if (tw !== trayTop) { trayTop = tw; pushTrayRects(); }
+    const p = topClientToPhysical(clientX, clientY, tw);
+    const l = topClientToPhysical(clientLeft == null ? clientX : clientLeft, clientY, tw);
+    if (!p) return;
+    let sent = false;
+    const send = () => { if (sent) return; sent = true; win32.trayClick(id, button, p.x, p.y, l ? l.x : p.x); };
+    if (button === 'left' && genie) {
+      const icons = win32.trayHostActive() ? win32.getTrayIcons() : null;
+      const ic = Array.isArray(icons) ? icons.find((i) => i && i.id === id) : null;
+      const proc = ic ? procKey(ic.processName) : '';
+      // 点之前它已经在前台了：看不出点击有没有打开窗口，不学
+      if (proc && trayLeft()[proc] !== true && procKey((lastSysInfoCache || {}).foregroundProcess) !== proc) learnTrayLeft(proc);
+      const plan = proc && trayLeft()[proc] === true ? trayExpandPlan(id, clientX, clientLeft, tw) : null;
+      if (plan) {
+        const open = plan.restoreHwnd ? () => { win32.focusWindow(plan.restoreHwnd); } : send;
+        genie.expandFromTray({ ...plan, open }).catch(() => open());
+        return;
+      }
+    }
+    send();
+  });
+  // 托盘应用的菜单开着时键盘焦点还在原来的窗口（应用的菜单要靠它自己的前台才不会关），Esc 到不了菜单栏：
+  // 菜单开着的这段时间临时注册全局 Esc，按下就关菜单（和 macOS 一样）。最多 60 秒，页面没了就自动撤
+  let menuEscWin = null;
+  let menuEscReg = false;
+  let menuEscTimer = null;
+  const menuEscOff = () => {
+    clearTimeout(menuEscTimer);
+    menuEscWin = null;
+    if (menuEscReg) { menuEscReg = false; setEscOwner('traymenu', null); }
+  };
+  // 排查多屏状态用（远程调试时在页面里调 macShell.screenState()）
+  ipcMain.handle('screen-state', () => ({
+    fgDisplayId, dockDisplayId, dockFgHereSent, dockCur: dockDisplay().id, primary: screen.getPrimaryDisplay().id,
+    displays: screen.getAllDisplays().map((d) => ({ id: d.id, b: d.bounds, sf: d.scaleFactor })),
+    dock: windows.dock && !windows.dock.isDestroyed() ? windows.dock.getBounds() : null,
+  }));
+  ipcMain.on('menu-esc', (e, on) => {
+    if (!on) { menuEscOff(); return; }
+    menuEscWin = senderTop(e);
+    clearTimeout(menuEscTimer);
+    menuEscTimer = setTimeout(menuEscOff, 60000);
+    menuEscReg = true;
+    setEscOwner('traymenu', () => {
+      const w = menuEscWin;
+      if (w && !w.isDestroyed()) w.webContents.send('menu-esc-pressed');
+      menuEscOff();
+    });
+  });
+  ipcMain.on('tray-menu-cancel', () => win32.trayMenuCancel && win32.trayMenuCancel());
+  // 菜单栏画的托盘菜单的位置（窗口内 DIP 矩形）→ 物理像素交给 tray-host
+  ipcMain.on('tray-menu-rects', (e, list) => {
+    const tw = senderTop(e);
+    const out = [];
+    for (const r of list || []) {
+      if (!Array.isArray(r) || r.length < 4) continue;
+      const a = topClientToPhysical(r[0], r[1], tw);
+      const b = topClientToPhysical(r[2], r[3], tw);
+      if (a && b) out.push([a.x, a.y, b.x, b.y]);
+    }
+    if (win32.trayMenuRects) win32.trayMenuRects(out);
+  });
+  ipcMain.on('tray-menu-select', (_, path) => win32.trayMenuSelect && win32.trayMenuSelect(path));
+  ipcMain.on('tray-menu-expand', (_, path) => win32.trayMenuExpand && win32.trayMenuExpand(path));
+  // 菜单栏页面准备好画托盘菜单时打开（页面重新加载会先关再开）
+  ipcMain.on('tray-menu-skin', (_, on) => win32.trayMenuSkin && win32.trayMenuSkin(Boolean(on)));
+  ipcMain.on('tray-quit-app', (_, id) => win32.trayQuitApp && win32.trayQuitApp(id));
+  // 菜单栏里每个托盘图标的位置（DIP，窗口内坐标）{ id: [l, t, r, b] }
+  ipcMain.on('tray-rects', (e, rects) => {
+    const tw = senderTop(e);
+    trayRectsBy.set(tw, rects || {});
+    if (tw === (trayTop && !trayTop.isDestroyed() ? trayTop : windows.top)) pushTrayRects();
+  });
+  ipcMain.handle('wake-app', (_, pid, name, exePath, hwnd) => win32.wakeApp(pid, name, exePath, hwnd));
+  ipcMain.handle('kill-pid', (_, pid) => win32.killPid(pid));
+  ipcMain.handle('arrange-desktop', async (_, mode) => {
+    // macOS 方式 = 以后一直按 macOS 排；Windows 方式 = 不再自动排
+    // 'mac' = 整理（保持现有顺序重新对齐）；'sort:name|kind|modified|created|size' = 整理方式
+    store.updateSettings({ macDesktopIcons: mode !== 'win' });
+    let res;
+    if (mode === 'win') res = await win32.arrangeDesktop(mode);
+    else {
+      const sf = getPrimaryScale();
+      const sortBy = String(mode || '').startsWith('sort:') ? String(mode).slice(5) : '';
+      const r = await win32.desktopMacLayout(MENUBAR_H * sf, 96 * sf, -1, sortBy, widgetAvoid());
+      if (r && typeof r.count === 'number') desktopIconCount = r.count;
+      res = { count: r && r.count };
+    }
+    // 和访达一样：整理完图标直接就位，不弹提示
+    return res;
+  });
+  ipcMain.handle('peek-native-taskbar', async () => {
+    const sf = getPrimaryScale();
+    await win32.setTaskbarVisible(true, sf);
+    setTimeout(async () => {
+      if (!isQuitting && store.getState().settings.hideWindowsTaskbar) {
+        await applyTaskbarAndWorkArea();
+      }
+    }, 6000);
+    return { ok: true };
+  });
+  ipcMain.handle('list-installed-apps', async () => {
+    if (!cachedInstalledApps.length) {
+      cachedInstalledApps = await win32.listInstalledApps();
+    }
+    return cachedInstalledApps;
+  });
+  ipcMain.handle('extract-icon', (_, filePath) => win32.extractIcon(filePath));
+
+  ipcMain.on('genie-ready', (_, id) => genie && genie.onReady(id));
+  ipcMain.on('genie-done', (_, id) => genie && genie.onDone(id));
+  ipcMain.on('dock-metrics', (_, m) => genie && genie.onDockMetrics(m));
+  ipcMain.on('dock-tile-shown', (_, hwnd) => genie && genie.onDockTileShown(hwnd));
+
+  ipcMain.handle('focus-window', async (_, hwnd) => {
+    const key = String(hwnd);
+    const minimized = windowMinimized.has(key) ? windowMinimized.get(key) : true;
+    if (genie) return genie.restore(hwnd, minimized);
+    return win32.focusWindow(hwnd);
+  });
+
+  ipcMain.handle('minimize-window', async (_, hwnd) => {
+    if (genie) return genie.minimize(hwnd);
+    return win32.minimizeWindow(hwnd);
+  });
+  ipcMain.handle('maximize-toggle', (_, hwnd) => win32.toggleMaximizeWindow(hwnd));
+  ipcMain.handle('tile-window', (_, hwnd, mode) => win32.tileWindow(hwnd, mode));
+  ipcMain.on('tl-set-expanded', (_, exp) => {
+    trafficLightsExpanded = Boolean(exp);
+    if (windows.trafficLights && !windows.trafficLights.isDestroyed() && windows.trafficLights.isVisible()) {
+      const b = windows.trafficLights.getBounds();
+      windows.trafficLights.setBounds({ x: b.x, y: b.y, width: trafficLightsExpanded ? 190 : 72, height: trafficLightsExpanded ? 196 : 26 });
+    }
+  });
+  ipcMain.on('toggle-switcher', () => toggleSwitcher());
+  ipcMain.on('hide-switcher', () => {
+    if (windows.switcher && !windows.switcher.isDestroyed()) windows.switcher.hide();
+  });
+  ipcMain.on('toggle-force-quit', () => toggleForceQuit());
+  ipcMain.on('hide-force-quit', () => {
+    if (windows.forceQuit && !windows.forceQuit.isDestroyed()) windows.forceQuit.hide();
+  });
+  ipcMain.on('toggle-notif', () => {
+    if (windows.top && !windows.top.isDestroyed()) windows.top.webContents.send('toggle-notif');
+  });
+  ipcMain.on('open-settings', (_, pane) => openSettings(pane || 'update'));
+  ipcMain.on('hide-settings', () => {
+    if (windows.settings && !windows.settings.isDestroyed()) windows.settings.hide();
+  });
+  ipcMain.handle('get-app-version', () => updater.getCurrentVersion());
+  ipcMain.handle('check-for-updates', () => updater.checkForUpdates());
+  ipcMain.handle('download-and-apply-update', (_, manifest) => runUpdate(manifest));
+  ipcMain.handle('trigger-screenshot', async () => {
+    if (windows.top && !windows.top.isDestroyed()) {
+      isFullscreenHidden = true;
+      screenshotHideUntil = Date.now() + 2500;
+      windows.top.hide();
+    }
+    return win32.triggerScreenshot();
+  });
+  ipcMain.handle('get-about-info', () => win32.getAboutInfo());
+  ipcMain.handle('close-window', (_, hwnd) => win32.closeWindow(hwnd));
+  ipcMain.handle('send-media-key', async (_, action) => {
+    const res = await win32.sendMediaKey(action);
+    const hudMap = {
+      playpause: { source: '媒体', title: '播放 / 暂停' },
+      next: { source: '媒体', title: '下一曲' },
+      prev: { source: '媒体', title: '上一曲' },
+      volup: { source: '音量', title: '提高音量 🔊' },
+      voldown: { source: '音量', title: '降低音量 🔉' },
+      mute: { source: '音量', title: '静音切换 🔇' },
+    };
+    if (hudMap[action] && windows.top && !windows.top.isDestroyed()) {
+      windows.top.webContents.send('island-alert', { ...hudMap[action], body: 'HUD' });
+    }
+    return res;
+  });
+  ipcMain.handle('lock-screen', () => win32.lockScreen());
+  ipcMain.handle('show-desktop', () => win32.showDesktop());
+  ipcMain.handle('mission-control', (_, mode) => { toggleMissionControl(mode); return { ok: true }; });
+  ipcMain.on('toggle-mission-control', (_, mode) => toggleMissionControl(mode));
+  ipcMain.on('hide-mission-control', () => hideMissionControl());
+  ipcMain.on('mission-control-ready', () => { if (mcReadyWaiter) mcReadyWaiter(); });
+  ipcMain.handle('switch-space', (_, dir) => win32.switchSpace(dir));
+  ipcMain.handle('open-recycle-bin', () => win32.openRecycleBin());
+  ipcMain.handle('empty-recycle-bin', () => win32.emptyRecycleBin());
+
+  ipcMain.handle('get-wallpaper', () => wallpaperState);
+  // 渲染进程的诊断事件（Dock 重画原因等）；设置里「发送诊断信息」
+  ipcMain.on('diag-log', (_, type, data) => diag.log(String(type).slice(0, 40), data));
+  ipcMain.handle('diag-enabled', () => diag.enabled());
+  ipcMain.handle('send-diagnostics', () => diag.send({ ...diagCtx(), captureStrips }, { icons: true, screens: true }));
+  ipcMain.handle('system-power', (_, action) => runSystemPower(action));
+  ipcMain.handle('launch-target', async (_, target) => {
+    if (target === '__spotlight__') {
+      toggleLaunchpad();
+      return { ok: true };
+    }
+    return win32.launchTarget(target);
+  });
+
+  ipcMain.handle('add-todo', (_, text, category) => {
+    const item = store.addTodo(text, category);
+    broadcast('state-update', store.getState());
+    return item;
+  });
+  ipcMain.handle('toggle-todo', (_, id) => {
+    const list = store.toggleTodo(id);
+    broadcast('state-update', store.getState());
+    return list;
+  });
+  ipcMain.handle('delete-todo', (_, id) => {
+    const list = store.deleteTodo(id);
+    broadcast('state-update', store.getState());
+    return list;
+  });
+  ipcMain.handle('set-quick-note', (_, text) => {
+    const note = store.setQuickNote(text);
+    broadcast('state-update', store.getState());
+    return note;
+  });
+  ipcMain.handle('add-shelf-files', (_, files) => {
+    const list = store.addShelfFiles(files);
+    broadcast('state-update', store.getState());
+    return list;
+  });
+  ipcMain.handle('remove-shelf-file', (_, filePath) => {
+    const list = store.removeShelfFile(filePath);
+    broadcast('state-update', store.getState());
+    return list;
+  });
+  ipcMain.handle('open-path', async (_, filePath) => {
+    if (filePath) await shell.openPath(filePath);
+    return { ok: true };
+  });
+  ipcMain.handle('reveal-in-explorer', (_, filePath) => {
+    if (filePath) shell.showItemInFolder(filePath);
+    return { ok: true };
+  });
+  ipcMain.handle('copy-text', (_, text) => {
+    clipboard.writeText(String(text || ''));
+    return { ok: true };
+  });
+}
+
+let lastIsMaxOrFs = false;
+let lastIsTrueFs = false;
+let isTopHoveredInFs = false;
+let topEdgeDwellSince = 0;
+let lastFg = null; // { hwnd, rect }：前台窗口（物理像素）
+// 前台窗口在哪块屏上（macOS：那块屏的菜单栏是「活跃」的，其他屏的菜单栏变淡；最大化 / 全屏只让那块屏的菜单栏收起）
+let fgDisplayId = null;
+let lastFgSolid = false;
+function updateFgDisplay(si) {
+  if (!si) return;
+  const proc = String(si.foregroundProcess || '');
+  if (/mac ?glass/i.test(proc)) return; // 自己的窗口（菜单栏、启动台）拿到前台：保持原来的
+  const r = si.fgRect;
+  const desk = !si.foregroundHwnd || (/^explorer$/i.test(proc) && !si.foregroundTitle) || !r || r.right - r.left < 40;
+  try {
+    if (desk) {
+      fgDisplayId = screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).id;
+    } else {
+      let p = { x: Math.round((r.left + r.right) / 2), y: Math.round((r.top + r.bottom) / 2) };
+      if (typeof screen.screenToDipPoint === 'function') p = screen.screenToDipPoint(p);
+      fgDisplayId = screen.getDisplayNearestPoint(p).id;
+    }
+  } catch { }
+  lastFgSolid = !desk && Boolean(si.fgMaximized || si.isFullscreen);
+}
+function fgOnPrimary() {
+  return fgDisplayId == null || fgDisplayId === screen.getPrimaryDisplay().id;
+}
+
+// 每条菜单栏的状态：active（前台窗口在这块屏上）、solid（那个窗口最大化 / 全屏，菜单栏滑出来时要有底色）；
+// 副屏菜单栏的全屏收起和碰顶滑出（主屏的在 syncTopVisibilityInFullscreen）
+const secondBar = new Map();
+function syncBarStates() {
+  if (isQuitting) return;
+  const prim = screen.getPrimaryDisplay();
+  const send = (w, st, active, solid) => {
+    const key = `${active ? 1 : 0}${solid ? 1 : 0}`;
+    // 页面还没加载完（监听还没挂上）先不发，不然这一条丢了、之后状态不变就再也不补
+    if (st.sent === key || w.webContents.isLoading()) return;
+    st.sent = key;
+    w.webContents.send('bar-state', { active, solid });
+  };
+  if (windows.top && !windows.top.isDestroyed()) {
+    let st = secondBar.get('top');
+    if (!st) { st = { sent: '' }; secondBar.set('top', st); }
+    const here = fgDisplayId == null || fgDisplayId === prim.id;
+    // 只有一块屏时不用变淡
+    send(windows.top, st, here || screen.getAllDisplays().length < 2, here && lastFgSolid);
+  }
+  if (Date.now() < screenshotHideUntil || overlayActive) return;
+  const fsAuto = store.getState().settings.fullscreenAutoHide !== false;
+  const pt = screen.getCursorScreenPoint();
+  for (const k of Object.keys(windows)) {
+    if (!k.startsWith(SECOND_TOP)) continue;
+    const w = windows[k];
+    if (!w || w.isDestroyed()) continue;
+    const d = displayOfWin(w);
+    let st = secondBar.get(k);
+    if (!st) { st = { hidden: false, dwell: 0, hover: false, sent: '' }; secondBar.set(k, st); }
+    const here = fgDisplayId === d.id;
+    send(w, st, here, here && lastFgSolid);
+    let hide = false;
+    if (fsAuto && lastIsMaxOrFs && here) {
+      const relX = pt.x - d.bounds.x;
+      const relY = pt.y - d.bounds.y;
+      const inX = relX >= 0 && relX < d.bounds.width;
+      if (inX && relY >= 0 && relY <= 2) {
+        if (!st.dwell) st.dwell = Date.now();
+        if (Date.now() - st.dwell >= 140) st.hover = true;
+      } else {
+        st.dwell = 0;
+        if ((relY > MENUBAR_H + 14 || !inX) && !w.isFocused()) st.hover = false;
+      }
+      hide = !st.hover;
+    } else {
+      st.hover = false;
+      st.dwell = 0;
+    }
+    if (hide !== st.hidden) {
+      st.hidden = hide;
+      w.webContents.send('top-bar-slide', hide);
+      if (hide) w.setIgnoreMouseEvents(true, { forward: true });
+    }
+  }
+}
+let barShift = null; // { hwnd, dy }：菜单栏滑下来时跟着往下让的最大化窗口（物理像素）
+
+// macOS 全屏碰顶：菜单栏滑下来，窗口的标题栏也跟着下来一格，排在菜单栏下面（关闭按钮、标签页不会被挡住）
+function shiftForegroundForBar(down) {
+  if (down) {
+    if (barShift || lastIsTrueFs || !lastFg || !lastFg.hwnd || !lastFg.rect) return;
+    const d = screen.getPrimaryDisplay();
+    const sf = d.scaleFactor || 1;
+    const r = lastFg.rect;
+    // 只管主屏上铺满的最大化窗口（菜单栏只在主屏）
+    const px = { x: Math.round(d.bounds.x * sf), w: Math.round(d.bounds.width * sf) };
+    if (r.left > px.x + 20 || r.right < px.x + px.w - 20 || r.top > Math.round(d.bounds.y * sf) + 2) return;
+    barShift = { hwnd: lastFg.hwnd, dy: Math.round(MENUBAR_H * sf) };
+    win32.shiftWindow(barShift.hwnd, barShift.dy, 300).catch(() => { });
+  } else if (barShift) {
+    const b = barShift;
+    barShift = null;
+    win32.shiftWindow(b.hwnd, -b.dy, 260).catch(() => { });
+  }
+}
+
+function syncTopVisibilityInFullscreen() {
+  if (!windows.top || windows.top.isDestroyed() || isQuitting) return;
+  if (Date.now() < screenshotHideUntil || overlayActive) return;
+  const fsAuto = store.getState().settings.fullscreenAutoHide !== false;
+
+  // 全屏和 macOS 一样：菜单栏（连灵动岛）收上去，鼠标碰到屏幕最上沿停一下再滑下来（以前是整个窗口藏掉，碰顶也出不来）
+  if (!windows.top.isVisible()) {
+    windows.top.showInactive();
+    diag.log('top-show');
+  }
+
+  // 最大化 / 全屏的窗口在副屏上：主屏菜单栏不用收
+  if (!fsAuto || !lastIsMaxOrFs || !fgOnPrimary()) {
+    isTopHoveredInFs = false;
+    topEdgeDwellSince = 0;
+    shiftForegroundForBar(false);
+    if (isFullscreenHidden) {
+      isFullscreenHidden = false;
+      windows.top.webContents.send('top-bar-slide', false);
+    }
+    return;
+  }
+
+  const pt = screen.getCursorScreenPoint();
+  const bounds = screen.getPrimaryDisplay().bounds;
+  const relX = pt.x - bounds.x;
+  const relY = pt.y - bounds.y;
+
+  // macOS：整条上沿都能把菜单栏叫出来（窗口的标题栏会跟着让到菜单栏下面，— □ × 不会被挡）
+  const inTopSlideZone = relY <= 2 && relX >= 0 && relX < bounds.width;
+
+  if (inTopSlideZone) {
+    if (!topEdgeDwellSince) topEdgeDwellSince = Date.now();
+    if (Date.now() - topEdgeDwellSince >= 140) {
+      isTopHoveredInFs = true;
+    }
+  } else {
+    topEdgeDwellSince = 0;
+    // 鼠标还在菜单栏或让下来的标题栏上就一直显示（macOS 一样），往下离开了才一起收回
+    const keepBand = MENUBAR_H + (barShift ? 46 : 14);
+    if ((relY > keepBand || relX < 0 || relX > bounds.width) && !windows.top.isFocused()) {
+      isTopHoveredInFs = false;
+    }
+  }
+
+  const shouldHide = !isTopHoveredInFs;
+  if (shouldHide !== isFullscreenHidden) {
+    isFullscreenHidden = shouldHide;
+    diag.log('top-slide', shouldHide);
+    windows.top.webContents.send('top-bar-slide', shouldHide);
+    shiftForegroundForBar(!shouldHide);
+    if (shouldHide) {
+      windows.top.setIgnoreMouseEvents(true, { forward: true });
+    }
+  }
+}
+
+// 1Password、Bitwarden、KeePass 等复制密码时会打上这些标记，Windows 自己的剪贴板历史也会跳过它们
+function isSensitiveClipboard() {
+  try {
+    const formats = clipboard.availableFormats().map((x) => String(x).toLowerCase());
+    return formats.some((x) =>
+      x.includes('excludeclipboardcontentfrommonitorprocessing') ||
+      x.includes('canincludeinclipboardhistory') ||
+      x.includes('clipboard viewer ignore'));
+  } catch {
+    return false;
+  }
+}
+
+function startBackgroundPollers() {
+  let pollTick = 0;
+  // Ultra-snappy 100ms cursor check for silky fullscreen MenuBar slide-down/slide-up
+  setInterval(() => { syncTopVisibilityInFullscreen(); try { syncBarStates(); } catch { } }, 100);
+  setInterval(() => { syncDockPointer(false); try { watchDockEdge(); } catch { } }, 50);
+
+  // Fast 500ms system-info poll so MenuBar hides/restores INSTANTLY when maximizing or restoring any window!
+  let sysPollBusy = false;
+  setInterval(async () => {
+    if (isQuitting || sysPollBusy) return;
+    sysPollBusy = true;
+    try {
+      await pollSystemOnce();
+    } catch {
+      // 某一轮出错不影响下一轮
+    } finally {
+      sysPollBusy = false;
+    }
+  }, 500);
+
+  async function pollSystemOnce() {
+    pollTick++;
+    if (pollTick % 2 === 0) pinTopAndDockToEdges();
+    const sysInfo = await win32.getSystemInfo();
+    // 截图遮罩兜底（前台事件漏掉时靠轮询）
+    if (sysInfo && typeof sysInfo.isOverlay === 'boolean') setScreenshotOverlay(sysInfo.isOverlay);
+    // 遮罩期间什么都不刷新：菜单栏的应用名、Dock 的自动隐藏、全屏判断都保持截图前的样子
+    if (overlayActive || (sysInfo && sysInfo.isOverlay)) return;
+    lastSysInfoCache = sysInfo;
+    broadcast('system-info', sysInfo);
+    try { syncWidgetsDesktop(sysInfo); } catch { }
+
+    // 鼠标离开 Dock 但 Dock 没收到 mouseleave（被启动台等全屏窗口盖住时）：告诉它复原放大和名字标签
+    if (windows.dock && !windows.dock.isDestroyed()) {
+      const cp = screen.getCursorScreenPoint();
+      const db = windows.dock.getBounds();
+      // 按整个 Dock 窗口算（放大后的图标会伸到上面去）。只算底下那条会在悬停放大的图标上半截时误判「离开」，
+      // Dock 复原→缩回→（有最大化窗口时）自动藏起→又冒出来，来回闪。启动台/调度中心关掉时由它们自己的 hide 事件通知 Dock
+      const inDock = cp.x >= db.x && cp.x < db.x + db.width && cp.y >= db.y && cp.y < db.y + db.height;
+      if (!inDock && cursorWasInDock) windows.dock.webContents.send('dock-pointer-out');
+      cursorWasInDock = inDock;
+    }
+    // 每 20 秒：壁纸换了没有；桌面图标有没有被菜单栏挡住
+    if (pollTick % 40 === 5) refreshWallpaper();
+    if (pollTick % 8 === 5) tidyDesktopIcons(false);
+
+    const fsAuto = store.getState().settings.fullscreenAutoHide !== false;
+    const fsNow = Boolean(sysInfo && sysInfo.isFullscreen);
+    if (fsNow !== lastIsTrueFs) diag.log('fullscreen', { on: fsNow, p: sysInfo && sysInfo.foregroundProcess, max: sysInfo && sysInfo.fgMaximized });
+    lastIsTrueFs = fsNow;
+    updateFgDisplay(sysInfo);
+    if (sysInfo && sysInfo.foregroundHwnd) {
+      lastFg = { hwnd: String(sysInfo.foregroundHwnd), rect: sysInfo.fgRect || null };
+      // 前台换了别的窗口：之前让下来的窗口回原位
+      if (barShift && barShift.hwnd !== lastFg.hwnd) shiftForegroundForBar(false);
+    }
+    // 最大化的窗口在菜单栏下面（工作区从菜单栏下开始），菜单栏不用让开；只有真全屏才藏
+    // 最大化的窗口铺满整屏时（默认），菜单栏和全屏一样自动隐藏
+    lastIsMaxOrFs = Boolean(sysInfo && (sysInfo.isFullscreen || (sysInfo.fgMaximized && store.getState().settings.maximizeCoversMenubar !== false)));
+    syncTopVisibilityInFullscreen();
+
+    // 前台窗口的清晰快照 + 可见区域：用户点窗口自己的「—」时，神奇效果从这里开始
+    if (sysInfo && sysInfo.foregroundHwnd && sysInfo.fgRect && sysInfo.fgSnap && genie) {
+      const r = sysInfo.fgRect;
+      if ((r.right - r.left) > 120 && (r.bottom - r.top) > 100) {
+        liveWindowMeta.set(String(sysInfo.foregroundHwnd), { path: sysInfo.fgSnap, rect: genie.toDip(r), t: Date.now() });
+        if (sysInfo.foregroundProcess && !/^(explorer|mac ?glass shell)$/i.test(sysInfo.foregroundProcess)) {
+          loadTrayWinMeta();
+          const pk = procKey(sysInfo.foregroundProcess);
+          const prev = trayWinMeta.get(pk);
+          const next = { hwnd: String(sysInfo.foregroundHwnd), path: sysInfo.fgSnap, rect: genie.toDip(r), t: Date.now() };
+          trayWinMeta.set(pk, next);
+          if (!prev || prev.hwnd !== next.hwnd || prev.path !== next.path) saveTrayWinMetaSoon();
+        }
+      }
+    }
+
+    // Update global macOS Traffic Lights overlay position for active floating window
+    const sNow = store.getState().settings || {};
+    if (windows.trafficLights && !windows.trafficLights.isDestroyed()) {
+      const r = sysInfo && sysInfo.fgRect;
+      const validFloating = sNow.trafficLightsEnabled && sysInfo && sysInfo.foregroundHwnd && !sysInfo.isFullscreen && !sysInfo.fgMaximized && r && (r.right - r.left) > 220 && (r.bottom - r.top) > 120;
+      if (validFloating) {
+        // 按窗口所在的屏换算（副屏缩放和主屏不一样）
+        let tl;
+        try { tl = screen.screenToDipPoint({ x: r.left, y: r.top }); } catch { const sf = getPrimaryScale(); tl = { x: r.left / sf, y: r.top / sf }; }
+        const lx = Math.round(tl.x) + 12;
+        const ly = Math.round(tl.y) + 8;
+        windows.trafficLights.setBounds({
+          x: lx,
+          y: ly,
+          width: trafficLightsExpanded ? 190 : 72,
+          height: trafficLightsExpanded ? 196 : 26,
+        });
+        if (!windows.trafficLights.isVisible()) windows.trafficLights.showInactive();
+      } else if (windows.trafficLights.isVisible()) {
+        trafficLightsExpanded = false;
+        windows.trafficLights.hide();
+      }
+    }
+
+    // 全屏时 Dock 窗口不再整个藏掉：由 Dock 自己收到屏幕下面，鼠标碰底边再滑出来（和 macOS 一样）
+    if (windows.dock && !windows.dock.isDestroyed() && !windows.dock.isVisible() && !overlayActive) {
+      windows.dock.showInactive();
+      diag.log('dock-show');
+    }
+
+    // 每 1.5 秒刷新一次窗口列表；每 3.5 秒确认一次任务栏还藏着
+    if (pollTick % 3 === 1) await refreshWindowList();
+    if (pollTick % 7 === 0 && store.getState().settings.hideWindowsTaskbar && !isFullscreenHidden) {
+      win32.enforceTaskbarHidden();
+    }
+    if (pollTick % 4 === 2) checkWorkAreaDrift();
+  }
+
+  setInterval(() => {
+    if (isQuitting) return;
+    if (store.getState().settings.clipboardEnabled && !isSensitiveClipboard()) {
+      const txt = clipboard.readText();
+      if (txt && txt !== lastClipboardText) {
+        lastClipboardText = txt;
+        if (store.pushClipboard(txt)) {
+          broadcast('state-update', store.getState());
+        }
+      }
+    }
+    const imported = store.scanTodoInbox();
+    if (imported > 0) {
+      broadcast('state-update', store.getState());
+      if (windows.top && !windows.top.isDestroyed()) {
+        windows.top.webContents.send('island-alert', {
+          source: 'inbox',
+          title: `已自动导入 ${imported} 条待办`,
+          body: '来自 todo-inbox/',
+        });
+      }
+    }
+  }, 2000);
+
+  // 灵动岛：下载完成 / 剪贴板图片 / 麦克风摄像头在用（services/island-feeds.js）
+  try {
+    islandFeeds = require('./services/island-feeds').start({
+      app, clipboard, nativeImage,
+      isQuitting: () => isQuitting,
+      clipboardAllowed: () => store.getState().settings.clipboardEnabled !== false && !isSensitiveClipboard(),
+      send: (ch, data) => { if (windows.top && !windows.top.isDestroyed()) windows.top.webContents.send(ch, data); },
+    });
+  } catch { islandFeeds = null; }
+
+  win32.listInstalledApps().then((apps) => {
+    cachedInstalledApps = apps;
+  });
+
+  // Refresh local files index for Spotlight
+  cachedLocalFiles = win32.scanLocalFiles();
+  setInterval(() => {
+    if (!isQuitting) cachedLocalFiles = win32.scanLocalFiles();
+  }, 60000);
+
+  // Poll WinRT SMTC Now Playing & background tray apps (WeChat, Clash, etc.) every 2.8s
+  let mediaPollBusy = false;
+  setInterval(async () => {
+    if (isQuitting || mediaPollBusy) return;
+    mediaPollBusy = true;
+    try {
+      await pollMediaOnce();
+    } catch {
+      // ignore
+    } finally {
+      mediaPollBusy = false;
+    }
+  }, 4000);
+
+  async function pollMediaOnce() {
+    // 托盘宿主在工作时托盘应用来自真托盘图标（startMenubarTrayHost 里广播），不再按进程猜
+    const trayHostOn = win32.trayHostActive();
+    const [np, trayApps] = await Promise.all([win32.getNowPlaying(), trayHostOn ? null : win32.listTrayApps()]);
+    const prevKey = `${lastNowPlaying.hasSession}|${lastNowPlaying.isPlaying}|${lastNowPlaying.title}|${lastNowPlaying.artist}|${lastNowPlaying.thumbnailPath}`;
+    const nextKey = `${np.hasSession}|${np.isPlaying}|${np.title}|${np.artist}|${np.thumbnailPath}`;
+    // 灵动岛进度条：按收到时间推算进度，和实际差 3 秒以上（拖动 / 跳转）也要广播
+    np.posAt = Date.now();
+    const posNow = (x) => (Number(x.position) || 0) + (x.isPlaying && x.posAt ? (Date.now() - x.posAt) / 1000 : 0);
+    const seeked = np.duration > 0 && lastNowPlaying.duration > 0 && Math.abs(posNow(np) - posNow(lastNowPlaying)) > 3;
+    if (prevKey !== nextKey || seeked) {
+      const trackChanged = np.title !== lastNowPlaying.title || np.artist !== lastNowPlaying.artist;
+      lastNowPlaying = np;
+      broadcast('media-update', np);
+      if (trackChanged && np.hasSession && np.title) {
+        lyricsService.getLyricsForTrack(np.title, np.artist).then((lines) => {
+          // 歌词下载慢时，可能已经切到下一首了，别用上一首的歌词覆盖
+          if (lastNowPlaying.title !== np.title || lastNowPlaying.artist !== np.artist) return;
+          currentLyrics = { title: np.title, artist: np.artist || '', lines, startedAt: Date.now() };
+          broadcast('lyrics-update', currentLyrics);
+        });
+      } else if (!np.hasSession) {
+        currentLyrics = { title: '', artist: '', lines: [], startedAt: 0 };
+        broadcast('lyrics-update', currentLyrics);
+      }
+    }
+    if (!trayHostOn && trayApps) broadcast('tray-apps-update', trayApps);
+  }
+}
+
+// 记下 Windows 任务栏原本占的位置，退出 / 显示任务栏时按原样恢复（Win10 是 40，Win11 是 48，也可能在顶部）
+function captureNativeTaskbarInsets() {
+  try {
+    const d = screen.getPrimaryDisplay();
+    const top = d.workArea.y - d.bounds.y;
+    const bottom = d.bounds.y + d.bounds.height - (d.workArea.y + d.workArea.height);
+    const looksNative = (top >= 24 && top <= 120 && bottom === 0) || (bottom >= 24 && bottom <= 120 && top === 0);
+    if (looksNative) {
+      store.updateSettings({ nativeTaskbarInsets: { top, bottom } });
+      win32.setNativeInsets({ top, bottom });
+    } else if (store.getState().settings.nativeTaskbarInsets) {
+      win32.setNativeInsets(store.getState().settings.nativeTaskbarInsets);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+// 刷新窗口列表并广播给 Dock / 菜单栏。最小化、还原后会立刻调一次，不用等下一轮
+let windowListBusy = false;
+let windowListAgain = false;
+async function refreshWindowList() {
+  if (windowListBusy) {
+    windowListAgain = true;
+    return;
+  }
+  windowListBusy = true;
+  try {
+    const winList = await win32.listWindows();
+    if (Array.isArray(winList)) {
+      const alive = new Set(winList.map((w) => String(w && w.hwnd)));
+      windowMinimized.clear();
+      winList.forEach((w) => { if (w && w.hwnd) windowMinimized.set(String(w.hwnd), Boolean(w.isMinimized)); });
+      // 已关闭窗口的快照和位置信息不能一直攒着
+      for (const k of liveWindowMeta.keys()) if (!alive.has(k)) liveWindowMeta.delete(k);
+      if (genie) genie.prune(alive);
+      mcWindowCache = winList;
+      broadcast('windows-update', winList);
+    }
+  } catch {
+    // ignore
+  } finally {
+    windowListBusy = false;
+    if (windowListAgain) {
+      windowListAgain = false;
+      setTimeout(refreshWindowList, 0);
+    }
+  }
+}
+
+// ---------- 软件更新：下载 → 校验 → MacGlass 自己把文件盖上去 → 记下结果 → 重启；下次启动告诉用户装没装上 ----------
+const UPDATE_RESULT = () => path.join(app.getPath('userData'), 'update-result.json');
+let updateBusy = false;
+
+function sendUpdateProgress(prog) {
+  if (windows.settings && !windows.settings.isDestroyed()) windows.settings.webContents.send('update-progress', prog);
+}
+
+function updateLog(msg) {
+  try { fs.appendFileSync(path.join(app.getPath('userData'), 'update-log.txt'), `${new Date().toISOString()} ${msg}\n`); } catch { }
+  try { diag.log('update', msg); } catch { }
+}
+
+function withTimeout(promise, ms, what) {
+  return Promise.race([promise, new Promise((_, rej) => setTimeout(() => rej(new Error(`${what}超时`)), ms))]);
+}
+
+async function runUpdate(manifest) {
+  if (updateBusy) return { ok: false, error: '正在更新中' };
+  updateBusy = true;
+  updateLog('start');
+  const from = updater.getCurrentVersion();
+  try {
+    const check = await withTimeout(updater.checkForUpdates(), 30000, '检查更新'); // 以服务器为准，不信任界面传来的清单
+    if (!check.ok) throw new Error(check.error);
+    if (!check.hasUpdate) return { ok: false, error: `已经是最新版本 v${check.currentVersion}` };
+    updateLog(`download ${check.manifest.version}`);
+    const dl = await withTimeout(updater.downloadUpdatePackage(check.manifest, '', sendUpdateProgress), 5 * 60 * 1000, '下载');
+    sendUpdateProgress({ stage: 'installing', percent: 100 });
+    updateLog('downloaded, stopping helpers');
+    // 先停掉会占用 win32-bridge.exe 的常驻进程
+    win32.stopQuickLookDaemon();
+    win32.stopDesktopMouse();
+    win32.stopSmtcReader();
+    try { await withTimeout(win32.stopTrayHost(), 3000, '停止托盘'); } catch { }
+    win32.stopMacKeys();
+    if (genie) genie.shutdown();
+    await new Promise((r) => setTimeout(r, 400));
+    updateLog('installing');
+    const res = updater.installUpdate(dl.zipPath, check.manifest.version);
+    updateLog(`installed ${res.mode} ${res.version}`);
+    fs.writeFileSync(UPDATE_RESULT(), JSON.stringify({ from, to: res.version, notes: check.manifest.notes || '', at: Date.now() }));
+    try { fs.unlinkSync(dl.zipPath); } catch { }
+    sendUpdateProgress({ stage: 'restarting', percent: 100, version: res.version });
+    if (res.mode === 'elevated') {
+      updater.launchElevatedCopy(res.stageDir);
+      setTimeout(() => quitCleanly(), 500);
+    } else {
+      setTimeout(() => quitCleanly({ relaunch: true }), 500);
+    }
+    return { ok: true, version: res.version };
+  } catch (err) {
+    updateLog(`failed: ${err && err.message}`);
+    // 没装上：把 bridge 常驻进程重新拉起来，继续用旧版本
+    if (!isQuitting && store) {
+        syncQuickLookDaemon();
+        syncDesktopMouse();
+      if (genie) genie.syncSystemAnimation();
+    }
+    return { ok: false, error: err && err.message ? err.message : '更新失败' };
+  } finally {
+    updateBusy = false;
+  }
+}
+
+// 启动时：报告上次更新的结果
+function reportUpdateResult() {
+  let rec = null;
+  try { rec = JSON.parse(fs.readFileSync(UPDATE_RESULT(), 'utf8')); } catch { return; }
+  try { fs.unlinkSync(UPDATE_RESULT()); } catch { }
+  if (!rec || !rec.to || Date.now() - (rec.at || 0) > 7 * 24 * 3600 * 1000) return;
+  const now = updater.getCurrentVersion();
+  const ok = updater.compareSemver(now, rec.to) >= 0;
+  setTimeout(() => {
+    if (!windows.top || windows.top.isDestroyed()) return;
+    windows.top.webContents.send('island-alert', ok
+      ? { source: '软件更新', title: `已更新到 MacGlass ${now}`, body: rec.notes || '' }
+      : { source: '软件更新', title: '更新没有装上', body: `现在还是 ${now}。打开「设置 → 软件更新」再试一次，或者重新安装最新安装包。` });
+  }, 2500);
+}
+
+// ---------- 截图工具的全屏遮罩（PixPin、Snipaste、微信 Alt+A、Win+Shift+S…） ----------
+// 遮罩里冻结的画面本来就带着菜单栏和 Dock，和 macOS 截出来一样。所以 MacGlass 什么都不改（不透明、不滑走，画面一点不动），
+// 只是退到遮罩下面（取消置顶，不重绘），鼠标也不拦；遮罩期间不刷新系统信息，免得菜单栏/Dock 因为前台变了而动。
+// 遮罩关掉后再回到最上层。
+let overlayActive = false;
+let overlayOffTimer = null;
+const overlayLowered = [];
+const overlayMouse = [];
+function setScreenshotOverlay(on) {
+  if (on) {
+    clearTimeout(overlayOffTimer);
+    overlayOffTimer = null;
+    if (overlayActive) return;
+    overlayActive = true;
+    diag.log('overlay', 1);
+    for (const w of Object.values(windows)) {
+      if (!w || w.isDestroyed() || !w.isVisible() || w === windows.settings) continue;
+      try {
+        if (w.isAlwaysOnTop()) {
+          w.setAlwaysOnTop(false);
+          overlayLowered.push(w);
+        }
+        if (w !== windows.genie && !Object.keys(windows).some((k) => k.startsWith('genie2:') && windows[k] === w)) {
+          w.setIgnoreMouseEvents(true);
+          overlayMouse.push(w);
+        }
+      } catch { }
+    }
+    return;
+  }
+  if (!overlayActive || overlayOffTimer) return;
+  overlayOffTimer = setTimeout(() => {
+    overlayOffTimer = null;
+    overlayActive = false;
+    diag.log('overlay', 0);
+    // 菜单栏最后恢复，保证它在 Dock 等上面
+    const list = overlayLowered.splice(0);
+    list.sort((x, y) => (isTopWin(x) ? 1 : 0) - (isTopWin(y) ? 1 : 0));
+    for (const w of list) {
+      if (w && !w.isDestroyed()) { try { w.setAlwaysOnTop(true, 'screen-saver'); } catch { } }
+    }
+    // 鼠标：平时就「穿透 + 转发」的透明窗口恢复成那样，其他（启动台、聚焦搜索…）恢复成正常接收
+    const forwardWins = new Set([windows.top, windows.dock, windows.stageManager, windows.widgets, windows.trafficLights]);
+    for (const w of overlayMouse.splice(0)) {
+      if (!w || w.isDestroyed()) continue;
+      try {
+        if (forwardWins.has(w) || isTopWin(w)) w.setIgnoreMouseEvents(true, { forward: true });
+        else w.setIgnoreMouseEvents(false);
+      } catch { }
+    }
+  }, 80);
+}
+
+// ---------- 壁纸：启动台用它做模糊背景，菜单栏按它顶部的明暗决定白字还是黑字（和 macOS 一样） ----------
+let wallpaperState = null; // { key, dataUrl, topLuma, luma }
+async function refreshWallpaper(force = false) {
+  try {
+    const info = await win32.getWallpaperInfo();
+    if (!info || !info.path) return;
+    const key = `${info.path}|${info.mtime}`;
+    if (!force && wallpaperState && wallpaperState.key === key) return;
+    const buf = fs.readFileSync(info.path);
+    let img = nativeImage.createFromBuffer(buf);
+    if (img.isEmpty()) img = nativeImage.createFromPath(info.path);
+    if (img.isEmpty()) return;
+    const size = img.getSize();
+    const small = img.resize({ width: 720, quality: 'good' });
+    // 明暗：按屏幕比例从中间裁（壁纸是「填充」方式铺的），顶部 4% 是菜单栏那一条
+    const d = screen.getPrimaryDisplay().size;
+    const tiny = img.resize({ width: 96, quality: 'good' });
+    const ts = tiny.getSize();
+    const bmp = tiny.toBitmap();
+    const visH = Math.min(ts.height, Math.round(ts.width * d.height / d.width));
+    const y0 = Math.max(0, Math.round((ts.height - visH) / 2));
+    const lumaOf = (rows) => {
+      let sum = 0;
+      let n = 0;
+      for (let y = rows[0]; y < rows[1]; y++) {
+        for (let x = 0; x < ts.width; x++) {
+          const i = (y * ts.width + x) * 4;
+          sum += (0.2126 * bmp[i + 2] + 0.7152 * bmp[i + 1] + 0.0722 * bmp[i]) / 255;
+          n++;
+        }
+      }
+      return n ? sum / n : 0.3;
+    };
+    const topRows = Math.max(1, Math.round(visH * 0.04));
+    wallpaperState = {
+      key,
+      dataUrl: `data:image/jpeg;base64,${small.toJPEG(82).toString('base64')}`,
+      width: size.width,
+      height: size.height,
+      topLuma: lumaOf([y0, y0 + topRows]),
+      luma: lumaOf([y0, y0 + visH]),
+    };
+    broadcast('wallpaper-update', wallpaperState);
+  } catch { }
+}
+
+// ---------- Mac 键位（Alt 当 ⌘）：设置里可关 ----------
+// MacGlass 自己的 Alt+L（启动台）、Alt+I（灵动岛）会挡住 ⌘L / ⌘I，开着 Mac 键位时让给应用
+function onMacKey(action) {
+  if (action === 'logout') {
+    if (windows.top && !windows.top.isDestroyed()) {
+      windows.top.webContents.send('open-power-dialog', 'logout');
+      windows.top.focus();
+    }
+  } else if (action === 'mission-control' || action === 'app-expose') {
+    const mode = action === 'app-expose' ? 'app' : 'all';
+    if (typeof toggleMissionControl === 'function') toggleMissionControl(mode);
+    else win32.missionControl();
+  }
+}
+function syncMacKeyboard() {
+  const on = !store || store.getState().settings.macKeyboard !== false;
+  if (on) {
+    win32.startMacKeys(onMacKey);
+    try { globalShortcut.unregister('Alt+L'); } catch { }
+    try { globalShortcut.unregister('Alt+I'); } catch { }
+  } else {
+    win32.stopMacKeys();
+    try {
+      if (!globalShortcut.isRegistered('Alt+L')) globalShortcut.register('Alt+L', () => toggleLaunchpad());
+      if (!globalShortcut.isRegistered('Alt+I')) {
+        globalShortcut.register('Alt+I', () => {
+          if (windows.top && !windows.top.isDestroyed()) windows.top.webContents.send('toggle-island');
+        });
+      }
+    } catch { }
+  }
+}
+
+// 手动发送诊断时：连拍几张主屏最上面（菜单栏）和最下面（Dock）那一条，看抖动/错位用。只截这两条，不截中间的内容
+async function captureStrips(frames = 8, gapMs = 150) {
+  const d = screen.getPrimaryDisplay();
+  const sf = d.scaleFactor || 1;
+  const W = Math.round(d.bounds.width * sf);
+  const H = Math.round(d.bounds.height * sf);
+  const topH = Math.round(90 * sf);
+  const botH = Math.round(160 * sf);
+  const out = [];
+  for (let i = 0; i < frames; i++) {
+    try {
+      const t = Date.now();
+      const srcs = await desktopCapturer.getSources({ types: ['screen'], thumbnailSize: { width: W, height: H } });
+      const src = srcs.find((s) => String(s.display_id) === String(d.id)) || srcs[0];
+      if (!src) break;
+      const img = src.thumbnail;
+      const sz = img.getSize();
+      const k = sz.height / H || 1;
+      const top = img.crop({ x: 0, y: 0, width: sz.width, height: Math.round(topH * k) }).resize({ width: Math.min(1600, sz.width) });
+      const bot = img.crop({ x: 0, y: sz.height - Math.round(botH * k), width: sz.width, height: Math.round(botH * k) }).resize({ width: Math.min(1600, sz.width) });
+      out.push({ t, top: top.toJPEG(70).toString('base64'), bottom: bot.toJPEG(70).toString('base64') });
+    } catch (e) {
+      out.push({ error: String(e && e.message) });
+      break;
+    }
+    await new Promise((r) => setTimeout(r, gapMs));
+  }
+  return out;
+}
+
+// 诊断上报要用的取数函数
+function diagCtx() {
+  return {
+    version: app.getVersion(),
+    screen,
+    settings: () => (store ? store.getState().settings : {}),
+    apps: () => cachedInstalledApps,
+    windows: () => (typeof mcWindowCache !== 'undefined' && mcWindowCache.length ? mcWindowCache : []),
+    sysInfo: () => (lastSysInfoCache ? { ...lastSysInfoCache } : null),
+    trayIcons: () => (win32.getTrayIcons ? win32.getTrayIcons() : []),
+    runBridge: win32.runBridge,
+  };
+}
+
+// 睡眠 / 重启 / 关机 / 退出登录：先把任务栏还原
+async function runSystemPower(action) {
+  if (!['sleep', 'restart', 'shutdown', 'logout'].includes(action)) return { ok: false };
+  if (action !== 'sleep') {
+    try { await win32.setTaskbarVisible(true, getPrimaryScale()); } catch { }
+  }
+  return win32.systemPower(action);
+}
+
+// ───────────── 菜单栏的真托盘图标（win32-bridge.exe tray-host） ─────────────
+// 菜单栏窗口里的坐标（DIP）→ 屏幕物理像素
+// 托盘菜单开在哪条菜单栏上（副屏点的托盘图标，菜单就画在副屏的菜单栏里）；各条菜单栏报来的图标位置
+let trayTop = null;
+const trayRectsBy = new WeakMap(); // 拔掉显示器后，销毁的菜单栏窗口不会被这里留在内存里
+function trayTopWin() {
+  return trayTop && !trayTop.isDestroyed() ? trayTop : windows.top;
+}
+// 告诉 tray-host 图标在哪（菜单开着时点了哪个图标靠它判断）：用正在用托盘的那条菜单栏
+function pushTrayRects() {
+  const tw = trayTopWin();
+  const rects = trayRectsBy.get(tw);
+  if (!rects || !win32.trayRects) return;
+  const out = {};
+  for (const [id, r] of Object.entries(rects)) {
+    if (!Array.isArray(r) || r.length < 4) continue;
+    const a = topClientToPhysical(r[0], r[1], tw);
+    const b = topClientToPhysical(r[2], r[3], tw);
+    if (a && b) out[id] = [a.x, a.y, b.x, b.y];
+  }
+  win32.trayRects(out);
+}
+
+function topClientToPhysical(clientX, clientY, win) {
+  const top = win || windows.top;
+  if (!top || top.isDestroyed()) return null;
+  const wb = top.getBounds();
+  const dip = { x: Math.round(wb.x + (Number(clientX) || 0)), y: Math.round(wb.y + (Number(clientY) || 0)) };
+  try {
+    if (typeof screen.dipToScreenPoint === 'function') return screen.dipToScreenPoint(dip);
+  } catch { }
+  const d = screen.getDisplayNearestPoint(dip);
+  const sf = d.scaleFactor || 1;
+  return { x: Math.round(d.bounds.x + (dip.x - d.bounds.x) * sf), y: Math.round(d.bounds.y + (dip.y - d.bounds.y) * sf) };
+}
+
+// 托盘图标 → 老的「后台应用」格式（Dock 运行点、强制退出列表用），同一进程只留一个
+let lastTrayAppsKey = '';
+// 左键点菜单栏右上角的应用图标：这个应用有窗口收在托盘 / 最小化着，而且有它的快照 → 用神奇效果从图标展开
+function trayExpandPlan(id, clientX, clientLeft, topWin) {
+  try {
+    const icons = win32.trayHostActive() ? win32.getTrayIcons() : null;
+    const ic = Array.isArray(icons) ? icons.find((i) => i && i.id === id) : null;
+    if (!ic) return null;
+    loadTrayWinMeta();
+    const meta = trayWinMeta.get(procKey(ic.processName));
+    if (!meta || !meta.path || !meta.rect || !fs.existsSync(meta.path)) return null;
+    // 窗口现在就开着（没最小化）：应用自己会把它提到前面，不需要展开
+    // 句柄可能已经换了主人（应用重启过、存的是上次的）：进程对得上才算
+    const live = (mcWindowCache || []).find((w) => w && String(w.hwnd) === meta.hwnd && procKey(w.processName) === procKey(ic.processName));
+    if (live && !live.isMinimized) return null;
+    // 最小化着的：我们自己还原（应用对「窗口最小化时点托盘图标」的处理五花八门，QQ 音乐会把它藏起来）
+    if (live && live.isMinimized) return { imgPath: meta.path, rect: meta.rect, key: meta.hwnd, restoreHwnd: meta.hwnd };
+    return { imgPath: meta.path, rect: meta.rect, key: meta.hwnd };
+  } catch {
+    return null;
+  }
+}
+
+function trayIconsToApps(icons) {
+  const seen = new Set();
+  const out = [];
+  for (const ic of icons || []) {
+    const key = String(ic.processName || '').toLowerCase();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push({
+      pid: ic.pid, processName: ic.processName, name: ic.appName || ic.processName, exePath: ic.exePath || '',
+      hwnd: ic.hwnd, iconPath: '', iconDataUrl: ic.png || '', isKnown: true,
+    });
+  }
+  return out;
+}
+
+function syncTrayHostBounds() {
+  try {
+    const d = screen.getPrimaryDisplay();
+    const a = topClientToPhysical(0, 0) || { x: d.bounds.x, y: d.bounds.y };
+    const sf = d.scaleFactor || 1;
+    win32.trayBounds(a.x, a.y, a.x + Math.round(d.bounds.width * sf), a.y + Math.round(MENUBAR_H * sf));
+  } catch { }
+}
+
+// 屏幕物理像素 → 菜单栏窗口里的坐标（DIP）
+function physicalToTopClient(x, y, win) {
+  const top = win || windows.top;
+  if (!top || top.isDestroyed()) return null;
+  let dip = null;
+  try {
+    if (typeof screen.screenToDipPoint === 'function') dip = screen.screenToDipPoint({ x: Math.round(x), y: Math.round(y) });
+  } catch { }
+  if (!dip) {
+    const sf = getPrimaryScale();
+    dip = { x: x / sf, y: y / sf };
+  }
+  const wb = top.getBounds();
+  return { x: dip.x - wb.x, y: dip.y - wb.y };
+}
+
+// tray-host 的菜单/弹窗事件：把物理像素矩形换成菜单栏窗口坐标再交给菜单栏
+function forwardTrayMenuEvent(msg) {
+  // 每次托盘菜单会话的结果写进诊断日志（弹窗类名、读法、读到几项、选择方式、失败原因）
+  if (msg && msg.event === 'diag') {
+    try { diag.log(msg.type || 'tray-session', msg); } catch { }
+    return;
+  }
+  const tw = trayTopWin();
+  if (!tw || tw.isDestroyed()) return;
+  const conv = (r) => {
+    if (!Array.isArray(r) || r.length < 4) return null;
+    const a = physicalToTopClient(r[0], r[1], tw);
+    const b = physicalToTopClient(r[2], r[3], tw);
+    return a && b ? [a.x, a.y, b.x, b.y] : null;
+  };
+  const out = { ...msg };
+  if (msg.rect) out.rect = conv(msg.rect);
+  if (Array.isArray(msg.items) && msg.items.some((it) => it && it.rect)) out.items = msg.items.map((it) => ({ ...it, rect: conv(it.rect) }));
+  if (typeof msg.x === 'number' && typeof msg.y === 'number') {
+    const p = physicalToTopClient(msg.x, msg.y, tw);
+    if (p) { out.x = p.x; out.y = p.y; }
+  }
+  tw.webContents.send('tray-menu-event', out);
+}
+
+function startMenubarTrayHost() {
+  if (!win32.startTrayHost) return;
+  if (win32.setTrayHostEventHandler) win32.setTrayHostEventHandler(forwardTrayMenuEvent);
+  win32.startTrayHost((icons) => {
+    diag.count('tray-icons-event');
+    for (const w of allTops()) w.webContents.send('tray-icons', icons);
+    if (icons) {
+      const apps = trayIconsToApps(icons);
+      const key = apps.map((a) => `${a.pid}:${a.processName}`).join('|');
+      if (key !== lastTrayAppsKey) {
+        lastTrayAppsKey = key;
+        broadcast('tray-apps-update', apps);
+      }
+    }
+  });
+  syncTrayHostBounds();
+  screen.on('display-metrics-changed', (_e, _d, changed) => {
+    if (Array.isArray(changed) && changed.length && changed.every((c) => c === 'workArea')) return;
+    syncTrayHostBounds();
+  });
+}
+
+async function quitCleanly(opts = {}) {
+  if (isQuitting) return;
+  isQuitting = true;
+  if (opts.relaunch) {
+    // 更新后重开：先登记重开，再给收尾最多 8 秒，卡在哪一步都强制退出（以前会一直停在「正在更新」）
+    const args = process.argv.slice(1).filter((a) => a !== '--mg-after-update');
+    app.relaunch({ args: [...args, '--mg-after-update'] });
+    setTimeout(() => app.exit(0), 8000);
+  }
+  // 菜单栏和程序坞先滑出屏幕（和启动时滑进来对称），放完再收尾
+  for (const w of [...allTops(), windows.dock]) {
+    if (w && !w.isDestroyed()) { try { w.webContents.send('shell-exit'); } catch { } }
+  }
+  await new Promise((r) => setTimeout(r, 360));
+  win32.stopQuickLookDaemon();
+  win32.stopDesktopMouse();
+  // 推到两边的窗口先还原，不然退出后它们停在屏幕外
+  if (desktopRevealed) { desktopRevealed = false; try { await withTimeout(win32.revealDesktop('off'), 3000, '还原窗口'); } catch { } }
+  if (barShift) { const b = barShift; barShift = null; try { await withTimeout(win32.shiftWindow(b.hwnd, -b.dy, 0), 1500, '窗口回位'); } catch { } }
+  win32.stopSmtcReader();
+  win32.stopBridgeServers();
+  win32.stopMacKeys();
+  if (genie) genie.shutdown();
+  // 托盘宿主占着一个 Shell_TrayWnd 窗口，先停掉再恢复任务栏
+  try { await withTimeout(win32.stopTrayHost(), 3000, '停止托盘'); } catch { }
+  // 关掉的 Windows 通知弹窗原样还回去
+  if (winNotifs) { try { await withTimeout(winNotifs.shutdown(), 6000, '恢复通知弹窗'); } catch { } }
+  try {
+    await withTimeout(win32.setTaskbarVisible(true, getPrimaryScale()), 5000, '恢复任务栏');
+  } catch {
+    // ignore
+  }
+  if (httpServer) {
+    try { httpServer.close(); } catch { }
+  }
+  if (opts.relaunch) {
+    // 有窗口拦着 close 的话 app.quit 会卡住，更新时直接退出
+    setTimeout(() => app.exit(0), 1500);
+  }
+  app.quit();
+}
+
+app.on('second-instance', () => {
+  toggleSpotlight();
+});
+
+// 卡顿记录：主进程被堵住超过 300ms、某个界面没响应 / 崩了，都记下来（diag-live.log 里能直接看到）
+function startStallWatch() {
+  try { diag.setLiveFile(path.join(app.getPath('userData'), 'diag-live.log')); } catch { }
+  let last = Date.now();
+  setInterval(() => {
+    const now = Date.now();
+    const lag = now - last - 100;
+    last = now;
+    if (lag > 300) diag.log('main-stall', lag);
+  }, 100);
+  const nameOf = (wc) => { for (const [k, w] of Object.entries(windows)) { try { if (w && !w.isDestroyed() && w.webContents === wc) return k; } catch { } } return '?'; };
+  app.on('browser-window-created', (_, w) => {
+    w.on('unresponsive', () => diag.log('win-unresponsive', nameOf(w.webContents)));
+    w.on('responsive', () => diag.log('win-responsive', nameOf(w.webContents)));
+  });
+  app.on('render-process-gone', (_, wc, d) => diag.log('render-gone', { w: nameOf(wc), reason: d && d.reason }));
+  app.on('child-process-gone', (_, d) => diag.log('child-gone', { type: d && d.type, reason: d && d.reason }));
+}
+
+app.whenReady().then(async () => {
+  setTimeout(refreshShortcutIcons, 15000);
+  startStallWatch();
+  store = new LocalStore();
+  updater.cleanupOldFiles();
+  genie = createGenieController({
+    getWindows: () => windows,
+    screen,
+    win32,
+    store,
+    getScale: getPrimaryScale,
+    refreshWindowList: () => refreshWindowList(),
+  });
+  registerIpc();
+  createTopWindow();
+  setTimeout(syncSecondaryTops, 1500);
+  createDockWindow();
+  createControlCenterWindow();
+  createSpotlightWindow();
+  createLaunchpadWindow();
+  createMissionControlWindow();
+  createQuickLookWindow();
+  createStageManagerWindow();
+  createTrafficLightsWindow();
+  createWidgetsWindow();
+  createSwitcherWindow();
+  createForceQuitWindow();
+  createGenieWindow();
+  createSettingsWindow();
+  createTray();
+  startLocalNotifyServer();
+  startWinNotifications();
+  startBackgroundPollers();
+  syncQuickLookDaemon();
+  syncDesktopMouse();
+  // 上次推开窗口后 MacGlass 没正常退出（崩溃、强制结束）：把窗口还回原位
+  win32.revealDesktop('off').catch(() => { });
+  syncOptionalOverlays();
+  genie.syncSystemAnimation();
+
+  // 1:1 macOS global shortcut suite
+  globalShortcut.register('Alt+Space', () => toggleSpotlight());
+  globalShortcut.register('Alt+L', () => toggleLaunchpad());
+  globalShortcut.register('F4', () => toggleLaunchpad());
+  globalShortcut.register('F3', () => toggleMissionControl('all'));
+  globalShortcut.register('Alt+`', () => toggleSwitcher());
+  globalShortcut.register('CommandOrControl+Alt+Escape', () => toggleForceQuit());
+  // macOS 的 ⌥⌘⎋ 强制退出、⇧⌘Q 退出登录（Win 当 ⌘ 用）；被系统占用时注册会失败，不影响别的
+  try { globalShortcut.register('Super+Alt+Escape', () => toggleForceQuit()); } catch { }
+  try {
+    globalShortcut.register('Shift+Super+Q', () => {
+      if (windows.top && !windows.top.isDestroyed()) {
+        windows.top.webContents.send('open-power-dialog', 'logout');
+        windows.top.focus();
+      }
+    });
+  } catch { }
+  globalShortcut.register('CommandOrControl+Alt+Left', () => {
+    if (lastSysInfoCache && lastSysInfoCache.foregroundHwnd) win32.tileWindow(lastSysInfoCache.foregroundHwnd, 'left');
+  });
+  globalShortcut.register('CommandOrControl+Alt+Right', () => {
+    if (lastSysInfoCache && lastSysInfoCache.foregroundHwnd) win32.tileWindow(lastSysInfoCache.foregroundHwnd, 'right');
+  });
+  globalShortcut.register('CommandOrControl+Alt+Return', () => {
+    if (lastSysInfoCache && lastSysInfoCache.foregroundHwnd) win32.tileWindow(lastSysInfoCache.foregroundHwnd, 'center');
+  });
+  globalShortcut.register('Alt+I', () => {
+    if (windows.top && !windows.top.isDestroyed()) {
+      windows.top.webContents.send('toggle-island');
+    }
+  });
+  globalShortcut.register('CommandOrControl+Alt+Up', () => toggleMissionControl('all'));
+  syncMacKeyboard();
+  globalShortcut.register('CommandOrControl+Alt+S', () => {
+    const next = !(store.getState().settings && store.getState().settings.stageManagerEnabled);
+    store.updateSettings({ stageManagerEnabled: next });
+    syncOptionalOverlays();
+    broadcast('state-update', store.getState());
+  });
+  globalShortcut.register('CommandOrControl+Alt+C', () => toggleControlCenter());
+  globalShortcut.register('CommandOrControl+Alt+N', () => {
+    if (windows.top && !windows.top.isDestroyed()) {
+      windows.top.webContents.send('toggle-notif');
+    }
+  });
+  globalShortcut.register('CommandOrControl+Alt+T', async () => {
+    const next = !(store.getState().settings && store.getState().settings.hideWindowsTaskbar);
+    store.updateSettings({ hideWindowsTaskbar: next });
+    await applyTaskbarAndWorkArea();
+    updateTrayMenu();
+    broadcast('state-update', store.getState());
+  });
+
+  captureNativeTaskbarInsets();
+  win32.cleanupTempCaches();
+  setInterval(() => win32.cleanupTempCaches(), 3 * 3600 * 1000);
+
+  if (store.getState().settings.hideWindowsTaskbar) {
+    await applyTaskbarAndWorkArea();
+    updateTrayMenu();
+  }
+
+  screen.on('display-metrics-changed', (_e, d, changed) => {
+    try { diag.log('display-metrics', { id: d.id, changed, wa: d.workArea }); } catch { }
+    // 只是工作区变了（资源管理器改回它自己的、或者我们刚设的）：窗口位置不用动，也绝不能再去设工作区——
+    // 以前这里会重设工作区 → 资源管理器改回去 → 又触发这里，一秒一次死循环，菜单栏和 Dock 一直抖
+    // 但工作区一变，Windows 会把菜单栏往下推、Dock 往上推：只把它俩贴回屏幕边（不碰工作区，不会循环）
+    if (Array.isArray(changed) && changed.length && changed.every((c) => c === 'workArea')) {
+      pinTopAndDockToEdges();
+      setTimeout(() => pinTopAndDockToEdges(), 250);
+      return;
+    }
+    repositionAllWindows();
+    scheduleTaskbarApply();
+  });
+  screen.on('display-added', () => { repositionAllWindows(); scheduleTaskbarApply(); });
+  screen.on('display-removed', () => { repositionAllWindows(); scheduleTaskbarApply(); });
+  for (const ev of ['display-added', 'display-removed']) screen.on(ev, () => setTimeout(syncSecondaryTops, 300));
+  screen.on('display-metrics-changed', (_e, _d, changed) => {
+    if (Array.isArray(changed) && changed.length && changed.every((c) => c === 'workArea')) return;
+    setTimeout(syncSecondaryTops, 300);
+  });
+  nativeTheme.on('updated', () => broadcast('theme-update', getResolvedTheme()));
+  syncLoginItem();
+  reportUpdateResult();
+  setTimeout(() => refreshWallpaper(true), 1500);
+  // 只在装好的正式版里自动上报（开发、测试时不传）
+  if (app.isPackaged) diag.start(diagCtx());
+  setTimeout(() => { if (!isQuitting) startMenubarTrayHost(); }, 2500);
+  setTimeout(() => tidyDesktopIcons(true), 4000);
+
+  // Silent cloud update check 6 seconds after startup (if configured)
+  setTimeout(async () => {
+    if (isQuitting || !store) return;
+    const s = store.getState().settings || {};
+    if (s.autoCheckUpdates === false) return;
+    const res = await updater.checkForUpdates();
+    if (res && res.ok && res.hasUpdate && res.manifest && windows.top && !windows.top.isDestroyed()) {
+      windows.top.webContents.send('island-alert', {
+        source: '软件更新',
+        title: `有新版本 MacGlass ${res.manifest.version}`,
+        body: '打开「系统设置 → 软件更新」，点「立即更新」',
+        action: 'open-update',
+      });
+    }
+  }, 6000);
+});
+
+app.on('will-quit', () => {
+  globalShortcut.unregisterAll();
+  if (islandFeeds) islandFeeds.stop();
+  win32.stopQuickLookDaemon();
+  win32.stopDesktopMouse();
+  // 推到两边的窗口先还原，不然退出后它们停在屏幕外（这里不能等异步，用同步调用）
+  if (desktopRevealed) { desktopRevealed = false; win32.revealDesktopOffSync(); }
+  win32.stopSmtcReader();
+});
+
+app.on('window-all-closed', () => {
+  quitCleanly();
+});

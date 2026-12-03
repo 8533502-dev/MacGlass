@@ -1,0 +1,16 @@
+node_modules/
+dist/
+dist-updates/
+out/
+release/
+.macglass-cloud.json
+*.log
+.DS_Store
+build/.nsis/
+native/bridge/bin/
+native/bridge/obj/
+tests/ui-preview/.assets/
+services/diag-key.json
+scripts/.local-env.sh
+dist-github/
+scripts/.publish-target.json

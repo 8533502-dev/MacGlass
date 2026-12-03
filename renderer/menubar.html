@@ -1,0 +1,1556 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title></title>
+  <link rel="stylesheet" href="./styles/liquid-glass.css" />
+  <style>
+    /* ───────────── 本页自己的设计变量（不依赖共享 CSS 的面板样式，避免被别的界面改动波及） ─────────────
+       Windows 上透明窗口的 backdrop-filter 模糊不到桌面，所以玻璃 = 偏实的底色 + 细描边 + 顶部高光 + 阴影 */
+    :root {
+      --bar-fg: rgba(255, 255, 255, 0.98);
+      --bar-shadow: 0 0 1px rgba(0, 0, 0, 0.28), 0 1px 3px rgba(0, 0, 0, 0.34);
+      --bar-icon-shadow: drop-shadow(0 0.5px 1px rgba(0, 0, 0, 0.38)) drop-shadow(0 0 3px rgba(0, 0, 0, 0.16));
+      --bar-pill: rgba(255, 255, 255, 0.24);
+      --bar-solid: rgb(28, 28, 32); /* 不透明：盖在最大化窗口上时不能透出底下的字 */
+
+      --panel-bg:
+        linear-gradient(180deg, rgba(255, 255, 255, 0.075) 0%, rgba(255, 255, 255, 0) 38%),
+        rgba(38, 38, 43, 0.93);
+      --panel-ring: 0 0 0 1px rgba(0, 0, 0, 0.55);
+      --panel-edge: inset 0 0 0 1px rgba(255, 255, 255, 0.11), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+      --panel-shadow: 0 14px 38px rgba(0, 0, 0, 0.42), 0 2px 8px rgba(0, 0, 0, 0.24);
+      --card-bg:
+        linear-gradient(180deg, rgba(255, 255, 255, 0.07) 0%, rgba(255, 255, 255, 0) 40%),
+        rgba(40, 40, 46, 0.9);
+      /* 通知横幅：Windows 上模糊不到背后，底色要更实，不然桌面图标透出来 */
+      --nb-bg:
+        linear-gradient(180deg, rgba(255, 255, 255, 0.07) 0%, rgba(255, 255, 255, 0) 40%),
+        rgba(40, 40, 46, 0.975);
+
+      --fg: rgba(255, 255, 255, 0.92);
+      --fg-strong: #fff;
+      --fg2: rgba(255, 255, 255, 0.55);
+      --fg3: rgba(255, 255, 255, 0.3);
+      --sep: rgba(255, 255, 255, 0.12);
+      --fill: rgba(255, 255, 255, 0.08);
+      --fill-hover: rgba(255, 255, 255, 0.14);
+      --sel: #0a84ff;
+      --red: #ff453a;
+      --ui: var(--font-ui, "Inter MG", "PingFang SC", "Microsoft YaHei UI", sans-serif);
+
+      /* 菜单 / 弹窗面板（macOS 的菜单是半透明毛玻璃；Windows 上模糊不到桌面，
+         所以用「预先模糊好的壁纸 + 一层很厚的底色」假装出来，没有壁纸时就是纯色） */
+      --menu-solid: rgb(40, 40, 42);
+      --menu-tint: rgba(36, 36, 38, 0.8);
+      --menu-ring: 0 0 0 0.5px rgba(0, 0, 0, 0.7);
+      --menu-edge: inset 0 0 0 1px rgba(255, 255, 255, 0.13), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+      --menu-shadow: 0 12px 34px rgba(0, 0, 0, 0.42), 0 2px 8px rgba(0, 0, 0, 0.2);
+      --menu-fg: rgba(255, 255, 255, 0.9);
+      --menu-fg2: rgba(255, 255, 255, 0.46);
+      --menu-fg3: rgba(255, 255, 255, 0.26);
+      --menu-sep: rgba(255, 255, 255, 0.11);
+    }
+    /* 菜单栏文字颜色跟壁纸走（和 macOS 一样）：壁纸顶部亮 → 黑字；暗 → 白字。前台窗口最大化时跟主题走 */
+    body.bar-ink-dark {
+      --bar-fg: rgba(0, 0, 0, 0.85);
+      --bar-shadow: 0 0 1px rgba(255, 255, 255, 0.22);
+      --bar-icon-shadow: drop-shadow(0 0 1px rgba(255, 255, 255, 0.25));
+      --bar-pill: rgba(0, 0, 0, 0.1);
+    }
+    body.theme-light {
+      --bar-solid: rgb(246, 246, 248);
+
+      --menu-solid: rgb(242, 242, 244);
+      --menu-tint: rgba(246, 246, 248, 0.84);
+      --menu-ring: 0 0 0 0.5px rgba(0, 0, 0, 0.2);
+      --menu-edge: inset 0 0 0 1px rgba(255, 255, 255, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+      --menu-shadow: 0 12px 32px rgba(0, 0, 0, 0.17), 0 2px 7px rgba(0, 0, 0, 0.08);
+      --menu-fg: rgba(0, 0, 0, 0.85);
+      --menu-fg2: rgba(0, 0, 0, 0.42);
+      --menu-fg3: rgba(0, 0, 0, 0.25);
+      --menu-sep: rgba(0, 0, 0, 0.1);
+
+      --panel-bg:
+        linear-gradient(180deg, rgba(255, 255, 255, 0.6) 0%, rgba(255, 255, 255, 0) 40%),
+        rgba(242, 242, 245, 0.95);
+      --panel-ring: 0 0 0 1px rgba(0, 0, 0, 0.13);
+      --panel-edge: inset 0 0 0 1px rgba(255, 255, 255, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.95);
+      --panel-shadow: 0 14px 36px rgba(0, 0, 0, 0.18), 0 2px 8px rgba(0, 0, 0, 0.1);
+      --card-bg:
+        linear-gradient(180deg, rgba(255, 255, 255, 0.55) 0%, rgba(255, 255, 255, 0) 40%),
+        rgba(244, 244, 247, 0.93);
+      --nb-bg:
+        linear-gradient(180deg, rgba(255, 255, 255, 0.55) 0%, rgba(255, 255, 255, 0) 40%),
+        rgba(244, 244, 247, 0.98);
+
+      --fg: rgba(0, 0, 0, 0.86);
+      --fg-strong: #000;
+      --fg2: rgba(0, 0, 0, 0.5);
+      --fg3: rgba(0, 0, 0, 0.26);
+      --sep: rgba(0, 0, 0, 0.1);
+      --fill: rgba(0, 0, 0, 0.05);
+      --fill-hover: rgba(0, 0, 0, 0.09);
+      --sel: #007aff;
+    }
+
+    body {
+      pointer-events: none;
+      position: relative;
+      font-family: var(--ui);
+      color: var(--fg);
+    }
+    svg { flex-shrink: 0; }
+
+    .mg-glass {
+      background: var(--panel-bg);
+      box-shadow: var(--panel-edge), var(--panel-ring), var(--panel-shadow);
+      color: var(--fg);
+      transform: translateZ(0);
+      backface-visibility: hidden;
+    }
+    /* 菜单类面板：模糊壁纸垫底（--vx/--vy = 面板在窗口里的位置，由 JS 写入） */
+    .mg-menu {
+      --fg: var(--menu-fg);
+      --fg2: var(--menu-fg2);
+      --fg3: var(--menu-fg3);
+      --sep: var(--menu-sep);
+      background: var(--menu-solid);
+      box-shadow: var(--menu-edge), var(--menu-ring), var(--menu-shadow);
+      color: var(--menu-fg);
+      transform: translateZ(0);
+      backface-visibility: hidden;
+    }
+    body.has-vib .mg-menu {
+      background:
+        linear-gradient(var(--menu-tint), var(--menu-tint)),
+        var(--vib-img) calc(-1 * var(--vx, 0px)) calc(-1 * var(--vy, 0px)) / var(--vib-w) var(--vib-h) no-repeat,
+        var(--menu-solid);
+    }
+
+    #hotcorner-tl, #hotcorner-tr {
+      position: fixed;
+      top: 0;
+      width: 6px;
+      height: 6px;
+      z-index: 95;
+      pointer-events: auto;
+    }
+    #hotcorner-tl { left: 0; }
+    #hotcorner-tr { right: 0; }
+
+    #top-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 5;
+      pointer-events: none;
+    }
+    #top-backdrop.active { pointer-events: auto; }
+
+    /* ───────────── 菜单栏：macOS 27 没有底条，白字/图标直接浮在壁纸上，只带一层柔和阴影 ───────────── */
+    :root { --bar-h: 24px; } /* macOS 菜单栏（无刘海屏）24pt：2560×1440 / 100% 缩放的屏幕正好对应 Mac「看起来像 2560×1440」 */
+    #menubar {
+      pointer-events: auto;
+      width: 100vw;
+      height: var(--bar-h);
+      padding: 0 8px 0 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      position: fixed;
+      top: 0;
+      left: 0;
+      right: 0;
+      z-index: 20;
+      color: var(--bar-fg);
+      text-shadow: var(--bar-shadow);
+      transition: transform 0.32s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.24s ease, background-color 0.25s ease;
+      will-change: transform, opacity;
+    }
+    /* 前台窗口最大化/全屏时，鼠标碰顶滑出的菜单栏要有底色（不然白字压在白色标题栏上看不见） */
+    body.bar-solid #menubar {
+      background-color: var(--bar-solid);
+      box-shadow: inset 0 -1px 0 var(--sep);
+      text-shadow: none;
+    }
+    body.bar-solid { --bar-icon-shadow: none; }
+    /* 多块屏：前台窗口不在这块屏上时，这条菜单栏变淡（macOS 不活跃的菜单栏） */
+    #menubar .mb-left, #menubar .mb-right { transition: opacity 0.25s ease; }
+    body.bar-inactive #menubar .mb-left, body.bar-inactive #menubar .mb-right { opacity: 0.55; }
+    /* 副屏菜单栏没有灵动岛（Mac 外接屏没有刘海） */
+    body.secondary-bar #island-anchor { display: none !important; }
+    #island-anchor {
+      transition: transform 0.32s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.24s ease;
+      will-change: transform, opacity;
+    }
+    /* 启动：菜单栏和灵动岛先在屏幕上方外面，内容都画好了再滑下来；退出时反过来滑上去 */
+    body.booting #menubar, body.exiting #menubar { transform: translate3d(0, -100%, 0); transition: none; }
+    body.booting #island-anchor, body.exiting #island-anchor { transform: translate3d(-50%, -130%, 0) !important; transition: none; }
+    body.boot-in #menubar, body.boot-in #island-anchor { transition: transform 0.45s cubic-bezier(0.25, 0.75, 0.35, 1) !important; }
+    body.exiting #menubar, body.exiting #island-anchor { transition: transform 0.34s cubic-bezier(0.55, 0, 0.85, 0.4) !important; }
+    body.top-slid-up #menubar {
+      transform: translate3d(0, -100%, 0);
+      opacity: 0;
+      pointer-events: none !important;
+    }
+    body.top-slid-up #island-anchor {
+      transform: translate3d(-50%, -130%, 0) !important;
+      opacity: 0;
+      pointer-events: none !important;
+    }
+    /* 全屏时菜单栏收着：有提示（进度、媒体键）灵动岛自己垂下来显示一下，菜单栏不跟着出来 */
+    body.top-slid-up #island-anchor.peek {
+      transform: translate3d(-50%, 0, 0) !important;
+      opacity: 1;
+    }
+    /* 全屏时用快捷键展开的灵动岛要能点（提示还是点穿，不挡游戏 / 视频） */
+    body.top-slid-up #island-anchor.peek:has(#island.huge) { pointer-events: auto !important; }
+
+    .mb-left, .mb-right {
+      display: flex;
+      align-items: center;
+      gap: 0;
+      height: 100%;
+      min-width: 0;
+    }
+    .mb-right { flex-shrink: 0; }
+    /* 尺寸规范，和 macOS 1:1：菜单栏高 24、标题 13、高亮胶囊 22 / 圆角 5、状态图标约 16、图标间距约 12 */
+    .mb-item {
+      height: 22px;
+      padding: 0 9px;
+      border-radius: 5px;
+      font-size: 13px;
+      font-weight: 450;
+      letter-spacing: 0.05px;
+      color: inherit;
+      cursor: default;
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      white-space: nowrap;
+      transition: background-color 0.1s ease;
+    }
+    .mb-item svg { filter: var(--bar-icon-shadow); }
+    /* macOS 只在菜单打开/按下时给标题一块胶囊高亮，悬停不高亮 */
+    .mb-item.open, .mb-item:active { background: var(--bar-pill); }
+    #mb-apple { padding: 0 11px 0 9px; }
+    #mb-apple svg { margin-top: 0; }
+    .mb-app-name {
+      font-weight: 700;
+      max-width: 220px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      display: block;
+      line-height: 22px;
+    }
+    .mb-icon { padding: 0 7px; }
+    .mb-clock {
+      font-variant-numeric: tabular-nums;
+      padding: 0 9px 0 8px;
+      word-spacing: 1px;
+    }
+    #mb-sys { gap: 5px; font-size: 12px; font-variant-numeric: tabular-nums; }
+    #mb-sys .sys-pct { font-size: 12px; }
+    .mb-mini-stat {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-end;
+      line-height: 10px;
+      font-size: 9.5px;
+      font-weight: 600;
+      letter-spacing: 0.1px;
+      font-variant-numeric: tabular-nums;
+    }
+    [hidden] { display: none !important; }
+
+    /* 菜单栏里的第三方托盘图标（真托盘图标）：保留应用自己的颜色，按 macOS 菜单栏图标的尺寸画；按下时一块胶囊高亮 */
+    #mb-tray-strip { display: flex; align-items: center; height: 100%; }
+    .mb-tray-icon {
+      height: 22px;
+      min-width: 28px;
+      padding: 0 5px;
+      border-radius: 7px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: default;
+      font-size: 11px;
+      font-weight: 700;
+      flex-shrink: 0;
+      transition: background-color 0.1s ease;
+    }
+    .mb-tray-icon:active, .mb-tray-icon.open { background: var(--bar-pill); }
+    .mb-tray-icon img {
+      width: 16px;
+      height: 16px;
+      object-fit: contain;
+      image-rendering: auto;
+      filter: drop-shadow(0 0.5px 0.8px rgba(0, 0, 0, 0.28));
+      pointer-events: none;
+    }
+    .mb-tray-icon .tray-fallback {
+      width: 16px; height: 16px; border-radius: 4px; background: rgba(255, 255, 255, 0.22);
+      display: flex; align-items: center; justify-content: center; font-size: 9px; font-weight: 700;
+    }
+    body.bar-ink-dark .mb-tray-icon img { filter: none; }
+    /* macOS 状态项的间距：图标之间约 16px，按下/菜单打开时一块圆角 5px 的胶囊 */
+    .mb-right .mb-icon, .mb-tray-icon { padding: 0 4px; margin: 0 2px; border-radius: 5px; min-width: 26px; justify-content: center; }
+    .mb-right .mb-item.open, .mb-tray-icon.open { background: var(--bar-pill); }
+    /* 系统自己的音量 / 蓝牙 / 网络：和 macOS 一样用单色模板图标，跟菜单栏文字同色 */
+    .mb-tray-icon.sys { color: inherit; }
+    .mb-tray-icon.sys svg { filter: var(--bar-icon-shadow); width: 21px; height: 21px; } /* 24 格画布里图案只占中间，按 21px 画出来图案约 13~16px，和托盘图标一样高 */
+    /* 应用图标的单色模板（遮罩 + 菜单栏文字颜色），和 macOS 菜单栏图标一样 */
+    .tray-tpl {
+      width: 16px; height: 16px; display: block; background: var(--bar-fg, currentColor); /* 满色：和菜单栏文字同色同不透明度；图案已裁掉留白，16px 和 macOS 状态图标一样大 */
+      -webkit-mask-size: contain; -webkit-mask-repeat: no-repeat; -webkit-mask-position: center;
+      filter: var(--bar-icon-shadow);
+    }
+    .tray-tpl.pending { opacity: 0; }
+    .tray-sys { width: 16px; height: 16px; display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
+    .tray-sys svg { width: 15px; height: 15px; }
+    /* 菜单栏自带的几个图标跟着放大一档，和托盘图标同样大 */
+    #mb-apple svg { width: 14px; height: 14px; }
+    #mb-spotlight svg { width: 15px; height: 15px; }
+    #mb-cc svg { width: 17px; height: 15px; }
+    #mb-nowplaying svg { width: 17px; height: 17px; }
+    #mb-tray-toggle svg { width: 10px; height: 14px; }
+
+    /* 托盘应用的 Win32 菜单换成 macOS 样式：行的位置和系统菜单（透明地盖在上面）逐项对齐 */
+    .mb-menu.skin { padding: 0; overflow: hidden; max-height: none; min-width: 0; max-width: none; display: none; position: fixed; }
+    .mb-menu.skin.visible { display: block; }
+    .mb-menu.skin .skin-row {
+      position: absolute; left: 5px; right: 5px; height: 24px; padding: 0 9px 0 10px;
+      border-radius: 6px; pointer-events: none; box-sizing: border-box;
+    }
+    .mb-menu.skin .skin-row .mb-row-label { line-height: normal; }
+    .mb-menu.skin .skin-row.is-default .mb-row-label { font-weight: 600; }
+    .mb-menu.skin .skin-row .mb-row-key { font-size: 12px; margin-left: 18px; }
+    .mb-menu.skin .skin-sep { position: absolute; left: 10px; right: 10px; height: 1px; background: var(--sep, rgba(255, 255, 255, 0.12)); }
+    .skin-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; margin-left: 2px; }
+
+    /* 「声音」面板的滑块（macOS：圆角粗条 + 白色圆钮） */
+    .mb-slider-row { display: flex; align-items: center; gap: 8px; padding: 6px 12px 8px; color: var(--fg2); }
+    .mb-slider-ic { display: flex; align-items: center; }
+    .mb-slider {
+      -webkit-appearance: none; appearance: none; flex: 1; width: 190px; height: 22px; margin: 0; border-radius: 11px;
+      background: linear-gradient(90deg, rgba(255, 255, 255, 0.92) 0 var(--pct, 50%), rgba(255, 255, 255, 0.16) var(--pct, 50%) 100%);
+      outline: none;
+    }
+    .mb-slider::-webkit-slider-thumb {
+      -webkit-appearance: none; width: 22px; height: 22px; border-radius: 50%; background: #fff;
+      box-shadow: 0 0.5px 3px rgba(0, 0, 0, 0.35);
+    }
+    body.theme-light .mb-slider { background: linear-gradient(90deg, #fff 0 var(--pct, 50%), rgba(0, 0, 0, 0.1) var(--pct, 50%) 100%); }
+
+    /* ───────────── 下拉菜单（macOS 27：圆角玻璃面板、13px、蓝色圆角高亮、右侧快捷键符号） ───────────── */
+    .mb-menu {
+      position: fixed;
+      top: calc(var(--bar-h) + 1px);
+      left: 10px;
+      min-width: 214px;
+      max-width: 380px;
+      max-height: 520px;
+      overflow-y: auto;
+      overflow-x: hidden;
+      padding: 5px;
+      border-radius: 13px;
+      display: none;
+      flex-direction: column;
+      z-index: 50;
+      pointer-events: auto;
+      font-family: var(--ui);
+      font-size: 13px; /* macOS 菜单：13pt 文字、圆角高亮行 */
+      font-weight: 400;
+      letter-spacing: 0;
+      transform-origin: top left;
+    }
+    .mb-menu::-webkit-scrollbar { width: 0; }
+    .mb-menu.visible { display: flex; }
+    /* macOS 26 的菜单动画：点下去立刻出现（~70ms 淡入 + 2px 下滑，不缩放）；选中后闪一下再淡出 ~180ms，点外面 / Esc 淡出 ~120ms */
+    .mb-menu.fade-out { transition: opacity var(--fade-ms, 180ms) ease; opacity: 0; }
+    /* 切换到另一个应用的菜单时，旧菜单留在原处等新内容，这期间不能点 */
+    .mb-menu.swapping { pointer-events: none !important; }
+    .mb-menu.anim-in, #tray-drawer.visible { animation: mbMenuIn 70ms ease-out; }
+    @keyframes mbMenuIn { from { opacity: 0; transform: translateY(-2px); } to { opacity: 1; transform: none; } }
+    /* 状态面板（音量、蓝牙、网络、电池、内存）：像控制中心模块一样从图标处弹出，0.96→1 带一点回弹；关掉时 140ms 缩回淡出 */
+    #mb-dropdown.panel.anim-in { animation: mbPanelIn 180ms cubic-bezier(0.32, 1.28, 0.6, 1); }
+    @keyframes mbPanelIn { from { opacity: 0; transform: scale(0.96); } to { opacity: 1; transform: none; } }
+    #mb-dropdown.panel.fade-out {
+      transition: opacity var(--fade-ms, 140ms) ease, transform var(--fade-ms, 140ms) ease;
+      transform: scale(0.96);
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .mb-menu.anim-in, #mb-dropdown.panel.anim-in, #tray-drawer.visible { animation: none; }
+      .mb-menu.fade-out, #mb-dropdown.panel.fade-out { transition: none; }
+      .mb-item, .mb-tray-icon { transition: none; }
+    }
+    #mb-submenu { z-index: 51; top: 0; }
+
+    .mb-row {
+      height: 24px;
+      flex-shrink: 0;
+      padding: 0 9px 0 10px;
+      border-radius: 8px;
+      color: var(--fg);
+      display: flex;
+      align-items: center;
+      cursor: default;
+      white-space: nowrap;
+    }
+    .mb-row.active {
+      background: var(--sel);
+      color: #fff;
+    }
+    .mb-row.disabled { color: var(--fg3); }
+    .mb-row-check {
+      width: 17px;
+      margin-left: -3px;
+      display: flex;
+      align-items: center;
+      flex-shrink: 0;
+    }
+    .mb-menu:not(.has-checks) .mb-row-check { display: none; }
+    .mb-row-label {
+      flex: 1;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      line-height: 24px;
+    }
+    .mb-row-label img { width: 16px; height: 16px; object-fit: contain; }
+    /* 快捷键：右对齐、次要色；⌘⌥⌃⇧⎋↩ 等用内嵌 SVG 画（Windows 的字体里这些符号不像 Mac） */
+    .mb-row-key {
+      color: var(--fg2);
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      margin-left: 30px;
+      height: 24px;
+    }
+    .mb-row-key .kmods { display: flex; align-items: center; gap: 1px; }
+    .mb-row-key .kkey {
+      display: flex;
+      align-items: center;
+      justify-content: flex-start;
+      min-width: 14px;
+      margin-left: 2px;
+      font-family: "Inter MG", var(--ui);
+      font-size: 13px;
+      font-variant-numeric: tabular-nums;
+    }
+    .mb-row-key .kg { display: block; width: 12px; height: 12px; }
+    .mb-row.active .mb-row-key, .mb-row.active .mb-row-chev { color: rgba(255, 255, 255, 0.9); }
+    .mb-row.disabled .mb-row-key { color: var(--fg3); }
+    .mb-row-chev { color: var(--fg2); display: flex; margin: 0 -2px 0 30px; }
+    .mb-sep {
+      height: 1px;
+      margin: 5px 10px;
+      background: var(--sep);
+      flex-shrink: 0;
+      transform: scaleY(0.67);
+    }
+    .mb-head {
+      padding: 4px 10px 2px 10px;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--fg2);
+      flex-shrink: 0;
+      white-space: nowrap;
+    }
+    .mb-menu.has-checks .mb-head { padding-left: 24px; }
+    .mb-info {
+      padding: 3px 10px 3px 10px;
+      display: flex;
+      justify-content: space-between;
+      gap: 24px;
+      flex-shrink: 0;
+      white-space: nowrap;
+    }
+    .mb-info b { font-weight: 700; }
+    .mb-info span:last-child { color: var(--fg2); }
+
+    /* 正在播放（菜单栏）面板 */
+    .np-panel { width: 288px; padding: 8px 8px 6px; display: flex; flex-direction: column; gap: 10px; }
+    .np-top { display: flex; align-items: center; gap: 11px; min-width: 0; }
+    .np-art {
+      width: 46px; height: 46px; border-radius: 9px; flex-shrink: 0; object-fit: cover;
+      background: linear-gradient(135deg, #fa5c74, #b03aea);
+      display: flex; align-items: center; justify-content: center; color: #fff;
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.3);
+    }
+    .np-meta { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+    .np-title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .np-artist { color: var(--fg2); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .np-ctrls { display: flex; justify-content: center; gap: 26px; padding-bottom: 2px; }
+    .np-btn {
+      width: 32px; height: 32px; border-radius: 50%; border: none; background: transparent; color: var(--fg);
+      display: flex; align-items: center; justify-content: center; cursor: default;
+    }
+    .np-btn:hover { background: var(--fill-hover); }
+    .np-btn:active { transform: scale(0.92); }
+
+    /* ───────────── 后台托盘应用抽屉（Bartender 式），样式与菜单一致 ───────────── */
+    #tray-drawer {
+      position: fixed;
+      top: calc(var(--bar-h) + 1px);
+      right: 170px;
+      width: 268px;
+      max-height: 440px;
+      border-radius: 13px;
+      padding: 5px;
+      display: none;
+      flex-direction: column;
+      z-index: 48;
+      pointer-events: auto;
+      font-size: 13px;
+    }
+    #tray-drawer.visible { display: flex; }
+    #tray-drawer-list { display: flex; flex-direction: column; overflow-y: auto; max-height: 340px; }
+    .tray-row {
+      height: 28px;
+      flex-shrink: 0;
+      padding: 0 6px 0 8px;
+      border-radius: 7px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      cursor: default;
+    }
+    .tray-row:hover { background: var(--sel); color: #fff; }
+    .tray-row-left { display: flex; align-items: center; gap: 8px; overflow: hidden; min-width: 0; }
+    .tray-row-left img { width: 16px; height: 16px; object-fit: contain; flex-shrink: 0; }
+    .tray-row-left .tray-fallback {
+      width: 16px; height: 16px; border-radius: 4px; background: var(--fill-hover); flex-shrink: 0;
+      display: flex; align-items: center; justify-content: center; font-size: 9px; font-weight: 700;
+    }
+    .tray-row-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .tray-row.folded .tray-row-name { opacity: 0.6; }
+    .tray-row-actions { display: flex; gap: 2px; flex-shrink: 0; opacity: 0; }
+    .tray-row:hover .tray-row-actions { opacity: 1; }
+    .tray-mini-btn {
+      width: 22px; height: 20px; border: none; border-radius: 5px; background: transparent; color: inherit;
+      display: flex; align-items: center; justify-content: center; cursor: default;
+    }
+    .tray-mini-btn:hover { background: rgba(255, 255, 255, 0.24); }
+    .tray-empty { color: var(--fg2); padding: 6px 10px 6px 9px; }
+
+    /* ───────────── 通知横幅（右上角，344 宽，从右侧滑入，可叠放） ───────────── */
+    #toast-stack {
+      position: fixed;
+      top: calc(var(--bar-h) + 7px);
+      right: 10px;
+      width: 352px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      z-index: 46;
+      pointer-events: none;
+      padding: 0 0 0 8px; /* 关闭按钮露出左上角 */
+      transition: top 0.3s cubic-bezier(0.2, 1, 0.3, 1);
+    }
+    /* 音量/亮度指示器出来时，横幅往下让开（两个都在右上角） */
+    body.osd-on #toast-stack { top: 120px; }
+    .nb {
+      position: relative;
+      pointer-events: auto;
+      width: 344px;
+      min-height: 64px;
+      padding: 11px 14px 11px 11px;
+      border-radius: 18px;
+      background: var(--nb-bg);
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      cursor: default;
+      user-select: none;
+      touch-action: none;
+      /* macOS 的弹簧（阻尼 0.8、响应 0.42 秒，轻微回弹） */
+      --nb-spring: linear(0, 0.0362, 0.1237, 0.2375, 0.3601, 0.4802, 0.5904, 0.6872, 0.7689, 0.8358, 0.8888, 0.9296, 0.9599, 0.9816, 0.9965, 1.0061, 1.0117, 1.0144, 1.0152, 1.0146, 1.0133, 1.0116, 1.0097, 1.0079, 1.0062, 1.0047, 1.0035, 1.0025, 1.0017, 1.0011, 1.0006, 1.0003, 1.0001, 0.9999, 0.9998, 0.9998, 1);
+      animation: nbIn 0.7s var(--nb-spring);
+      transition: transform 0.42s var(--nb-spring), translate 0.5s var(--nb-spring), opacity 0.3s ease, margin 0.3s ease;
+    }
+    .nb.dragging { transition: none; animation: none; }
+    .nb.leaving { animation: none; transform: translateX(380px); opacity: 0; transition: transform 0.32s cubic-bezier(0.4, 0, 0.2, 1), opacity 0.3s ease, margin 0.3s ease; }
+    .nb.bump { animation: nbBump 0.45s var(--nb-spring); }
+    @keyframes nbIn {
+      from { transform: translateX(380px); }
+      to { transform: translateX(0); }
+    }
+    @keyframes nbBump {
+      0% { transform: scale(0.97); }
+      100% { transform: scale(1); }
+    }
+    .nb-icon, .nc-icon {
+      width: 36px; height: 36px; border-radius: 9px; flex-shrink: 0;
+      display: flex; align-items: center; justify-content: center; color: #fff;
+      box-shadow: inset 0 0 0 0.5px rgba(255, 255, 255, 0.25), 0 1px 3px rgba(0, 0, 0, 0.22);
+    }
+    /* 应用自己的图标：不加底色和描边，图标本身就是圆角方块 */
+    img.nb-icon, img.nc-icon { border-radius: 0; box-shadow: none; object-fit: contain; -webkit-user-drag: none; }
+    /* 发送人头像 + 右下角应用小图标（macOS 通讯类通知） */
+    .nb-icon.ava, .nc-icon.ava { position: relative; box-shadow: none; background: none; }
+    .ava .n-ava { width: 36px; height: 36px; border-radius: 9px; object-fit: cover; }
+    .ava.round .n-ava { border-radius: 50%; }
+    .ava .n-badge { position: absolute; right: -4px; bottom: -4px; width: 17px; height: 17px; object-fit: contain; filter: drop-shadow(0 0.5px 1px rgba(0, 0, 0, 0.35)); }
+    .nb-main, .nc-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; padding-top: 1px; }
+    .nb-top, .nc-top { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+    .nb-app, .nc-app { font-weight: 500; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--fg2); }
+    .nb-time, .nc-time { font-size: 12px; color: var(--fg2); flex-shrink: 0; }
+    .nb-title, .nc-title { font-size: 13px; font-weight: 600; color: var(--fg-strong); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .nb-body, .nc-body {
+      font-size: 13px; color: var(--fg); line-height: 1.32; white-space: pre-line; overflow-wrap: anywhere;
+      display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden;
+    }
+    /* 附带的图片：缩略图放右边、时间下面（macOS 一样） */
+    .nb-thumb, .nc-thumb { position: absolute; right: 14px; top: 31px; width: 40px; height: 40px; border-radius: 7px; object-fit: cover; -webkit-user-drag: none; }
+    .nb.has-thumb, .nc-card.has-thumb { padding-right: 64px; }
+    .has-thumb .nb-top, .has-thumb .nc-top { margin-right: -50px; }
+    .nb-close, .nc-close {
+      position: absolute; top: -6px; left: -6px; width: 20px; height: 20px; border-radius: 50%; border: none;
+      background: var(--panel-bg); color: var(--fg); cursor: default; z-index: 3;
+      box-shadow: var(--panel-edge), var(--panel-ring), 0 2px 6px rgba(0, 0, 0, 0.25);
+      display: flex; align-items: center; justify-content: center;
+      opacity: 0; transform: scale(0.8); transition: opacity 0.15s ease, transform 0.15s ease;
+    }
+    .nb:hover .nb-close, .nc-card:hover .nc-close, .nc-stack:hover > .nc-card .nc-close { opacity: 1; transform: scale(1); }
+    .nb.dragging .nb-close { opacity: 0; }
+
+    /* ───────────── 通知中心（点时钟打开；通知 + 小组件，各自是一张浮在桌面上的玻璃卡） ───────────── */
+    #notif-drawer {
+      position: fixed;
+      top: var(--bar-h);
+      right: 0;
+      width: 372px;
+      max-height: calc(100vh - var(--bar-h));
+      padding: 7px 10px 14px 18px;
+      display: none;
+      flex-direction: column;
+      gap: 10px;
+      z-index: 48;
+      pointer-events: auto;
+      overflow-y: auto;
+      overflow-x: hidden;
+    }
+    #notif-drawer::-webkit-scrollbar { width: 0; }
+    #notif-drawer.visible { display: flex; animation: ncIn 0.42s cubic-bezier(0.2, 1, 0.3, 1); }
+    @keyframes ncIn {
+      from { transform: translateX(380px); opacity: 0.4; }
+      to { transform: translateX(0); opacity: 1; }
+    }
+    .nc-section-head {
+      display: flex; justify-content: space-between; align-items: center;
+      padding: 0 4px; height: 22px; flex-shrink: 0;
+    }
+    .nc-section-head .nc-h { font-size: 13px; font-weight: 700; color: #fff; text-shadow: 0 1px 3px rgba(0, 0, 0, 0.45); }
+    /* 这两行标题直接压在壁纸上，颜色跟壁纸明暗走，不跟主题 */
+    body.wall-bright .nc-section-head .nc-h { color: rgba(0, 0, 0, 0.8); text-shadow: 0 0 3px rgba(255, 255, 255, 0.5); }
+    .nc-pill-btn {
+      height: 22px; padding: 0 10px; border-radius: 11px; border: none; font-size: 11.5px; font-weight: 600;
+      background: var(--card-bg); color: var(--fg); cursor: default;
+      box-shadow: var(--panel-edge), var(--panel-ring);
+      display: flex; align-items: center; gap: 4px;
+    }
+    .nc-pill-btn:hover { filter: brightness(1.15); }
+    body.theme-light .nc-pill-btn:hover { filter: brightness(0.95); }
+    #notif-list { display: flex; flex-direction: column; gap: 8px; flex-shrink: 0; }
+    .nc-stack { position: relative; padding-bottom: 0; flex-shrink: 0; }
+    .nc-stack.stacked { padding-bottom: 14px; }
+    .nc-stack .nc-ghost {
+      position: absolute; left: 10px; right: 10px; height: 20px; border-radius: 0 0 16px 16px;
+      background: var(--nb-bg); box-shadow: var(--panel-edge), var(--panel-ring), 0 4px 10px rgba(0, 0, 0, 0.18);
+    }
+    .nc-stack .nc-ghost.g1 { bottom: 7px; z-index: 1; }
+    .nc-stack .nc-ghost.g2 { bottom: 0; left: 20px; right: 20px; opacity: 0.85; }
+    .nc-card {
+      position: relative; z-index: 2;
+      padding: 11px 14px 11px 11px;
+      border-radius: 18px;
+      background: var(--nb-bg);
+      display: flex; align-items: flex-start; gap: 10px;
+      cursor: default;
+    }
+    .nc-group-head { display: flex; align-items: center; justify-content: space-between; padding: 0 4px; margin-bottom: 6px; }
+    .nc-group-head .nc-h { font-size: 13px; font-weight: 700; color: #fff; text-shadow: 0 1px 3px rgba(0, 0, 0, 0.45); }
+    body.wall-bright .nc-group-head .nc-h { color: rgba(0, 0, 0, 0.8); text-shadow: 0 0 3px rgba(255, 255, 255, 0.5); }
+    .nc-group { display: flex; flex-direction: column; gap: 6px; flex-shrink: 0; }
+    .nc-empty {
+      padding: 14px; border-radius: 18px; text-align: center; color: var(--fg2); font-size: 12.5px;
+      background: var(--card-bg);
+    }
+
+    .nc-widget {
+      border-radius: 22px;
+      background: var(--card-bg);
+      padding: 14px 16px;
+      flex-shrink: 0;
+    }
+    .wg-cal { display: flex; gap: 16px; height: 158px; }
+    .wg-cal-left { width: 112px; display: flex; flex-direction: column; flex-shrink: 0; }
+    .wg-cal-dow { color: var(--red); font-size: 13px; font-weight: 700; letter-spacing: 0.3px; }
+    .wg-cal-day { font-size: 46px; font-weight: 300; line-height: 1; margin-top: 4px; letter-spacing: -1px; color: var(--fg-strong); }
+    .wg-cal-sub { margin-top: auto; font-size: 12px; color: var(--fg2); line-height: 1.4; }
+    .wg-cal-right { flex: 1; display: flex; flex-direction: column; }
+    .wg-cal-month { color: var(--red); font-size: 11px; font-weight: 700; margin-bottom: 4px; }
+    .cal-grid { display: grid; grid-template-columns: repeat(7, 1fr); row-gap: 1px; text-align: center; font-size: 10px; font-weight: 600; }
+    .cal-dow { color: var(--fg2); padding-bottom: 2px; font-size: 9.5px; }
+    .cal-day { height: 18px; line-height: 18px; color: var(--fg); position: relative; font-variant-numeric: tabular-nums; }
+    .cal-day.weekend { color: var(--fg2); }
+    .cal-day.today { color: #fff; }
+    .cal-day.today::before {
+      content: ''; position: absolute; left: 50%; top: 50%; width: 18px; height: 18px; margin: -9px 0 0 -9px;
+      border-radius: 50%; background: var(--red); z-index: -1;
+    }
+    .cal-day.empty { visibility: hidden; }
+    #cal-grid { position: relative; z-index: 0; }
+
+    .wg-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+    .wg-title { display: flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 700; color: var(--fg-strong); }
+    .wg-count { font-size: 22px; font-weight: 600; color: #ff9f0a; line-height: 1; }
+    .wg-todo-list { display: flex; flex-direction: column; }
+    .wg-todo {
+      display: flex; align-items: center; gap: 9px; height: 26px; font-size: 13px;
+      border-bottom: 1px solid var(--sep);
+    }
+    .wg-todo:last-child { border-bottom: none; }
+    .wg-todo span { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .wg-ring {
+      width: 16px; height: 16px; border-radius: 50%; border: 1.5px solid var(--fg3); background: transparent;
+      flex-shrink: 0; cursor: default; padding: 0;
+    }
+    .wg-ring:hover { border-color: #ff9f0a; }
+    .wg-ring.p0 { border-color: rgba(255, 69, 58, 0.8); }
+    .wg-empty { color: var(--fg2); font-size: 12.5px; padding: 4px 0 2px; }
+    .wg-music { display: flex; align-items: center; gap: 12px; }
+    .wg-music .np-art { width: 56px; height: 56px; border-radius: 10px; }
+    .wg-music .np-ctrls { gap: 4px; justify-content: flex-start; margin-left: -6px; padding: 0; }
+
+    /* ───────────── 关于本机 ───────────── */
+    #about-modal {
+      position: fixed;
+      top: 64px;
+      left: 50%;
+      transform: translateX(-50%);
+      width: 284px;
+      border-radius: 16px;
+      padding: 12px 22px 20px;
+      display: none;
+      flex-direction: column;
+      align-items: center;
+      gap: 6px;
+      z-index: 55;
+      pointer-events: auto;
+      text-align: center;
+    }
+    #about-modal.visible { display: flex; animation: aboutIn 0.22s cubic-bezier(0.2, 1, 0.3, 1); }
+    @keyframes aboutIn { from { opacity: 0; transform: translateX(-50%) scale(0.96); } to { opacity: 1; transform: translateX(-50%) scale(1); } }
+    .about-lights { align-self: flex-start; display: flex; gap: 8px; margin: 0 0 6px -10px; }
+    .about-lights span { width: 12px; height: 12px; border-radius: 50%; background: var(--fill-hover); box-shadow: inset 0 0 0 0.5px rgba(0, 0, 0, 0.2); }
+    .about-lights #about-close {
+      width: 12px; height: 12px; border-radius: 50%; flex-shrink: 0;
+      background: #ff5f57; border: none; padding: 0; cursor: default; color: transparent; box-shadow: inset 0 0 0 0.5px rgba(0, 0, 0, 0.2);
+      display: flex; align-items: center; justify-content: center;
+    }
+    .about-lights #about-close:hover { color: rgba(80, 0, 0, 0.75); }
+    .about-hero { margin: 4px 0 6px; color: var(--fg); }
+    #about-name { font-size: 20px; font-weight: 700; color: var(--fg-strong); }
+    #about-ver { font-size: 11.5px; color: var(--fg2); margin-top: -2px; }
+    .about-specs { width: 100%; display: flex; flex-direction: column; gap: 3px; margin-top: 10px; font-size: 11.5px; }
+    .about-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .about-row span:first-child { text-align: right; font-weight: 600; color: var(--fg); }
+    .about-row span:last-child { text-align: left; color: var(--fg2); }
+    .about-more {
+      margin-top: 14px; height: 24px; padding: 0 14px; border-radius: 12px; border: none; font-size: 12.5px;
+      background: var(--fill-hover); color: var(--fg); cursor: default;
+      box-shadow: inset 0 0 0 0.5px var(--sep), 0 1px 1px rgba(0, 0, 0, 0.12);
+    }
+    .about-more:hover { filter: brightness(1.12); }
+    body.theme-light .about-more:hover { filter: brightness(0.95); }
+    .about-legal { font-size: 10px; color: var(--fg3); margin-top: 10px; }
+
+    /* ───────────── 重新启动 / 关机 / 退出登录 确认框（macOS 的系统提示框：图标、粗体问句、倒计时、两个胶囊按钮） ───────────── */
+    #power-dialog {
+      position: fixed;
+      top: 92px;
+      left: calc(50% - 130px);
+      width: 260px;
+      padding: 20px 16px 16px;
+      border-radius: 24px;
+      display: none;
+      flex-direction: column;
+      align-items: center;
+      text-align: center;
+      z-index: 60;
+      pointer-events: auto;
+      font-family: var(--ui);
+    }
+    #power-dialog.visible { display: flex; animation: pdIn 0.2s cubic-bezier(0.2, 1, 0.3, 1); }
+    @keyframes pdIn { from { opacity: 0; transform: scale(0.94); } to { opacity: 1; transform: scale(1); } }
+    .pd-icon { width: 64px; height: 64px; margin-bottom: 12px; display: flex; align-items: center; justify-content: center; }
+    #pd-title { font-size: 13px; font-weight: 700; line-height: 1.35; color: var(--fg); padding: 0 4px; text-wrap: balance; }
+    #pd-msg { font-size: 11px; line-height: 1.4; color: var(--fg); opacity: 0.85; margin-top: 6px; padding: 0 4px; font-variant-numeric: tabular-nums; text-wrap: balance; }
+    .pd-buttons { display: flex; gap: 8px; width: 100%; margin-top: 18px; }
+    .pd-btn {
+      flex: 1; height: 28px; border: none; border-radius: 14px; padding: 0 10px;
+      font-family: var(--ui); font-size: 13px; font-weight: 500; cursor: default;
+      background: var(--pd-btn); color: var(--fg);
+      box-shadow: inset 0 0 0 0.5px var(--sep);
+    }
+    .pd-btn:active { filter: brightness(0.92); }
+    .pd-btn.default { background: var(--sel); color: #fff; box-shadow: none; }
+    .pd-btn.default:active { filter: brightness(0.88); }
+    #power-dialog { --pd-btn: rgba(255, 255, 255, 0.14); }
+    body.theme-light #power-dialog { --pd-btn: rgba(0, 0, 0, 0.07); }
+
+    /* ───────────── 音量 / 亮度 指示器（macOS 27：右上角的玻璃滑块条） ───────────── */
+    #mac-osd-hud {
+      position: fixed;
+      top: calc(var(--bar-h) + 7px);
+      right: 10px;
+      width: 300px;
+      padding: 11px 14px 13px;
+      border-radius: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      pointer-events: none;
+      opacity: 0;
+      transform: translateY(-6px) scale(0.97);
+      transform-origin: top right;
+      transition: opacity 0.22s ease, transform 0.32s cubic-bezier(0.2, 1, 0.3, 1);
+      z-index: 120;
+    }
+    #mac-osd-hud.visible { opacity: 1; transform: translateY(0) scale(1); }
+    #osd-label { font-size: 13px; font-weight: 700; color: var(--fg-strong); display: flex; justify-content: space-between; }
+    #osd-label span:last-child { font-weight: 500; color: var(--fg2); font-variant-numeric: tabular-nums; }
+    .osd-track {
+      position: relative; height: 24px; border-radius: 12px; overflow: hidden;
+      background: var(--fill-hover);
+      box-shadow: inset 0 0 0 0.5px var(--sep);
+    }
+    body.theme-light .osd-track { background: rgba(0, 0, 0, 0.13); }
+    body.theme-light #osd-fill { box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.1), 0 1px 3px rgba(0, 0, 0, 0.16); }
+    #osd-fill {
+      position: absolute; left: 0; top: 0; bottom: 0; min-width: 24px; border-radius: 12px;
+      background: rgba(255, 255, 255, 0.96);
+      transition: width 0.16s ease;
+    }
+    #osd-icon {
+      position: absolute; left: 5px; top: 4px; width: 16px; height: 16px; color: rgba(0, 0, 0, 0.62);
+      display: flex; align-items: center; justify-content: center;
+    }
+    #osd-bars { display: none; }
+
+    /* ───────────── 灵动岛：照 iPhone 灵动岛做（空闲 / 紧凑 / 最小 / 展开 / 提示），贴着屏幕顶边，两侧内凹圆角 ─────────────
+       形状只有一个元素 #island：宽、高、底部圆角都是 CSS 变量，由 island.js 设；过渡曲线是弹簧算出来的 linear()。
+       每种内容是一层 .isl-view，按最终尺寸排好版、绝对定位，形状变化时内容不重排，只做淡入淡出 */
+    #island-anchor {
+      position: fixed;
+      top: 0;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 35;
+      pointer-events: auto;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      --art-rgb: 255, 255, 255;
+    }
+    #island-anchor::before, #island-anchor::after {
+      content: '';
+      position: absolute;
+      top: 0;
+      width: 9px;
+      height: 9px;
+      pointer-events: none;
+    }
+    #island-anchor::before { left: -9px; background: radial-gradient(circle at 0 100%, transparent 8.6px, #000 9.2px); }
+    #island-anchor::after { right: -9px; background: radial-gradient(circle at 100% 100%, transparent 8.6px, #000 9.2px); }
+
+    #island {
+      position: relative;
+      width: var(--iw, 200px);
+      height: var(--ih, var(--bar-h));
+      border-radius: 0 0 var(--ir, 10px) var(--ir, 10px);
+      background: #000;
+      color: #fff;
+      overflow: hidden;
+      cursor: default;
+      font-family: var(--ui);
+      -webkit-font-smoothing: antialiased;
+      contain: layout style;
+      box-shadow: 0 0 0 rgba(0, 0, 0, 0);
+      transition:
+        width var(--isl-dur, 0.4s) var(--isl-ease, ease) var(--isl-geo-delay, 0s),
+        height var(--isl-dur, 0.4s) var(--isl-ease, ease) var(--isl-geo-delay, 0s),
+        border-bottom-left-radius var(--isl-dur, 0.4s) var(--isl-ease, ease) var(--isl-geo-delay, 0s),
+        border-bottom-right-radius var(--isl-dur, 0.4s) var(--isl-ease, ease) var(--isl-geo-delay, 0s),
+        box-shadow 0.4s ease;
+    }
+    /* 比空闲大才有阴影 */
+    #island.big { box-shadow: 0 10px 26px rgba(0, 0, 0, 0.34), 0 2px 6px rgba(0, 0, 0, 0.2); }
+    #island.huge { box-shadow: 0 22px 54px rgba(0, 0, 0, 0.46), 0 4px 14px rgba(0, 0, 0, 0.26); }
+
+    .isl-view {
+      position: absolute;
+      top: 0;
+      left: 50%;
+      transform: translateX(-50%) scale(0.94);
+      transform-origin: 50% 0;
+      opacity: 0;
+      filter: blur(6px);
+      visibility: hidden;
+      pointer-events: none;
+      transition: opacity 0.11s ease, filter 0.11s ease, transform 0.16s ease, visibility 0s linear 0.16s;
+    }
+    .isl-view.on {
+      opacity: 1;
+      filter: none;
+      transform: translateX(-50%) scale(1);
+      visibility: visible;
+      pointer-events: auto;
+      transition:
+        opacity 0.24s ease var(--isl-in-delay, 0.08s),
+        filter 0.3s ease var(--isl-in-delay, 0.08s),
+        transform var(--isl-dur, 0.4s) var(--isl-ease, ease) var(--isl-in-delay, 0.08s),
+        visibility 0s linear 0s;
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .isl-view, .isl-view.on { filter: none !important; transform: translateX(-50%) !important; }
+      .isl-compact, .isl-compact.on { transform: none !important; }
+    }
+
+    /* 紧凑：左右两侧（中间是「刘海」） */
+    .isl-compact {
+      left: 0; right: 0; height: 100%;
+      transform: scale(0.9); transform-origin: 50% 50%;
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 0 10px 0 4px;
+    }
+    .isl-compact.on { transform: none; }
+    #island.has-dot .isl-compact { padding-right: 24px; }
+    .ic-lead, .ic-trail { display: flex; align-items: center; gap: 6px; min-width: 0; height: 100%; }
+    .ic-lead { padding-left: 2px; }
+    .ic-art {
+      width: 18px; height: 18px; border-radius: 6px; object-fit: cover; flex-shrink: 0; display: block;
+      background: linear-gradient(135deg, #fa5c74, #b03aea);
+    }
+    .ic-art.ph { display: grid; place-items: center; color: #fff; }
+    .ic-glyph { display: grid; place-items: center; width: 18px; height: 18px; color: rgba(255, 255, 255, 0.86); }
+    .ic-glyph.orange, .ic-time { color: #ff9f0a; }
+    .ic-time { font-size: 12.5px; font-weight: 600; font-variant-numeric: tabular-nums; letter-spacing: 0.2px; }
+    .ic-time.paused { opacity: 0.6; }
+    .ic-badge {
+      min-width: 18px; height: 16px; padding: 0 5px; border-radius: 8px; background: rgba(255, 255, 255, 0.2);
+      font-size: 11px; font-weight: 700; line-height: 16px; text-align: center; font-variant-numeric: tabular-nums;
+    }
+
+    /* 音频波形：颜色取专辑封面主色；只有在播放、而且这一层看得见的时候才动 */
+    .isl-wave { display: flex; align-items: center; gap: 2px; height: 14px; color: rgb(var(--art-rgb)); flex-shrink: 0; }
+    .isl-wave i { display: block; width: 2.6px; height: 100%; border-radius: 2px; background: currentColor; transform: scaleY(0.26); }
+    #island-anchor.np-playing .isl-view.on .isl-wave i { animation: islWave 0.9s ease-in-out infinite alternate; }
+    #island-anchor.np-playing .isl-view.on .isl-wave i:nth-child(1) { animation-duration: 0.58s; animation-delay: -0.2s; }
+    #island-anchor.np-playing .isl-view.on .isl-wave i:nth-child(2) { animation-duration: 0.83s; animation-delay: -0.5s; }
+    #island-anchor.np-playing .isl-view.on .isl-wave i:nth-child(3) { animation-duration: 0.67s; animation-delay: -0.1s; }
+    #island-anchor.np-playing .isl-view.on .isl-wave i:nth-child(4) { animation-duration: 0.94s; animation-delay: -0.7s; }
+    #island-anchor.np-playing .isl-view.on .isl-wave i:nth-child(5) { animation-duration: 0.72s; animation-delay: -0.35s; }
+    body.top-slid-up #island-anchor:not(.peek) .isl-wave i { animation-play-state: paused !important; }
+    @keyframes islWave { 0% { transform: scaleY(0.22); } 45% { transform: scaleY(0.75); } 70% { transform: scaleY(0.45); } 100% { transform: scaleY(1); } }
+    @media (prefers-reduced-motion: reduce) { .isl-wave i { animation: none !important; transform: scaleY(0.6) !important; } }
+
+    /* 隐私指示点：摄像头绿、麦克风橙（iPhone 一样） */
+    .isl-dot {
+      position: absolute; right: 10px; top: calc(var(--bar-h) / 2 - 3px); width: 6px; height: 6px; border-radius: 50%;
+      background: #ff9f0a; box-shadow: 0 0 6px rgba(255, 159, 10, 0.7);
+      opacity: 0; transform: scale(0.3); transition: opacity 0.2s ease, transform 0.3s ease;
+    }
+    .isl-dot.cam { background: #30d158; box-shadow: 0 0 6px rgba(48, 209, 88, 0.7); }
+    #island.has-dot .isl-dot { opacity: 1; transform: none; transition-delay: 0.12s; }
+
+    /* 最小：第二个活动是一颗分出去的小黑圆 */
+    #island-minimal {
+      position: absolute; top: 1px; left: calc(100% + 12px);
+      width: calc(var(--bar-h) - 2px); height: calc(var(--bar-h) - 2px); border-radius: 50%;
+      background: #000; color: #fff; display: grid; place-items: center; overflow: hidden; cursor: default;
+      opacity: 0; transform: translateX(-30px) scale(0.35); pointer-events: none;
+      transition: transform var(--isl-min-dur, 0.5s) var(--isl-min-ease, ease), opacity 0.18s ease;
+    }
+    #island-minimal.on { opacity: 1; transform: none; pointer-events: auto; }
+    #island-minimal img { width: 100%; height: 100%; object-fit: cover; border-radius: 50%; }
+    #island-minimal .min-badge { font-size: 10.5px; font-weight: 700; font-variant-numeric: tabular-nums; }
+    #island-minimal svg.ring { position: absolute; inset: 2px; width: calc(100% - 4px); height: calc(100% - 4px); transform: rotate(-90deg); }
+
+    /* 提示（AI 通知、下载完成、已拷贝…）：长成一条横幅 */
+    .isl-alert {
+      width: 380px; height: 64px; padding: 0 18px 0 13px;
+      display: flex; align-items: center; gap: 11px; cursor: default;
+    }
+    .ia-icon {
+      width: 40px; height: 40px; border-radius: 11px; flex-shrink: 0; display: grid; place-items: center; color: #fff; overflow: hidden;
+    }
+    .ia-icon img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .ia-icon.thumb { background: #1c1c1e; box-shadow: inset 0 0 0 0.5px rgba(255, 255, 255, 0.18); }
+    .ia-icon.thumb.contain img { object-fit: contain; padding: 4px; }
+    .ia-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+    .ia-title { font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .ia-sub { font-size: 11.5px; color: rgba(255, 255, 255, 0.56); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .ia-acc { flex-shrink: 0; max-width: 92px; font-size: 11px; color: rgba(255, 255, 255, 0.42); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+    /* HUD：音量 / 亮度 / 媒体键，比紧凑态宽一点、矮一点 */
+    .isl-hud {
+      width: 320px; height: calc(var(--bar-h) + 8px); padding: 0 16px 0 13px;
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    }
+    .ih-lead { display: flex; align-items: center; gap: 7px; font-size: 12px; font-weight: 600; flex-shrink: 0; }
+    .ih-lead svg { display: block; }
+    .ih-trail { display: flex; align-items: center; gap: 8px; min-width: 0; }
+    .ih-bar { width: 110px; height: 5px; border-radius: 99px; background: rgba(255, 255, 255, 0.22); overflow: hidden; flex-shrink: 0; }
+    .ih-fill { display: block; height: 100%; width: 50%; border-radius: 99px; background: #fff; transition: width 0.16s ease; }
+    .ih-val { font-size: 11.5px; color: rgba(255, 255, 255, 0.62); font-variant-numeric: tabular-nums; min-width: 30px; text-align: right; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .isl-hud.text .ih-bar { display: none; }
+    .isl-hud.text .ih-val { max-width: 170px; min-width: 0; }
+
+    /* 拖文件进来：长成一块投放区（隔空投送那种） */
+    .isl-drag { width: 400px; height: 108px; padding: 12px 14px 14px; display: flex; }
+    .drag-zone {
+      flex: 1; border-radius: 20px; border: 1.5px dashed rgba(255, 255, 255, 0.28);
+      display: flex; align-items: center; justify-content: center; gap: 13px;
+      background: rgba(255, 255, 255, 0.04);
+    }
+    .drop-orb {
+      width: 42px; height: 42px; border-radius: 50%; display: grid; place-items: center; color: #fff; flex-shrink: 0;
+      background: radial-gradient(circle at 50% 30%, #5ac8fa, #0a84ff 70%);
+      box-shadow: 0 0 0 5px rgba(10, 132, 255, 0.16), 0 0 0 11px rgba(10, 132, 255, 0.07);
+    }
+    .dz-title { font-size: 13px; font-weight: 600; }
+    .dz-sub { font-size: 11.5px; color: rgba(255, 255, 255, 0.5); margin-top: 2px; }
+
+    /* 展开：正在播放 */
+    .isl-music { width: 440px; padding: 18px 22px 14px; display: flex; flex-direction: column; gap: 12px; }
+    .im-top { display: flex; align-items: center; gap: 13px; min-width: 0; }
+    .im-art {
+      width: 60px; height: 60px; border-radius: 14px; flex-shrink: 0; object-fit: cover; display: grid; place-items: center;
+      background: linear-gradient(135deg, #fa5c74, #b03aea); color: #fff; box-shadow: 0 4px 14px rgba(0, 0, 0, 0.5);
+    }
+    img.im-art { display: block; }
+    .im-meta { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+    .im-src { font-size: 10.5px; font-weight: 600; color: rgba(255, 255, 255, 0.4); letter-spacing: 0.2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .im-title { font-size: 15px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .im-artist { font-size: 12.5px; color: rgba(255, 255, 255, 0.56); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .im-top .isl-wave { height: 18px; gap: 2.5px; margin-right: 2px; }
+    .im-top .isl-wave i { width: 3px; }
+    .im-lyric {
+      font-size: 12px; color: rgb(var(--art-rgb)); opacity: 0.92; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+      min-height: 15px; margin-top: -4px; transition: opacity 0.2s ease;
+    }
+    .im-lyric:empty { display: none; }
+    .im-scrub { display: flex; align-items: center; gap: 9px; font-size: 10.5px; color: rgba(255, 255, 255, 0.5); font-variant-numeric: tabular-nums; }
+    .im-scrub[hidden] { display: none; }
+    .im-scrub span { width: 34px; }
+    .im-scrub span:last-child { text-align: right; }
+    .im-track { flex: 1; height: 5px; border-radius: 99px; background: rgba(255, 255, 255, 0.2); overflow: hidden; }
+    .im-fill { height: 100%; width: 100%; border-radius: 99px; background: rgba(255, 255, 255, 0.92); transform-origin: 0 50%; transform: scaleX(0); transition: transform 0.5s linear; }
+    .im-ctrls { position: relative; display: flex; align-items: center; justify-content: center; gap: 30px; height: 38px; }
+    .im-btn {
+      appearance: none; border: none; background: transparent; color: #fff; width: 38px; height: 38px; border-radius: 50%;
+      display: grid; place-items: center; cursor: default; transition: background 0.15s ease, transform 0.15s ease;
+    }
+    .im-btn:hover { background: rgba(255, 255, 255, 0.12); }
+    .im-btn:active { transform: scale(0.88); }
+    .im-btn.big { width: 44px; height: 44px; }
+    .im-side { position: absolute; top: 50%; margin-top: -15px; width: 30px; height: 30px; color: rgba(255, 255, 255, 0.55); }
+    .im-side.l { left: -4px; }
+    .im-side.r { right: -4px; }
+    .im-side:hover { color: #fff; }
+
+    /* 展开：专注计时 */
+    .isl-timer { width: 400px; padding: 16px 24px 18px 20px; display: flex; align-items: center; justify-content: space-between; }
+    .it-btns { display: flex; gap: 10px; }
+    .it-btn {
+      appearance: none; border: none; width: 46px; height: 46px; border-radius: 50%; display: grid; place-items: center; cursor: default;
+      background: rgba(255, 255, 255, 0.18); color: #fff; transition: transform 0.15s ease, filter 0.15s ease;
+    }
+    .it-btn.main { background: rgba(255, 159, 10, 0.28); color: #ff9f0a; }
+    .it-btn:hover { filter: brightness(1.25); }
+    .it-btn:active { transform: scale(0.9); }
+    .it-right { display: flex; flex-direction: column; align-items: flex-end; }
+    .it-label { display: flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; color: #ff9f0a; }
+    .it-label button { appearance: none; border: none; background: transparent; color: rgba(255, 255, 255, 0.45); width: 20px; height: 20px; border-radius: 6px; display: grid; place-items: center; cursor: default; }
+    .it-label button:hover { color: #fff; background: rgba(255, 255, 255, 0.12); }
+    .it-time { font-size: 46px; line-height: 1.02; font-weight: 500; color: #ff9f0a; font-variant-numeric: tabular-nums; letter-spacing: -0.5px; }
+    .it-time.paused { opacity: 0.55; }
+
+    /* 展开：主页（没有活动时点开；也能从别的展开页进来） */
+    .isl-home {
+      width: 660px; height: 300px; padding: 10px 18px 18px;
+      display: flex; flex-direction: column; gap: 12px; font-size: 12.5px;
+    }
+    .island-topbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding-left: 4px; flex-shrink: 0; }
+    .island-tabs { display: flex; gap: 2px; background: rgba(255, 255, 255, 0.08); padding: 2px; border-radius: 9px; }
+    .island-tab {
+      height: 22px; padding: 0 12px; border-radius: 7px; font-size: 12px; line-height: 22px;
+      color: rgba(255, 255, 255, 0.7); cursor: default; transition: background 0.15s ease, color 0.15s ease;
+    }
+    .island-tab:hover { color: #fff; }
+    .island-tab.active { background: rgba(255, 255, 255, 0.2); color: #fff; font-weight: 600; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3); }
+    .isl-btn {
+      appearance: none; border: none; height: 24px; padding: 0 11px; border-radius: 7px; font-size: 12px; font-weight: 500;
+      background: rgba(255, 255, 255, 0.12); color: #fff; cursor: default;
+      display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+    }
+    .isl-btn:hover { background: rgba(255, 255, 255, 0.2); }
+    .isl-btn:active { transform: scale(0.96); }
+    .isl-btn.primary { background: #0a84ff; }
+    .isl-btn.primary:hover { background: #2b95ff; }
+    .isl-btn.icon { width: 28px; padding: 0; }
+    #btn-collapse-island { width: 24px; padding: 0; border-radius: 12px; }
+    .home-grid { display: grid; grid-template-columns: 1.25fr 1fr; gap: 10px; height: 100%; }
+    .home-np { gap: 0; padding: 14px 15px 10px; justify-content: space-between; }
+    .home-np .im-top { gap: 12px; }
+    .home-np .im-art { width: 64px; height: 64px; border-radius: 13px; cursor: default; }
+    .home-np .im-title { font-size: 14px; }
+    .home-np .im-scrub { margin-top: 10px; }
+    .home-np .im-ctrls { height: 40px; }
+    .home-np.empty { justify-content: center; }
+    .home-np.empty .im-scrub, .home-np.empty .im-ctrls, .home-np.empty .isl-wave { display: none; }
+    .home-shelf { padding: 10px; gap: 8px; }
+    .hs-zone {
+      flex: 1; min-height: 0; border-radius: 14px; border: 1.5px dashed rgba(255, 255, 255, 0.22);
+      display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 9px; text-align: center;
+      transition: border-color 0.2s ease, background 0.2s ease;
+    }
+    .hs-zone .drop-orb { width: 38px; height: 38px; }
+    .hs-zone .t { font-size: 12.5px; font-weight: 600; }
+    .hs-zone .s { font-size: 11px; color: rgba(255, 255, 255, 0.45); margin-top: 1px; }
+    #island-anchor.drop-hot .hs-zone { border-color: #0a84ff; background: rgba(10, 132, 255, 0.12); }
+    .hs-files { display: flex; gap: 6px; flex-shrink: 0; min-width: 0; }
+    .hs-files:empty { display: none; }
+    .hs-chip {
+      flex: 1; min-width: 0; height: 26px; padding: 0 8px; border-radius: 8px; background: rgba(255, 255, 255, 0.08);
+      display: flex; align-items: center; gap: 5px; font-size: 11.5px; cursor: default;
+    }
+    .hs-chip:hover { background: rgba(255, 255, 255, 0.15); }
+    .hs-chip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .hs-chip svg { flex-shrink: 0; opacity: 0.7; }
+
+    .tab-panel { display: none; flex: 1; min-height: 0; overflow-y: auto; }
+    .tab-panel.active { display: block; }
+    .bento-grid { display: grid; grid-template-columns: 1.4fr 1fr; gap: 10px; height: 100%; }
+    .bento-grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; height: 100%; }
+    .bento-card {
+      padding: 12px 13px;
+      border-radius: 18px;
+      background: rgba(255, 255, 255, 0.07);
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+      min-height: 0;
+      overflow: hidden;
+    }
+    .bento-card-title {
+      font-size: 12px; font-weight: 700; color: #fff;
+      display: flex; align-items: center; justify-content: space-between;
+    }
+    .bento-card-title .sub { font-size: 11px; font-weight: 500; color: rgba(255, 255, 255, 0.5); }
+    .pomo-media-bar {
+      margin-top: auto; padding-top: 9px; border-top: 1px solid rgba(255, 255, 255, 0.08);
+      display: flex; align-items: center; justify-content: space-between; font-size: 11.5px; color: rgba(255, 255, 255, 0.5);
+    }
+    .todo-input-row { display: flex; gap: 6px; }
+    .glass-input {
+      flex: 1; height: 26px; background: rgba(255, 255, 255, 0.08); border: none; border-radius: 7px;
+      padding: 0 9px; color: #fff; font-size: 12.5px; font-family: inherit; outline: none; user-select: text;
+      box-shadow: inset 0 0 0 0.5px rgba(255, 255, 255, 0.12);
+    }
+    .glass-input::placeholder { color: rgba(255, 255, 255, 0.35); }
+    .glass-input:focus { box-shadow: 0 0 0 3px rgba(10, 132, 255, 0.55); }
+    .todo-list { flex: 1; overflow-y: auto; display: flex; flex-direction: column; }
+    .todo-item {
+      display: flex; align-items: center; gap: 8px; min-height: 27px; padding: 0 2px;
+      font-size: 12.5px; border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+    }
+    .todo-item input[type="checkbox"] {
+      appearance: none; width: 15px; height: 15px; border-radius: 50%; border: 1.5px solid rgba(255, 255, 255, 0.35);
+      margin: 0; flex-shrink: 0; display: grid; place-items: center;
+    }
+    .todo-item input[type="checkbox"]:checked { border-color: #ff9f0a; }
+    .todo-item input[type="checkbox"]:checked::after { content: ''; width: 8px; height: 8px; border-radius: 50%; background: #ff9f0a; }
+    .todo-item.done span { color: rgba(255, 255, 255, 0.4); }
+    .todo-cat { font-size: 9.5px; padding: 0 5px; border-radius: 4px; font-weight: 700; background: rgba(10, 132, 255, 0.24); color: #8cc4ff; line-height: 15px; }
+    .todo-cat.P0 { background: rgba(255, 69, 58, 0.24); color: #ff9a93; }
+    .todo-del {
+      margin-left: auto; width: 18px; height: 18px; border-radius: 50%; border: none; background: transparent;
+      color: rgba(255, 255, 255, 0.4); cursor: default; display: flex; align-items: center; justify-content: center; opacity: 0;
+    }
+    .todo-item:hover .todo-del, .shelf-item:hover .todo-del { opacity: 1; }
+    .todo-del:hover { color: #fff; background: rgba(255, 255, 255, 0.14); }
+    .pomo-time { font-size: 40px; font-weight: 300; font-variant-numeric: tabular-nums; letter-spacing: 0.5px; text-align: center; margin: 6px 0 2px; }
+    .pomo-actions { display: flex; justify-content: center; gap: 6px; }
+    .win-mini-list { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 1px; }
+    .win-mini-item {
+      display: flex; align-items: center; gap: 8px; height: 26px; padding: 0 7px; flex-shrink: 0;
+      border-radius: 7px; cursor: default; font-size: 12px; overflow: hidden;
+    }
+    .win-mini-item:hover { background: #0a84ff; }
+    .win-mini-item span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .win-mini-item img { width: 16px; height: 16px; flex-shrink: 0; object-fit: contain; }
+    #mirror-video { width: 100%; flex: 1; min-height: 0; border-radius: 12px; object-fit: cover; background: rgba(0, 0, 0, 0.45); transform: scaleX(-1); }
+    .shelf-list { display: flex; flex-direction: column; gap: 1px; overflow-y: auto; flex: 1; }
+    .shelf-item {
+      display: flex; align-items: center; justify-content: space-between; gap: 6px; height: 26px; flex-shrink: 0;
+      padding: 0 4px 0 7px; border-radius: 7px; font-size: 12px; cursor: default;
+    }
+    .shelf-item:hover { background: rgba(255, 255, 255, 0.1); }
+    .shelf-item .nm { display: flex; align-items: center; gap: 7px; min-width: 0; }
+    .shelf-item .nm span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .isl-empty { color: rgba(255, 255, 255, 0.4); font-size: 12px; text-align: center; margin: auto 0; line-height: 1.6; }
+    #note-area {
+      width: 100%; height: 100%; resize: none; background: rgba(255, 255, 255, 0.06);
+      border: none; border-radius: 16px; padding: 14px 16px;
+      color: #fff; font-family: inherit; font-size: 13px; line-height: 1.6; outline: none; user-select: text;
+    }
+    #note-area::placeholder { color: rgba(255, 255, 255, 0.35); }
+    .alerts-api { margin-bottom: 10px; font-size: 11.5px; color: rgba(255, 255, 255, 0.45); }
+    .alerts-api code { color: rgba(255, 255, 255, 0.75); font-family: "Cascadia Mono", Consolas, monospace; font-size: 11px; }
+    #alerts-list { display: flex; flex-direction: column; gap: 6px; }
+    #alerts-list .nc-card { background: rgba(255, 255, 255, 0.07); --fg: rgba(255, 255, 255, 0.92); --fg2: rgba(255, 255, 255, 0.5); --fg-strong: #fff; padding: 9px 12px 9px 9px; border-radius: 14px; }
+    #alerts-list .nc-icon { width: 30px; height: 30px; border-radius: 7px; }
+    #alerts-list .nc-empty { background: rgba(255, 255, 255, 0.05); color: rgba(255, 255, 255, 0.45); }
+  </style>
+</head>
+<body class="booting">
+  <div id="hotcorner-tl" title="触发角：调度中心"></div>
+  <div id="top-backdrop"></div>
+
+  <div id="menubar">
+    <div class="mb-left">
+      <div id="mb-apple" class="mb-item" data-menu="apple">
+        <!-- Windows 徽标（单色，跟菜单栏文字同色，和 macOS 苹果标志同样的大小和位置） -->
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+          <rect x="0" y="0" width="7.5" height="7.5" rx="0.6"/>
+          <rect x="8.5" y="0" width="7.5" height="7.5" rx="0.6"/>
+          <rect x="0" y="8.5" width="7.5" height="7.5" rx="0.6"/>
+          <rect x="8.5" y="8.5" width="7.5" height="7.5" rx="0.6"/>
+        </svg>
+      </div>
+      <div id="mb-app" class="mb-item mb-app-name" data-menu="app">访达</div>
+      <div class="mb-item" data-menu="file">文件</div>
+      <div class="mb-item" data-menu="edit">编辑</div>
+      <div class="mb-item" data-menu="view">显示</div>
+      <div class="mb-item" data-menu="window">窗口</div>
+      <div class="mb-item" data-menu="help">帮助</div>
+    </div>
+
+    <div class="mb-right">
+      <div id="mb-tray-strip"></div>
+      <div id="mb-tray-toggle" class="mb-item mb-icon" title="更多菜单栏图标">
+        <svg width="10" height="14" viewBox="0 0 10 14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><polyline points="7.5 2 2.5 7 7.5 12"/></svg>
+      </div>
+      <div id="mb-nowplaying" class="mb-item mb-icon" data-menu="nowplaying" hidden>
+        <svg width="17" height="17" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="10" cy="10" r="8.2"/><path d="M8.2 6.6v6.8l5.4-3.4z" fill="currentColor" stroke="currentColor" stroke-width="1" stroke-linejoin="round"/></svg>
+      </div>
+      <div id="mb-sys" class="mb-item mb-icon" data-menu="sys" hidden></div>
+      <div id="mb-spotlight" class="mb-item mb-icon" title="聚焦搜索">
+        <svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><circle cx="8.4" cy="8.4" r="6.2"/><line x1="13" y1="13" x2="18" y2="18"/></svg>
+      </div>
+      <div id="mb-cc" class="mb-item mb-icon" title="控制中心">
+        <svg width="17" height="15" viewBox="0 0 22 19" fill="none" stroke="currentColor" stroke-width="1.5">
+          <rect x="1" y="1" width="20" height="7" rx="3.5"/><circle cx="17.5" cy="4.5" r="2.1" fill="currentColor" stroke="none"/>
+          <rect x="1" y="11" width="20" height="7" rx="3.5"/><circle cx="4.5" cy="14.5" r="2.1" fill="currentColor" stroke="none"/>
+        </svg>
+      </div>
+      <div id="mb-clock" class="mb-item mb-clock" title="通知中心">--:--</div>
+    </div>
+  </div>
+
+  <!-- 下拉菜单 + 子菜单 -->
+  <div id="mb-dropdown" class="mb-menu mg-menu"></div>
+  <div id="mb-submenu" class="mb-menu mg-menu"></div>
+
+  <!-- 通知横幅 -->
+  <div id="toast-stack"></div>
+
+  <!-- 后台托盘应用抽屉 -->
+  <div id="tray-drawer" class="mg-menu">
+    <div class="mb-head" style="display:flex;justify-content:space-between;padding-left:9px;">
+      <span>菜单栏图标</span><span id="tray-count-badge" style="font-weight:500;">0 个</span>
+    </div>
+    <div id="tray-drawer-list"></div>
+    <div class="mb-sep"></div>
+    <div id="btn-peek-taskbar" class="tray-row" style="height:24px;">
+      <div class="tray-row-left"><span class="tray-row-name">临时显示 Windows 任务栏（6 秒）</span></div>
+    </div>
+  </div>
+
+  <!-- 通知中心 -->
+  <div id="notif-drawer">
+    <div id="notif-head" class="nc-section-head" hidden>
+      <span class="nc-h">通知</span>
+      <button id="notif-clear" class="nc-pill-btn">全部清除</button>
+    </div>
+    <div id="notif-list"></div>
+
+    <div class="nc-widget wg-cal">
+      <div class="wg-cal-left">
+        <div id="cal-today-sub" class="wg-cal-dow">--</div>
+        <div id="cal-big-day" class="wg-cal-day">--</div>
+        <div id="cal-month-title" class="wg-cal-sub">--</div>
+      </div>
+      <div class="wg-cal-right">
+        <div id="cal-month-short" class="wg-cal-month">--</div>
+        <div id="cal-grid" class="cal-grid"></div>
+      </div>
+    </div>
+
+    <div id="wg-music" class="nc-widget" hidden></div>
+
+    <div class="nc-widget">
+      <div class="wg-head">
+        <div class="wg-title"><span id="wg-todo-count" class="wg-count">0</span><span>提醒事项</span></div>
+        <button id="notif-open-island" class="nc-pill-btn" style="box-shadow:none;background:var(--fill-hover);">打开工作台</button>
+      </div>
+      <div id="wg-todo-list" class="wg-todo-list"></div>
+    </div>
+  </div>
+
+  <!-- 关于本机 -->
+  <div id="about-modal" class="mg-glass">
+    <div class="about-lights">
+      <button id="about-close" title="关闭"><svg width="6" height="6" viewBox="0 0 6 6" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"><line x1="0.8" y1="0.8" x2="5.2" y2="5.2"/><line x1="5.2" y1="0.8" x2="0.8" y2="5.2"/></svg></button>
+      <span></span><span></span>
+    </div>
+    <div class="about-hero">
+      <svg width="132" height="104" viewBox="0 0 132 104" fill="none">
+        <defs>
+          <linearGradient id="ab-scr" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#5e8cff"/><stop offset="0.5" stop-color="#b06cff"/><stop offset="1" stop-color="#ff7a59"/></linearGradient>
+          <linearGradient id="ab-body" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#d9dbe0"/><stop offset="1" stop-color="#a9adb6"/></linearGradient>
+        </defs>
+        <rect x="6" y="2" width="120" height="76" rx="6" fill="#1c1c1e"/>
+        <rect x="10" y="6" width="112" height="66" rx="2.5" fill="url(#ab-scr)"/>
+        <rect x="6" y="72" width="120" height="12" rx="0" fill="url(#ab-body)"/>
+        <path d="M6 72h120v6a6 6 0 0 1-6 6H12a6 6 0 0 1-6-6z" fill="url(#ab-body)"/>
+        <path d="M54 84h24l3 14H51z" fill="#b9bcc4"/>
+        <rect x="42" y="97" width="48" height="4" rx="2" fill="#c9ccd3"/>
+      </svg>
+    </div>
+    <div id="about-name">MacGlass Desktop</div>
+    <div id="about-ver">MacGlass</div>
+    <div id="about-specs" class="about-specs"></div>
+    <button id="about-more" class="about-more">更多信息…</button>
+    <div class="about-legal">运行于 Windows · MacGlass 外观层</div>
+  </div>
+
+  <!-- 灵动岛（逻辑在 island.js） -->
+  <div id="island-anchor">
+    <div id="island">
+      <!-- 紧凑：主活动的左右两侧 -->
+      <div id="isl-compact" class="isl-view isl-compact">
+        <span id="ic-lead" class="ic-lead"></span>
+        <span id="ic-trail" class="ic-trail"></span>
+      </div>
+      <span id="isl-dot" class="isl-dot"></span>
+
+      <!-- 提示横幅 -->
+      <div id="isl-alert" class="isl-view isl-alert">
+        <div id="ia-icon" class="ia-icon"></div>
+        <div class="ia-text"><div id="ia-title" class="ia-title"></div><div id="ia-sub" class="ia-sub"></div></div>
+        <div id="ia-acc" class="ia-acc"></div>
+      </div>
+
+      <!-- HUD：音量 / 亮度 / 媒体键 -->
+      <div id="isl-hud" class="isl-view isl-hud">
+        <span class="ih-lead"><span id="ih-icon"></span><span id="ih-label"></span></span>
+        <span class="ih-trail"><span class="ih-bar"><span id="ih-fill" class="ih-fill"></span></span><span id="ih-val" class="ih-val"></span></span>
+      </div>
+
+      <!-- 拖文件进来 -->
+      <div id="isl-drag" class="isl-view isl-drag">
+        <div class="drag-zone">
+          <span id="drag-icon" class="drop-orb"></span>
+          <div><div class="dz-title">松手即可暂存到文件架</div><div id="dz-sub" class="dz-sub"></div></div>
+        </div>
+      </div>
+
+      <!-- 展开：正在播放 -->
+      <div id="isl-music" class="isl-view isl-music">
+        <div class="im-top">
+          <div class="im-art" data-art></div>
+          <div class="im-meta">
+            <div class="im-src" data-np-src></div>
+            <div class="im-title" data-np-title></div>
+            <div class="im-artist" data-np-artist></div>
+          </div>
+          <span class="isl-wave"><i></i><i></i><i></i><i></i><i></i></span>
+        </div>
+        <div class="im-lyric" data-np-lyric></div>
+        <div class="im-scrub" data-np-scrub><span data-np-el>0:00</span><div class="im-track"><div class="im-fill" data-np-fill></div></div><span data-np-rem>-0:00</span></div>
+        <div class="im-ctrls">
+          <button class="im-btn im-side l" data-isl-home title="工作台"></button>
+          <button class="im-btn" data-np-key="prev" title="上一首"></button>
+          <button class="im-btn big" data-np-key="playpause" title="播放 / 暂停"></button>
+          <button class="im-btn" data-np-key="next" title="下一首"></button>
+          <button class="im-btn im-side r" data-isl-close title="收起"></button>
+        </div>
+      </div>
+
+      <!-- 展开：专注计时 -->
+      <div id="isl-timer" class="isl-view isl-timer">
+        <div class="it-btns">
+          <button id="it-toggle" class="it-btn main" title="暂停 / 继续"></button>
+          <button id="it-stop" class="it-btn" title="结束"></button>
+        </div>
+        <div class="it-right">
+          <div class="it-label"><span>专注计时</span><button data-isl-home title="工作台"></button></div>
+          <div id="it-time" class="it-time">25:00</div>
+        </div>
+      </div>
+
+      <!-- 展开：主页 + 工作台 -->
+      <div id="isl-home" class="isl-view isl-home">
+        <div class="island-topbar">
+          <div class="island-tabs">
+            <div class="island-tab active" data-tab="home">首页</div>
+            <div class="island-tab" data-tab="bento">工作台</div>
+            <div class="island-tab" data-tab="tools">暂存与工具</div>
+            <div class="island-tab" data-tab="notes">随笔记</div>
+            <div class="island-tab" data-tab="alerts">提醒</div>
+          </div>
+          <button id="btn-collapse-island" class="isl-btn" title="收起"></button>
+        </div>
+
+        <div id="tab-home" class="tab-panel active">
+          <div class="home-grid">
+            <div id="home-np" class="bento-card home-np">
+              <div class="im-top">
+                <div class="im-art" data-art title="展开正在播放"></div>
+                <div class="im-meta">
+                  <div class="im-src" data-np-src></div>
+                  <div class="im-title" data-np-title></div>
+                  <div class="im-artist" data-np-artist></div>
+                </div>
+                <span class="isl-wave"><i></i><i></i><i></i><i></i><i></i></span>
+              </div>
+              <div class="im-scrub" data-np-scrub><span data-np-el>0:00</span><div class="im-track"><div class="im-fill" data-np-fill></div></div><span data-np-rem>-0:00</span></div>
+              <div class="im-ctrls">
+                <button class="im-btn" data-np-key="prev" title="上一首"></button>
+                <button class="im-btn big" data-np-key="playpause" title="播放 / 暂停"></button>
+                <button class="im-btn" data-np-key="next" title="下一首"></button>
+              </div>
+            </div>
+            <div class="bento-card home-shelf">
+              <div class="hs-zone">
+                <span class="drop-orb" data-drop-orb></span>
+                <div><div class="t">把文件拖到这里暂存</div><div id="hs-count" class="s">暂存架是空的</div></div>
+              </div>
+              <div id="hs-files" class="hs-files"></div>
+            </div>
+          </div>
+        </div>
+
+        <div id="tab-bento" class="tab-panel">
+          <div class="bento-grid">
+            <div class="bento-card">
+              <div class="bento-card-title">
+                <span>待办</span>
+                <span id="todo-count-label" class="sub">0</span>
+              </div>
+              <div class="todo-input-row">
+                <input id="todo-input" class="glass-input" placeholder="新建待办，按回车添加" />
+                <button id="todo-add-btn" class="isl-btn primary icon" title="添加"></button>
+              </div>
+              <div id="todo-list" class="todo-list"></div>
+            </div>
+
+            <div class="bento-card">
+              <div class="bento-card-title">
+                <span>专注计时</span>
+                <span id="pomo-status" class="sub">就绪</span>
+              </div>
+              <div id="pomo-display" class="pomo-time">25:00</div>
+              <div class="pomo-actions">
+                <button id="pomo-toggle" class="isl-btn primary" style="min-width:64px;">开始</button>
+                <button id="pomo-reset" class="isl-btn" style="min-width:56px;">重置</button>
+              </div>
+              <div class="pomo-media-bar">
+                <span>媒体</span>
+                <div style="display:flex;gap:2px;">
+                  <button class="isl-btn icon" data-media="prev" title="上一首"></button>
+                  <button class="isl-btn icon" data-media="playpause" title="播放/暂停"></button>
+                  <button class="isl-btn icon" data-media="next" title="下一首"></button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div id="tab-tools" class="tab-panel">
+          <div class="bento-grid-2">
+            <div class="bento-card">
+              <div class="bento-card-title">
+                <span>文件暂存架</span>
+                <span class="sub">拖入文件 · 点按预览</span>
+              </div>
+              <div id="shelf-list" class="shelf-list"></div>
+            </div>
+            <div class="bento-card">
+              <div class="bento-card-title">
+                <span>当前窗口（<span id="win-count-label">0</span>）</span>
+                <button id="mirror-toggle" class="isl-btn" style="height:22px;font-size:11.5px;">镜子</button>
+              </div>
+              <div id="win-mini-list" class="win-mini-list"></div>
+              <video id="mirror-video" autoplay playsinline muted style="display:none;max-height:100px;"></video>
+            </div>
+          </div>
+        </div>
+
+        <div id="tab-notes" class="tab-panel" style="height:100%;">
+          <textarea id="note-area" placeholder="随手记点什么，自动保存"></textarea>
+        </div>
+
+        <div id="tab-alerts" class="tab-panel">
+          <div class="alerts-api">本地提醒接口：<code>POST http://127.0.0.1:43821/notify/codex</code></div>
+          <div id="alerts-list"></div>
+        </div>
+      </div>
+    </div>
+    <!-- 最小：第二个活动 -->
+    <div id="island-minimal"></div>
+  </div>
+
+  <!-- 重新启动 / 关机 / 退出登录 确认框 -->
+  <div id="power-dialog" class="mg-menu" role="alertdialog" aria-labelledby="pd-title">
+    <div class="pd-icon">
+      <svg width="64" height="52" viewBox="0 0 132 104" fill="none" aria-hidden="true">
+        <defs>
+          <linearGradient id="pd-scr" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#5e8cff"/><stop offset="0.5" stop-color="#b06cff"/><stop offset="1" stop-color="#ff7a59"/></linearGradient>
+          <linearGradient id="pd-body" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#d9dbe0"/><stop offset="1" stop-color="#a9adb6"/></linearGradient>
+        </defs>
+        <rect x="6" y="2" width="120" height="76" rx="6" fill="#1c1c1e"/>
+        <rect x="10" y="6" width="112" height="66" rx="2.5" fill="url(#pd-scr)"/>
+        <path d="M6 72h120v6a6 6 0 0 1-6 6H12a6 6 0 0 1-6-6z" fill="url(#pd-body)"/>
+        <path d="M54 84h24l3 14H51z" fill="#b9bcc4"/>
+        <rect x="42" y="97" width="48" height="4" rx="2" fill="#c9ccd3"/>
+      </svg>
+    </div>
+    <div id="pd-title"></div>
+    <div id="pd-msg"></div>
+    <div class="pd-buttons">
+      <button id="pd-cancel" class="pd-btn">取消</button>
+      <button id="pd-ok" class="pd-btn default"></button>
+    </div>
+  </div>
+
+  <div id="hotcorner-tr" title="触发角：通知中心"></div>
+  <div id="mac-osd-hud" class="mg-glass">
+    <div id="osd-label"><span id="osd-title">声音</span><span id="osd-value"></span></div>
+    <div class="osd-track"><div id="osd-fill"></div><span id="osd-icon"></span></div>
+    <div id="osd-bars"></div>
+  </div>
+  <script src="./island.js"></script>
+  <script src="./menubar.js"></script>
+</body>
+</html>

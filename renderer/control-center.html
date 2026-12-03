@@ -1,0 +1,436 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title></title>
+  <link rel="stylesheet" href="./styles/liquid-glass.css" />
+  <style>
+    /* 控制中心：照 macOS 27 的样子——四列网格、圆角模块、圆形开关、粗滑块。
+       Windows 上透明窗口模糊不到桌面，玻璃感全靠底色 + 细描边 + 顶部高光 + 阴影。 */
+    body {
+      padding: 8px;
+      --cc-panel: rgba(30, 30, 34, 0.86);
+      --cc-panel-hi: rgba(255, 255, 255, 0.075);
+      --cc-panel-line: rgba(255, 255, 255, 0.17);
+      --cc-panel-edge: rgba(0, 0, 0, 0.55);
+      --cc-mod: rgba(255, 255, 255, 0.085);
+      --cc-mod-hover: rgba(255, 255, 255, 0.12);
+      --cc-mod-line: rgba(255, 255, 255, 0.075);
+      --cc-mod-hi: rgba(255, 255, 255, 0.11);
+      --cc-circle: rgba(255, 255, 255, 0.15);
+      --cc-circle-glyph: rgba(255, 255, 255, 0.95);
+      --cc-track: rgba(255, 255, 255, 0.13);
+      --cc-track-line: rgba(255, 255, 255, 0.06);
+      --cc-fill: #f5f5f7;
+      --cc-fill-glyph: rgba(60, 60, 67, 0.82);
+      --cc-track-glyph: rgba(255, 255, 255, 0.78);
+      --cc-label: rgba(255, 255, 255, 0.95);
+      --cc-sub: rgba(235, 235, 245, 0.58);
+      --cc-sep: rgba(255, 255, 255, 0.1);
+    }
+    body.theme-light {
+      --cc-panel: rgba(244, 244, 247, 0.9);
+      --cc-panel-hi: rgba(255, 255, 255, 0.5);
+      --cc-panel-line: rgba(255, 255, 255, 0.85);
+      --cc-panel-edge: rgba(0, 0, 0, 0.16);
+      --cc-mod: rgba(255, 255, 255, 0.62);
+      --cc-mod-hover: rgba(255, 255, 255, 0.8);
+      --cc-mod-line: rgba(0, 0, 0, 0.055);
+      --cc-mod-hi: rgba(255, 255, 255, 0.9);
+      --cc-circle: rgba(0, 0, 0, 0.075);
+      --cc-circle-glyph: rgba(0, 0, 0, 0.78);
+      --cc-track: rgba(0, 0, 0, 0.12);
+      --cc-track-line: rgba(0, 0, 0, 0.05);
+      --cc-fill: #ffffff;
+      --cc-fill-glyph: rgba(60, 60, 67, 0.75);
+      --cc-track-glyph: rgba(0, 0, 0, 0.6);
+      --cc-label: rgba(0, 0, 0, 0.86);
+      --cc-sub: rgba(60, 60, 67, 0.62);
+      --cc-sep: rgba(0, 0, 0, 0.08);
+      --accent-blue: #007aff; /* macOS 浅色模式的系统蓝 */
+    }
+
+    .cc-root {
+      position: relative;
+      width: 100%;
+      max-height: 100%;
+      border-radius: 24px;
+      padding: 12px;
+      overflow: hidden;
+      background:
+        linear-gradient(180deg, var(--cc-panel-hi) 0%, rgba(255, 255, 255, 0) 38%),
+        var(--cc-panel);
+      border: 1px solid var(--cc-panel-line);
+      box-shadow:
+        inset 0 1px 0 rgba(255, 255, 255, 0.16),
+        0 0 0 0.5px var(--cc-panel-edge),
+        0 3px 8px rgba(0, 0, 0, 0.3);
+      transform-origin: 85% 0;
+      transition: height 0.36s var(--smooth);
+    }
+    body.theme-light .cc-root { box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.9), 0 0 0 0.5px var(--cc-panel-edge), 0 3px 8px rgba(0, 0, 0, 0.12); }
+    .cc-root.opening { animation: ccDrop 0.32s var(--spring); }
+    @keyframes ccDrop {
+      from { opacity: 0; transform: translate3d(0, -8px, 0) scale(0.96); }
+      to { opacity: 1; transform: none; }
+    }
+
+    svg.g { width: 100%; height: 100%; display: block; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+
+    /* ---------- 主网格 ---------- */
+    .cc-main { transition: opacity 0.2s var(--smooth), transform 0.32s var(--spring), filter 0.2s; }
+    .cc-root.detail-open .cc-main { opacity: 0; transform: scale(0.94); pointer-events: none; }
+    .cc-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      grid-auto-rows: 60px;
+      gap: 8px;
+    }
+    .mod {
+      position: relative;
+      border-radius: 18px;
+      background: var(--cc-mod);
+      border: 1px solid var(--cc-mod-line);
+      box-shadow: inset 0 1px 0 var(--cc-mod-hi);
+      color: var(--cc-label);
+      transition: background 0.16s var(--smooth), transform 0.22s var(--spring);
+      min-width: 0;
+    }
+    .mod.press:active, .press:active { transform: scale(0.965); }
+    .w2 { grid-column: span 2; }
+    .w4 { grid-column: span 4; }
+    .h2 { grid-row: span 2; }
+
+    .circle {
+      width: 30px;
+      height: 30px;
+      flex-shrink: 0;
+      border-radius: 50%;
+      background: var(--cc-circle);
+      color: var(--cc-circle-glyph);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      transition: background 0.2s var(--smooth), color 0.2s, box-shadow 0.2s;
+    }
+    .circle svg.g { width: 16px; height: 16px; }
+    .on > .circle, .on .circle, .circle.on {
+      background: var(--accent-blue);
+      color: #fff;
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.25), 0 1px 3px rgba(0, 40, 120, 0.3);
+    }
+    .label { font-size: 12px; font-weight: 600; line-height: 1.25; color: var(--cc-label); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .sub { font-size: 10.5px; line-height: 1.3; color: var(--cc-sub); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+    /* 网络模块：Wi-Fi / 蓝牙 / 隔空投送 */
+    .conn { padding: 10px 10px; display: flex; flex-direction: column; justify-content: space-between; }
+    .conn-row { display: flex; align-items: center; gap: 8px; min-width: 0; cursor: pointer; border-radius: 12px; }
+    .conn-row > div:last-child { min-width: 0; }
+    .conn-row:active .circle { transform: scale(0.92); }
+
+    /* 横向药丸：专注模式 */
+    .pill { padding: 0 12px; display: flex; align-items: center; gap: 9px; cursor: pointer; }
+    .pill .circle { width: 32px; height: 32px; }
+    .pill > div:last-child { min-width: 0; }
+
+    /* 1×1 小开关 */
+    .tile {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      padding: 4px 3px;
+      cursor: pointer;
+    }
+    .tile .circle { width: 28px; height: 28px; }
+    .tile .circle svg.g { width: 15px; height: 15px; }
+    .tile .label { font-size: 10.5px; font-weight: 500; max-width: 100%; text-align: center; }
+    .mod.press:hover, .tile:hover, .pill:hover { background: var(--cc-mod-hover); }
+
+    /* ---------- 滑块模块 ---------- */
+    .slider-mod { padding: 8px 11px 10px; display: flex; flex-direction: column; justify-content: space-between; }
+    .slider-head { display: flex; align-items: center; justify-content: space-between; cursor: pointer; font-size: 12px; font-weight: 600; color: var(--cc-label); }
+    .slider-head .hint { font-size: 10.5px; font-weight: 500; color: var(--cc-sub); }
+    .slider {
+      --h: 24px;
+      --t: 0.5;
+      position: relative;
+      height: var(--h);
+      border-radius: 99px;
+      background: var(--cc-track);
+      box-shadow: inset 0 0 0 1px var(--cc-track-line), inset 0 1px 2px rgba(0, 0, 0, 0.12);
+      cursor: default;
+      touch-action: none;
+      outline: none;
+    }
+    .slider .fill {
+      position: absolute;
+      left: 0; top: 0; bottom: 0;
+      width: calc(var(--h) + (100% - var(--h)) * var(--t));
+      border-radius: 99px;
+      background: var(--cc-fill);
+      transition: width 0.18s var(--smooth);
+      pointer-events: none;
+    }
+    body.theme-light .slider .fill { box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.1); }
+    .slider .knob {
+      position: absolute;
+      top: 0;
+      width: var(--h);
+      height: var(--h);
+      left: calc((100% - var(--h)) * var(--t));
+      border-radius: 50%;
+      background: #fff;
+      box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.14), 0 1px 4px rgba(0, 0, 0, 0.3);
+      transition: left 0.18s var(--smooth);
+      pointer-events: none;
+    }
+    .slider.dragging .fill, .slider.dragging .knob { transition: none; }
+    .slider .glyph {
+      position: absolute;
+      left: 0; top: 0;
+      width: var(--h);
+      height: var(--h);
+      padding: 4px;
+      color: var(--cc-fill-glyph);
+      z-index: 2;
+    }
+    .slider .glyph svg.g { stroke-width: 2.2; }
+    .slider.disabled { opacity: 0.45; pointer-events: none; }
+    .slider:focus-visible { box-shadow: 0 0 0 2px rgba(10, 132, 255, 0.6); }
+    #vol-glyph { cursor: pointer; }
+
+    /* ---------- 正在播放 ---------- */
+    .media { padding: 0 8px 0 9px; display: flex; align-items: center; gap: 10px; }
+    .art {
+      width: 42px; height: 42px; flex-shrink: 0;
+      border-radius: 9px;
+      background: linear-gradient(145deg, #fa5a75, #f43f5e 55%, #c026d3);
+      box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.2), 0 2px 6px rgba(0, 0, 0, 0.25);
+      overflow: hidden;
+      display: flex; align-items: center; justify-content: center;
+      color: rgba(255, 255, 255, 0.92);
+    }
+    .art svg.g { width: 20px; height: 20px; }
+    .art img { width: 100%; height: 100%; object-fit: cover; display: none; }
+    .art.has-img img { display: block; }
+    .art.has-img svg { display: none; }
+    .media.idle .art { background: var(--cc-circle); color: var(--cc-sub); box-shadow: none; }
+    .media-text { flex: 1; min-width: 0; }
+    .transport { display: flex; align-items: center; flex-shrink: 0; }
+    .tbtn {
+      appearance: none; border: 0; background: transparent;
+      width: 32px; height: 32px; border-radius: 50%;
+      color: var(--cc-label);
+      display: flex; align-items: center; justify-content: center;
+      cursor: pointer;
+      transition: background 0.15s, transform 0.2s var(--spring);
+    }
+    .tbtn svg.g { width: 18px; height: 18px; stroke: none; fill: currentColor; }
+    .tbtn.big svg.g { width: 21px; height: 21px; }
+    .tbtn:hover { background: var(--cc-mod-hover); }
+    .tbtn:active { transform: scale(0.88); }
+    .media.idle .tbtn { color: var(--cc-sub); }
+
+    /* ---------- 底栏 ---------- */
+    .cc-footer { display: flex; align-items: center; gap: 6px; margin-top: 10px; }
+    .fbtn {
+      appearance: none;
+      height: 28px;
+      padding: 0 11px;
+      border-radius: 99px;
+      border: 1px solid var(--cc-mod-line);
+      background: var(--cc-mod);
+      box-shadow: inset 0 1px 0 var(--cc-mod-hi);
+      color: var(--cc-label);
+      font: 500 11.5px var(--font-ui);
+      display: flex; align-items: center; gap: 5px;
+      cursor: pointer;
+      transition: background 0.15s, transform 0.2s var(--spring);
+    }
+    .fbtn svg.g { width: 13px; height: 13px; }
+    .fbtn.icon { width: 28px; padding: 0; justify-content: center; }
+    .fbtn:hover { background: var(--cc-mod-hover); }
+    .fbtn:active { transform: scale(0.94); }
+    .fbtn.quit { color: #ff6961; }
+    body.theme-light .fbtn.quit { color: #e5362c; }
+    .spacer { flex: 1; }
+
+    /* ---------- 展开的详情（显示器 / 声音） ---------- */
+    .cc-detail {
+      position: absolute;
+      inset: 12px;
+      display: flex;
+      flex-direction: column;
+      opacity: 0;
+      transform: scale(0.9);
+      transform-origin: 50% 30%;
+      pointer-events: none;
+      transition: opacity 0.18s var(--smooth), transform 0.34s var(--spring);
+    }
+    .cc-root.detail-open .cc-detail { opacity: 1; transform: none; pointer-events: auto; }
+    .detail-card { padding: 14px 14px 12px; display: flex; flex-direction: column; gap: 12px; }
+    .detail-title { display: flex; align-items: center; gap: 10px; font-size: 14px; font-weight: 700; color: var(--cc-label); }
+    .detail-title .circle { width: 28px; height: 28px; }
+    .detail-card .slider { --h: 28px; }
+    .detail-card .slider .glyph { padding: 5px; }
+    .sec-title { font-size: 11px; font-weight: 600; color: var(--cc-sub); margin: 2px 2px -4px; }
+    .sep { height: 1px; background: var(--cc-sep); margin: 0 2px; }
+    .seg { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+    .seg-opt { display: flex; flex-direction: column; align-items: center; gap: 6px; cursor: pointer; font-size: 11px; color: var(--cc-label); }
+    .seg-opt .swatch {
+      width: 100%; height: 44px; border-radius: 10px;
+      border: 2px solid transparent;
+      box-shadow: 0 0 0 1px var(--cc-mod-line);
+      transition: border-color 0.15s;
+    }
+    .seg-opt.on .swatch { border-color: var(--accent-blue); }
+    .sw-light { background: linear-gradient(180deg, #f5f5f7 0 26%, #ffffff 26%); }
+    .sw-dark { background: linear-gradient(180deg, #3a3a3e 0 26%, #1c1c1e 26%); }
+    .sw-auto { background: linear-gradient(90deg, #f5f5f7 0 50%, #1c1c1e 50%); }
+    .row-btn {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 7px 4px; border-radius: 8px;
+      font-size: 12.5px; color: var(--cc-label);
+      cursor: pointer;
+    }
+    .row-btn:hover { background: var(--cc-mod-hover); }
+    .row-btn .chev { width: 12px; height: 12px; color: var(--cc-sub); }
+    .switch {
+      width: 32px; height: 19px; border-radius: 99px; flex-shrink: 0;
+      background: var(--cc-track);
+      position: relative;
+      transition: background 0.2s;
+    }
+    .switch::after {
+      content: ''; position: absolute; top: 2px; left: 2px;
+      width: 15px; height: 15px; border-radius: 50%;
+      background: #fff; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
+      transition: transform 0.24s var(--spring);
+    }
+    .switch.on { background: var(--accent-blue); }
+    .switch.on::after { transform: translateX(13px); }
+    .detail-panel { display: none; }
+    .detail-panel.show { display: flex; }
+  </style>
+</head>
+<body>
+  <div id="cc-root" class="cc-root opening">
+    <div class="cc-main">
+      <div class="cc-grid">
+        <!-- 网络：Windows 没给 Wi-Fi/蓝牙开关的接口，点了打开对应的 Windows 设置 -->
+        <div class="mod w2 h2 conn">
+          <div id="row-wifi" class="conn-row" data-open="ms-settings:network-wifi">
+            <div class="circle" data-icon="wifi"></div>
+            <div><div class="label">Wi-Fi</div><div id="wifi-sub" class="sub">网络设置</div></div>
+          </div>
+          <div id="row-bt" class="conn-row" data-open="ms-settings:bluetooth">
+            <div class="circle" data-icon="bluetooth"></div>
+            <div><div class="label">蓝牙</div><div id="bt-sub" class="sub">蓝牙设置</div></div>
+          </div>
+          <div id="row-share" class="conn-row" data-open="ms-settings:crossdevice">
+            <div class="circle" data-icon="airdrop"></div>
+            <div><div class="label">隔空投送</div><div class="sub">附近共享</div></div>
+          </div>
+        </div>
+
+        <div id="btn-focus" class="mod w2 pill press" title="勿扰模式：通知不弹横幅，只进通知中心">
+          <div class="circle" data-icon="moon"></div>
+          <div><div class="label">专注模式</div><div id="focus-sub" class="sub">关闭</div></div>
+        </div>
+
+        <div id="btn-stage" class="mod tile press">
+          <div class="circle" data-icon="stage"></div>
+          <div class="label">台前调度</div>
+        </div>
+        <div id="btn-theme" class="mod tile press">
+          <div class="circle" data-icon="appearance"></div>
+          <div id="theme-label" class="label">深色模式</div>
+        </div>
+
+        <div id="mod-display" class="mod w4 slider-mod">
+          <div class="slider-head" data-detail="display"><span>显示器</span><span id="bright-hint" class="hint"></span></div>
+          <div id="bright-slider" class="slider" tabindex="0" role="slider" aria-label="亮度">
+            <div class="fill"></div><div class="knob"></div>
+            <div class="glyph" data-icon="sun"></div>
+          </div>
+        </div>
+
+        <div id="mod-sound" class="mod w4 slider-mod">
+          <div class="slider-head" data-detail="sound"><span>声音</span><span id="vol-hint" class="hint"></span></div>
+          <div id="vol-slider" class="slider" tabindex="0" role="slider" aria-label="音量">
+            <div class="fill"></div><div class="knob"></div>
+            <div id="vol-glyph" class="glyph" data-icon="speaker" title="静音"></div>
+          </div>
+        </div>
+
+        <div id="mod-media" class="mod w4 media idle">
+          <div id="cc-art" class="art"><img id="cc-album" alt="" /><span data-icon="note" style="width:20px;height:20px"></span></div>
+          <div class="media-text">
+            <div id="cc-media-title" class="label">未在播放</div>
+            <div id="cc-media-artist" class="sub">网易云 / QQ 音乐 / Spotify</div>
+          </div>
+          <div class="transport">
+            <button class="tbtn" data-media="prev" title="上一曲" data-icon="prev"></button>
+            <button id="btn-playpause" class="tbtn big" data-media="playpause" title="播放/暂停" data-icon="play"></button>
+            <button class="tbtn" data-media="next" title="下一曲" data-icon="next"></button>
+          </div>
+        </div>
+
+        <div id="btn-taskbar" class="mod tile press"><div class="circle" data-icon="taskbar"></div><div class="label">隐藏任务栏</div></div>
+        <div id="btn-quicklook" class="mod tile press"><div class="circle" data-icon="eye"></div><div class="label">空格预览</div></div>
+        <div id="btn-autohide" class="mod tile press"><div class="circle" data-icon="dock"></div><div class="label">Dock 避让</div></div>
+        <div id="btn-hotcorners" class="mod tile press"><div class="circle" data-icon="corners"></div><div class="label">触发角</div></div>
+
+        <div id="btn-traffic" class="mod tile press"><div class="circle" data-icon="traffic"></div><div class="label">红黄绿按钮</div></div>
+        <div id="btn-widgets" class="mod tile press"><div class="circle" data-icon="widgets"></div><div class="label">桌面小组件</div></div>
+        <div id="btn-autostart" class="mod tile press"><div class="circle" data-icon="power"></div><div class="label">开机自启</div></div>
+        <div id="btn-screenshot" class="mod tile press"><div class="circle" data-icon="screenshot"></div><div class="label">截屏</div></div>
+      </div>
+
+      <div class="cc-footer">
+        <button id="btn-lock" class="fbtn icon" title="锁定屏幕" data-icon="lock"></button>
+        <button id="btn-spotlight" class="fbtn icon" title="Spotlight" data-icon="search"></button>
+        <div class="spacer"></div>
+        <button id="btn-settings" class="fbtn"><span data-icon="gear" style="width:13px;height:13px"></span>MacGlass 设置…</button>
+        <button id="btn-quit" class="fbtn quit" title="退出 MacGlass 并恢复 Windows 任务栏">退出还原</button>
+      </div>
+    </div>
+
+    <!-- 详情：点模块标题展开，Esc 或点空白处收回 -->
+    <div id="cc-detail" class="cc-detail">
+      <div id="detail-display" class="mod detail-card detail-panel">
+        <div class="detail-title"><div class="circle on" data-icon="sun"></div>显示器</div>
+        <div id="bright-slider-2" class="slider" tabindex="0" role="slider" aria-label="亮度">
+          <div class="fill"></div><div class="knob"></div>
+          <div class="glyph" data-icon="sun"></div>
+        </div>
+        <div id="bright-note" class="sub" style="display:none;margin-top:-6px">这台显示器不支持调节亮度（外接显示器需要 DDC/CI）</div>
+        <div class="sec-title">外观</div>
+        <div class="seg">
+          <div class="seg-opt" data-theme="light"><div class="swatch sw-light"></div>浅色</div>
+          <div class="seg-opt" data-theme="dark"><div class="swatch sw-dark"></div>深色</div>
+          <div class="seg-opt" data-theme="auto"><div class="swatch sw-auto"></div>自动</div>
+        </div>
+        <div class="sep"></div>
+        <div class="row-btn" data-open="ms-settings:nightlight"><span>夜间模式…</span><span class="chev" data-icon="chev"></span></div>
+        <div class="row-btn" data-open="ms-settings:display"><span>显示器设置…</span><span class="chev" data-icon="chev"></span></div>
+      </div>
+
+      <div id="detail-sound" class="mod detail-card detail-panel">
+        <div class="detail-title"><div class="circle on" data-icon="speaker"></div>声音</div>
+        <div id="vol-slider-2" class="slider" tabindex="0" role="slider" aria-label="音量">
+          <div class="fill"></div><div class="knob"></div>
+          <div class="glyph" data-icon="speaker"></div>
+        </div>
+        <div class="sep"></div>
+        <div id="row-mute" class="row-btn"><span>静音</span><div id="mute-switch" class="switch"></div></div>
+        <div class="sep"></div>
+        <div class="row-btn" data-open="ms-settings:sound"><span>声音设置…</span><span class="chev" data-icon="chev"></span></div>
+      </div>
+    </div>
+  </div>
+  <script src="./control-center.js"></script>
+</body>
+</html>

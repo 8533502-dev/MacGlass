@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title></title>
+  <link rel="stylesheet" href="./styles/liquid-glass.css" />
+  <style>
+    /* macOS ⌘Tab 应用切换器：屏幕正中一条圆角玻璃 HUD，一排大图标，选中的垫一块浅色圆角方块，名字写在它下面 */
+    body {
+      --sw-icon: 96px;
+      --sw-bg: rgba(38, 38, 42, 0.84);
+      --sw-sheen: linear-gradient(180deg, rgba(255, 255, 255, 0.09) 0%, rgba(255, 255, 255, 0.02) 45%, rgba(255, 255, 255, 0) 100%);
+      --sw-hair: rgba(255, 255, 255, 0.16);
+      --sw-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.2), inset 0 -1px 0 rgba(255, 255, 255, 0.04);
+      --sw-shadow: 0 14px 40px rgba(0, 0, 0, 0.42), 0 2px 8px rgba(0, 0, 0, 0.26);
+      --sw-sel: rgba(255, 255, 255, 0.17);
+      --sw-sel-ring: inset 0 0 0 1px rgba(255, 255, 255, 0.1);
+      --sw-text: rgba(255, 255, 255, 0.92);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    body.theme-light {
+      --sw-bg: rgba(240, 240, 243, 0.88);
+      --sw-sheen: linear-gradient(180deg, rgba(255, 255, 255, 0.7) 0%, rgba(255, 255, 255, 0.2) 45%, rgba(255, 255, 255, 0) 100%);
+      --sw-hair: rgba(0, 0, 0, 0.1);
+      --sw-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.95);
+      --sw-shadow: 0 14px 40px rgba(0, 0, 0, 0.2), 0 2px 8px rgba(0, 0, 0, 0.1);
+      --sw-sel: rgba(0, 0, 0, 0.1);
+      --sw-sel-ring: inset 0 0 0 1px rgba(0, 0, 0, 0.04);
+      --sw-text: rgba(0, 0, 0, 0.82);
+    }
+    .sw-hud {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: calc(var(--sw-icon) * 0.12) calc(var(--sw-icon) * 0.12) 0;
+      border-radius: calc(var(--sw-icon) * 0.3);
+      background: var(--sw-sheen), var(--sw-bg);
+      border: 1px solid var(--sw-hair);
+      box-shadow: var(--sw-highlight), var(--sw-shadow);
+      max-width: 100%;
+      animation: swIn 0.14s ease-out both;
+    }
+    @keyframes swIn {
+      from { opacity: 0; transform: scale(0.97); }
+      to { opacity: 1; transform: scale(1); }
+    }
+    #sw-list {
+      display: flex;
+      align-items: center;
+      gap: calc(var(--sw-icon) * 0.04);
+    }
+    .sw-item {
+      width: calc(var(--sw-icon) * 1.2);
+      height: calc(var(--sw-icon) * 1.2);
+      border-radius: calc(var(--sw-icon) * 0.24);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      position: relative;
+      cursor: default;
+    }
+    .sw-item.selected { background: var(--sw-sel); box-shadow: var(--sw-sel-ring); }
+    .sw-icon {
+      width: var(--sw-icon);
+      height: var(--sw-icon);
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .sw-icon > img {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      pointer-events: none;
+      filter: drop-shadow(0 calc(var(--sw-icon) * 0.025) calc(var(--sw-icon) * 0.05) rgba(0, 0, 0, 0.3));
+    }
+    /* Windows 的 exe 小图标：垫 macOS 式圆角方块（占 82%，和 macOS 图标的留白一致） */
+    .sw-icon.plate::before,
+    .sw-icon.letter::before {
+      content: '';
+      position: absolute;
+      inset: 9%;
+      border-radius: 22.5%;
+      background: linear-gradient(180deg, #ffffff 0%, #ececf0 100%);
+      box-shadow: inset 0 0 0 0.5px rgba(0, 0, 0, 0.1), 0 calc(var(--sw-icon) * 0.03) calc(var(--sw-icon) * 0.07) rgba(0, 0, 0, 0.3);
+    }
+    .sw-icon.plate > img { position: relative; width: 50%; height: 50%; filter: none; }
+    .sw-icon.letter::before { background: linear-gradient(180deg, #a1a1aa 0%, #74747c 100%); }
+    .sw-icon.letter span {
+      position: relative;
+      font-size: calc(var(--sw-icon) * 0.3);
+      font-weight: 600;
+      color: #fff;
+    }
+    .sw-label-row {
+      position: relative;
+      width: 100%;
+      height: calc(var(--sw-icon) * 0.12 + 22px);
+    }
+    #sw-name {
+      position: absolute;
+      top: 3px;
+      transform: translateX(-50%);
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--sw-text);
+      white-space: nowrap;
+      max-width: 260px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      pointer-events: none;
+    }
+    .sw-empty {
+      padding: 14px 26px 0;
+      font-size: 13px;
+      color: var(--sw-text);
+      opacity: 0.7;
+    }
+  </style>
+</head>
+<body>
+  <div class="sw-hud" id="sw-hud">
+    <div id="sw-list"></div>
+    <div class="sw-label-row"><div id="sw-name"></div></div>
+  </div>
+  <script src="./switcher.js"></script>
+</body>
+</html>

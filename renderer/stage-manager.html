@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title></title>
+  <link rel="stylesheet" href="./styles/liquid-glass.css" />
+  <style>
+    /* macOS 台前调度：左侧一列斜着摆的窗口缩略图，按 App 叠在一起，左下角压着 App 图标，没有卡片底板 */
+    body {
+      padding: 14px 0 14px 14px;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      pointer-events: none;
+      --ph-bg: #2a2a2d;
+      --ph-bar: #3a3a3e;
+      --ph-line: rgba(255, 255, 255, 0.1);
+    }
+    body.theme-light {
+      --ph-bg: #f7f7f9;
+      --ph-bar: #e9e9ed;
+      --ph-line: rgba(0, 0, 0, 0.07);
+    }
+    #stage-list {
+      display: flex;
+      flex-direction: column;
+      gap: 26px;
+      pointer-events: none;
+      perspective: 700px;
+      perspective-origin: 0% 50%;
+    }
+    .stage-card {
+      pointer-events: auto;
+      position: relative;
+      width: 164px;
+      height: 106px;
+      cursor: default;
+      transform-style: preserve-3d;
+      transform: rotateY(20deg) scale(0.94);
+      transform-origin: 0% 50%;
+      transition: transform 0.32s var(--spring), filter 0.2s ease;
+    }
+    .stage-card.enter { animation: stageIn 0.42s var(--smooth) both; }
+    .stage-card:hover { transform: rotateY(9deg) scale(1.02) translateX(4px); }
+    .stage-card:active { transform: rotateY(9deg) scale(0.98) translateX(4px); transition-duration: 0.1s; }
+    @keyframes stageIn {
+      from { opacity: 0; translate: -60px 0; }
+      to { opacity: 1; translate: 0 0; }
+    }
+    .stage-layer {
+      position: absolute;
+      inset: 0;
+      border-radius: 9px;
+      overflow: hidden;
+      background: var(--ph-bg);
+      box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.35), inset 0 0 0 0.5px rgba(255, 255, 255, 0.12), 0 8px 20px rgba(0, 0, 0, 0.35), 0 2px 5px rgba(0, 0, 0, 0.2);
+    }
+    .stage-layer.back1 { transform: translate3d(9px, -7px, -14px) scale(0.96); filter: brightness(0.82); }
+    .stage-layer.back2 { transform: translate3d(17px, -13px, -28px) scale(0.92); filter: brightness(0.68); }
+    .stage-thumb {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      object-position: top center;
+      display: block;
+    }
+    /* 没有截图时：画一个空白窗口 */
+    .stage-ph { width: 100%; height: 100%; display: flex; flex-direction: column; }
+    .stage-ph-bar { height: 14px; background: var(--ph-bar); display: flex; align-items: center; gap: 3px; padding-left: 6px; flex-shrink: 0; }
+    .stage-ph-bar i { width: 5px; height: 5px; border-radius: 50%; display: block; }
+    .stage-ph-body { flex: 1; display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; }
+    .stage-ph-body b { height: 5px; border-radius: 3px; background: var(--ph-line); display: block; }
+    .stage-icon {
+      position: absolute;
+      left: -8px;
+      bottom: -12px;
+      width: 34px;
+      height: 34px;
+      object-fit: contain;
+      filter: drop-shadow(0 2px 4px rgba(0, 0, 0, 0.35));
+      transform: translateZ(6px);
+    }
+  </style>
+</head>
+<body>
+  <div id="stage-list"></div>
+  <script src="./stage-manager.js"></script>
+</body>
+</html>
