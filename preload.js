@@ -83,6 +83,9 @@ contextBridge.exposeInMainWorld('macShell', {
   genieDone: (id) => ipcRenderer.send('genie-done', id),
   genieReady: (id) => ipcRenderer.send('genie-ready', id),
   onGenieClear: (cb) => ipcRenderer.on('genie-clear', () => cb()),
+  onSpaceSlide: (cb) => ipcRenderer.on('space-slide', (_, m) => cb(m)),
+  spaceSlideShown: () => ipcRenderer.send('space-slide-shown'),
+  spaceSlideDone: () => ipcRenderer.send('space-slide-done'),
   onGenieStart: (cb) => ipcRenderer.on('genie-start', (_, m) => cb(m)),
   // Dock 和神奇效果的配合
   reportDockMetrics: (m) => ipcRenderer.send('dock-metrics', m),

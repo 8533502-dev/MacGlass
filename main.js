@@ -1734,8 +1734,103 @@ function syncDesktopMouse() {
   else win32.stopDesktopMouse();
 }
 
+// ---------- 妙控鼠标 / 触控板左右轻扫：在铺满屏幕的窗口之间整屏滑动切换（和 macOS 在全屏应用之间切换一样） ----------
+// 顺序按窗口第一次铺满屏幕的先后排（和 macOS 新的全屏空间加在最右边一样）；到头了往那边拽一下再弹回来
+const spaceOrder = new Map();
+let spaceSeq = 0;
+let spaceBusy = false;
+let spaceShownResolve = null;
+let spaceDoneResolve = null;
+function spaceParkRect(w) {
+  const d = screen.getPrimaryDisplay();
+  const b = w.getBounds();
+  return { x: d.bounds.x, y: d.bounds.y + d.bounds.height + 6000, width: b.width, height: b.height };
+}
+function createSpaceSlideWindow() {
+  const d = screen.getPrimaryDisplay();
+  const win = new BrowserWindow({
+    x: d.bounds.x, y: d.bounds.y + d.bounds.height + 6000, width: d.bounds.width, height: d.bounds.height,
+    frame: false, titleBarStyle: 'hidden', transparent: false, backgroundColor: '#000000', roundedCorners: false, thickFrame: false,
+    resizable: false, movable: false, focusable: false, skipTaskbar: true, alwaysOnTop: true, show: false, hasShadow: false,
+    webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, backgroundThrottling: false },
+  });
+  win.setAlwaysOnTop(true, 'screen-saver', 5);
+  win.setIgnoreMouseEvents(true);
+  win.loadFile(path.join(__dirname, 'renderer', 'space-slide.html'));
+  // 一直「显示」着停在屏幕外：用的时候只挪位置，不用现开窗口
+  win.webContents.once('did-finish-load', () => { try { win.showInactive(); } catch { } });
+  windows.spaceSlide = win;
+  return win;
+}
+ipcMain.on('space-slide-shown', () => { if (spaceShownResolve) spaceShownResolve(); });
+ipcMain.on('space-slide-done', () => { if (spaceDoneResolve) spaceDoneResolve(); });
+
+// 远程排查：global.__mgSpace(dx) 模拟一次轻扫（光标所在的屏）
+global.__mgSpace = (dx) => { const p = screen.getCursorScreenPoint(); const q = screen.dipToScreenPoint(p); return spaceSwipe({ dx, x: q.x, y: q.y, ms: 0 }); };
+async function spaceSwipe(msg) {
+  const s = store.getState().settings || {};
+  if (s.swipeSpaces === false || spaceBusy || overlayActive || isQuitting) return;
+  const win = windows.spaceSlide;
+  if (!win || win.isDestroyed() || win.webContents.isLoading()) return;
+  spaceBusy = true;
+  try {
+    const dipPt = screen.screenToDipPoint({ x: Number(msg.x) || 0, y: Number(msg.y) || 0 });
+    const disp = screen.getDisplayNearestPoint(dipPt);
+    const pb = screen.dipToScreenRect(null, disp.bounds);
+    const all = (mcWindowCache || []).filter((w) => w && w.hwnd && !w.isMinimized);
+    const rects = all.length ? await win32.windowRects(all.map((w) => w.hwnd)).catch(() => []) : [];
+    const rectMap = new Map();
+    (Array.isArray(rects) ? rects : []).forEach((r) => { if (r && r.ok && r.rect) rectMap.set(String(r.hwnd), r.rect); });
+    // 这块屏上铺满的窗口：最大化的，或者整块屏那么大（真全屏）
+    const full = all.filter((w) => {
+      const r = rectMap.get(String(w.hwnd));
+      if (!r) return false;
+      const cx = (r.left + r.right) / 2, cy = (r.top + r.bottom) / 2;
+      if (cx < pb.x || cx >= pb.x + pb.width || cy < pb.y || cy >= pb.y + pb.height) return false;
+      return w.isMaximized || (r.right - r.left >= pb.width - 4 && r.bottom - r.top >= pb.height - 4);
+    });
+    for (const w of full) if (!spaceOrder.has(String(w.hwnd))) spaceOrder.set(String(w.hwnd), ++spaceSeq);
+    full.sort((a, b) => spaceOrder.get(String(a.hwnd)) - spaceOrder.get(String(b.hwnd)));
+    const fg = String((lastSysInfoCache && lastSysInfoCache.foregroundHwnd) || '');
+    const dir = Number(msg.dx) > 0 ? 1 : -1;
+    const idx = full.findIndex((w) => String(w.hwnd) === fg);
+    diag.log('space-swipe', { dx: msg.dx, ms: msg.ms, n: full.length, idx, dir });
+    if (idx < 0) {
+      // 现在不在铺满的窗口上（普通桌面）：往右轻扫进第一个铺满的窗口，不播过场
+      if (dir > 0 && full[0]) await win32.focusWindow(full[0].hwnd);
+      return;
+    }
+    const target = full[idx + dir] || null;
+    const ids = [fg, target && target.hwnd].filter(Boolean);
+    const caps = await win32.captureMany(ids, Math.round(pb.width)).catch(() => []);
+    const urlOf = (h) => {
+      const c = (Array.isArray(caps) ? caps : []).find((x) => x && x.ok && String(x.hwnd) === String(h));
+      return c && c.path ? `${require('url').pathToFileURL(c.path).href}?t=${Date.now()}` : '';
+    };
+    const fromUrl = urlOf(fg);
+    if (!fromUrl) { if (target) await win32.focusWindow(target.hwnd); return; }
+    const shown = new Promise((r) => { spaceShownResolve = r; setTimeout(r, 500); });
+    const done = new Promise((r) => { spaceDoneResolve = r; setTimeout(r, 1300); });
+    win.webContents.send('space-slide', { from: fromUrl, to: target ? urlOf(target.hwnd) : '', dir });
+    await shown;
+    spaceShownResolve = null;
+    // 第一帧画好了再挪上来盖住屏幕，然后在下面把目标窗口切到前台
+    win.setBounds({ x: disp.bounds.x, y: disp.bounds.y, width: disp.bounds.width, height: disp.bounds.height });
+    win.moveTop();
+    if (target) win32.focusWindow(target.hwnd).catch(() => { });
+    await done;
+    spaceDoneResolve = null;
+  } catch (e) {
+    diag.log('space-swipe-error', String(e && e.message));
+  } finally {
+    try { if (win && !win.isDestroyed()) win.setBounds(spaceParkRect(win)); } catch { }
+    spaceBusy = false;
+  }
+}
+
 function onDesktopMouseEvent(msg) {
   const s = store && store.getState().settings;
+  if (msg && msg.event === 'hswipe') { spaceSwipe(msg); return; }
   if (msg && msg.event === 'min-click') {
     // 窗口标题栏上的「—」：钩子已经把这次点击接过来了，这里一定要把窗口最小化（有神奇效果就带效果）
     const hwnd = String(msg.hwnd || '');
@@ -3710,6 +3805,7 @@ app.whenReady().then(async () => {
   setTimeout(() => { if (!isQuitting) startMenubarTrayHost(); }, 2500);
   setTimeout(() => tidyDesktopIcons(true), 4000);
   setTimeout(() => { try { watchDesktopFolders(); } catch { } }, 5000);
+  setTimeout(() => { try { if (!windows.spaceSlide || windows.spaceSlide.isDestroyed()) createSpaceSlideWindow(); } catch { } }, 6000);
 
   // Silent cloud update check 6 seconds after startup (if configured)
   setTimeout(async () => {

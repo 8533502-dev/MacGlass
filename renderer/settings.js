@@ -330,6 +330,7 @@ function renderState() {
   popDockScale.querySelector('.pop-text').textContent = nearestOption(DOCKSCALE_OPTIONS, Number(s.dockScale) || 1).label;
   popDeskIcons.querySelector('.pop-text').textContent = s.macDesktopIcons === false ? '左上角' : '右上角';
   document.getElementById('sw-reducemotion').classList.toggle('on', s.reduceMotion === true);
+  document.getElementById('sw-swipe').classList.toggle('on', s.swipeSpaces !== false);
   document.getElementById('sw-island').classList.toggle('on', s.islandEnabled !== false);
   document.getElementById('sw-islpeek').classList.toggle('on', s.islandSongPeek !== false);
   document.getElementById('sw-islwheel').classList.toggle('on', s.islandWheel !== false);
@@ -376,6 +377,7 @@ bindSwitch('sw-autostart', 'autoStart');
 bindSwitch('sw-highprio', 'highPriority', { defaultOn: true });
 bindSwitch('sw-autohide', 'dockAutoHide');
 bindSwitch('sw-reducemotion', 'reduceMotion');
+bindSwitch('sw-swipe', 'swipeSpaces', { defaultOn: true });
 bindSwitch('sw-island', 'islandEnabled', { defaultOn: true });
 bindSwitch('sw-islpeek', 'islandSongPeek', { defaultOn: true });
 bindSwitch('sw-islwheel', 'islandWheel', { defaultOn: true });

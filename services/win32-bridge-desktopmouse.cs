@@ -322,12 +322,43 @@ namespace MacGlassBridge
                 catch { return false; }
             }
 
+            // ── 妙控鼠标 / 触控板左右轻扫（和 macOS 在全屏应用之间滑动一样）──
+            // 一阵连续的滚动（间隔 < 160ms 算同一阵）里：水平累计够 360、用时不到 0.5 秒、上下动得少、而且是平滑滚动（不是一格 120 的侧倾滚轮）
+            // → 马上发一次 hswipe（不等惯性滚完），这一阵剩下的不再算
+            static readonly object swLock = new object();
+            static int swX, swY, swN; static long swStart, swLast; static bool swFired, swFine;
+            static void OnWheel(int msg, MSLL m)
+            {
+                int d = (short)((m.mouseData >> 16) & 0xFFFF);
+                long now = Environment.TickCount;
+                string fire = null;
+                lock (swLock)
+                {
+                    if (swN == 0 || now - swLast > 160) { swX = 0; swY = 0; swN = 0; swStart = now; swFired = false; swFine = false; }
+                    swN++; swLast = now;
+                    if (msg == 0x020E) swX += d; else swY += d;
+                    if (d % 120 != 0) swFine = true;
+                    if (!swFired && swFine && swN >= 3 && Math.Abs(swX) >= 360 && now - swStart <= 500 && Math.Abs(swY) * 2 < Math.Abs(swX))
+                    {
+                        swFired = true;
+                        fire = "{\"event\":\"hswipe\",\"dx\":" + swX + ",\"dy\":" + swY + ",\"n\":" + swN + ",\"ms\":" + (now - swStart) + ",\"x\":" + m.pt.X + ",\"y\":" + m.pt.Y + "}";
+                    }
+                }
+                if (fire != null) ThreadPool.QueueUserWorkItem((_) => Emit(fire));
+            }
+
             static IntPtr Proc(int code, IntPtr wParam, IntPtr lParam)
             {
                 if (code < 0) return CallNextHookEx(hook, code, wParam, lParam);
                 try
                 {
                     int msg = wParam.ToInt32();
+                    if (msg == 0x020E /* WM_MOUSEHWHEEL */ || msg == 0x020A /* WM_MOUSEWHEEL */)
+                    {
+                        // 只记账，不拦：滚动照样交给应用
+                        try { OnWheel(msg, (MSLL)Marshal.PtrToStructure(lParam, typeof(MSLL))); } catch { }
+                        return CallNextHookEx(hook, code, wParam, lParam);
+                    }
                     if (msg != WM_LBUTTONDOWN && msg != WM_LBUTTONUP && msg != WM_RBUTTONDOWN && msg != WM_RBUTTONUP)
                         return CallNextHookEx(hook, code, wParam, lParam);
                     var m = (MSLL)Marshal.PtrToStructure(lParam, typeof(MSLL));
