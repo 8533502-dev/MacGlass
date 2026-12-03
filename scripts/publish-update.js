@@ -258,6 +258,9 @@ async function main() {
     sha256,
     size: zip.length,
   };
+  // 测试通道的清单能签就签（没有私钥也照样发：自己配的更新地址不强制签名）
+  const sig = signManifest(manifest, { optional: true });
+  if (sig) manifest.signature = sig;
 
   const outDir = path.join(ROOT, 'dist-updates');
   fs.mkdirSync(outDir, { recursive: true });
@@ -303,4 +306,26 @@ async function main() {
 }
 
 if (require.main === module) main().catch((e) => die(e && e.message ? e.message : String(e)));
-module.exports = { makeZip, collect, PACK, ROOT };
+// 更新清单签名：Ed25519 私钥放在 Mac 钥匙串（服务名 macglass-update-signing，内容是 PEM 的 base64），
+// 或环境变量 MACGLASS_SIGNING_KEY（同样是 PEM 的 base64）。公钥写在 services/updater-service.js 里
+function signingKey() {
+  let b64 = process.env.MACGLASS_SIGNING_KEY || '';
+  if (!b64 && process.platform === 'darwin') {
+    try { b64 = execFileSync('security', ['find-generic-password', '-s', 'macglass-update-signing', '-w'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim(); } catch { }
+  }
+  if (!b64) return null;
+  return crypto.createPrivateKey(Buffer.from(b64, 'base64').toString('utf8'));
+}
+function signManifest(manifest, { optional = false } = {}) {
+  const key = signingKey();
+  if (!key) {
+    if (optional) return '';
+    throw new Error('找不到更新签名私钥（钥匙串 macglass-update-signing 或环境变量 MACGLASS_SIGNING_KEY）');
+  }
+  const { signedPayload, verifyManifestSignature } = require('../services/updater-service');
+  const signature = crypto.sign(null, Buffer.from(signedPayload(manifest)), key).toString('base64');
+  if (!verifyManifestSignature({ ...manifest, signature })) throw new Error('签名和软件里的公钥对不上（私钥换过？）');
+  return signature;
+}
+
+module.exports = { makeZip, collect, PACK, ROOT, signManifest };

@@ -2112,10 +2112,21 @@ function wireBannerGestures(toast) {
   }, { passive: false });
 }
 
+// 提醒来源（/notify/<来源> 里的名字）显示成产品名
+function prettyAlertSource(src) {
+  const s = String(src || '').trim();
+  if (!s) return '通知';
+  const k = s.toLowerCase();
+  if (/^claude(-code)?$/.test(k)) return 'Claude Code';
+  if (k === 'codex') return 'Codex';
+  if (k === 'cursor') return 'Cursor';
+  if (k === 'inbox') return '提醒事项';
+  return s;
+}
 // MacGlass 自己的提示（副屏的 AI 提醒、出错提示）
 function pushTopRightToast(alert) {
   if (!alert || typeof alert.progress === 'number') return;
-  showBanner({ ...alert, title: alert.title || '新提醒', source: alert.source || '通知' }, {
+  showBanner({ ...alert, title: alert.title || '新提醒', source: prettyAlertSource(alert.source) }, {
     life: alert.action ? 9000 : 5000,
     onClick: alert.action === 'open-update' ? () => window.macShell.openSettings('update') : null,
   });

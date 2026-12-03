@@ -10,7 +10,41 @@ const { spawn } = require('child_process');
 const APP_ROOT = path.resolve(__dirname, '..');
 const PKG_PATH = path.join(APP_ROOT, 'package.json');
 // 默认从 GitHub Releases 取（https）；设置里可以改成自己的服务器
-const DEFAULT_MANIFEST_URL = 'https://github.com/8533502-dev/MacGlass/releases/latest/download/manifest.json';
+const REPO = '8533502-dev/MacGlass';
+const GH_LATEST = `https://github.com/${REPO}/releases/latest/download/`;
+const DEFAULT_MANIFEST_URL = `${GH_LATEST}manifest.json`;
+
+// 国内直连 GitHub 只有十几 KB/s，所以同时问几个国内能用的镜像，谁先给出有效的清单就用谁。
+// 镜像是第三方的：从镜像拿到的清单必须带开发者的签名（Ed25519，私钥只在开发者电脑上），
+// 清单里又有更新包的 SHA-256，所以镜像改不了要装的东西。GitHub 本身是 https 直连，没签名也接受（丢了私钥还能发版）。
+const UPDATE_PUBLIC_KEY = 'MCowBQYDK2VwAyEAG7oVGvrWM2c9hj4olVyfX5xgJbdll130Ae0HPSYrBqQ=';
+const JSD = [`https://gcore.jsdelivr.net/gh/${REPO}@updates/`, `https://testingcf.jsdelivr.net/gh/${REPO}@updates/`];
+const GH_PROXIES = ['https://ghfast.top/', 'https://gh-proxy.com/'];
+const MANIFEST_SOURCES = [
+  { name: 'GitHub', url: DEFAULT_MANIFEST_URL, trusted: true },
+  ...JSD.map((b, i) => ({ name: `jsDelivr${i + 1}`, url: `${b}manifest.json` })),
+  ...GH_PROXIES.map((p) => ({ name: new URL(p).host, url: p + DEFAULT_MANIFEST_URL })),
+];
+
+function signedPayload(m) {
+  return `MacGlass update\n${m.version}\n${String(m.sha256 || '').toLowerCase()}\n${m.size}`;
+}
+function verifyManifestSignature(m) {
+  if (!m || !m.signature) return false;
+  try {
+    const key = crypto.createPublicKey({ key: Buffer.from(UPDATE_PUBLIC_KEY, 'base64'), format: 'der', type: 'spki' });
+    return crypto.verify(null, Buffer.from(signedPayload(m)), key, Buffer.from(String(m.signature), 'base64'));
+  } catch {
+    return false;
+  }
+}
+// 同一个更新包能从哪些地方下载（清单里的 sha256 保证内容一样）
+function downloadCandidates(m, primaryUrl) {
+  const name = `macglass-${m.version}.zip`;
+  const gh = `https://github.com/${REPO}/releases/download/v${m.version}/${name}`;
+  const list = [primaryUrl, gh, GH_PROXIES[0] + gh, ...JSD.map((b) => b + name), ...GH_PROXIES.slice(1).map((p) => p + gh)];
+  return [...new Set(list.filter(Boolean))];
+}
 
 function getCurrentVersion() {
   try {
@@ -31,7 +65,7 @@ function compareSemver(a, b) {
   return 0;
 }
 
-function requestUrl(urlStr, headers = {}, maxRedirects = 5) {
+function requestUrl(urlStr, headers = {}, maxRedirects = 5, track = null) {
   return new Promise((resolve, reject) => {
     let parsed;
     try {
@@ -57,11 +91,12 @@ function requestUrl(urlStr, headers = {}, maxRedirects = 5) {
           if (parsed.protocol === 'https:' && next.protocol !== 'https:') return reject(new Error('更新地址被重定向到了不安全的 http 链接，已拒绝'));
           // 跳到别的网站时不带上自己的口令
           const h = next.host === parsed.host ? headers : Object.fromEntries(Object.entries(headers).filter(([k]) => k.toLowerCase() !== 'authorization'));
-          return resolve(requestUrl(next.toString(), h, maxRedirects - 1));
+          return resolve(requestUrl(next.toString(), h, maxRedirects - 1, track));
         }
         resolve(res);
       }
     );
+    if (track) track.add(req);
     req.on('error', (err) => reject(err));
     req.on('timeout', () => {
       req.destroy(new Error('连接云服务器超时（15秒）'));
@@ -69,91 +104,160 @@ function requestUrl(urlStr, headers = {}, maxRedirects = 5) {
   });
 }
 
+// 取一份清单（带超时）。返回 { manifest } 或抛错
+async function fetchManifest(url, headers, track) {
+  const res = await requestUrl(`${url}${url.includes('?') ? '&' : '?'}t=${Date.now()}`, { 'Cache-Control': 'no-cache', ...headers }, 5, track);
+  if (res.statusCode !== 200) {
+    res.resume();
+    throw new Error(`更新服务器返回 HTTP ${res.statusCode}`);
+  }
+  const chunks = [];
+  let n = 0;
+  for await (const chunk of res) {
+    n += chunk.length;
+    if (n > 256 * 1024) { res.destroy(); throw new Error('manifest.json 太大'); }
+    chunks.push(chunk);
+  }
+  const manifest = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  if (!manifest || !manifest.version || !manifest.downloadUrl) throw new Error('manifest.json 缺少 version 或 downloadUrl 字段');
+  return manifest;
+}
+
+function friendlyError(err) {
+  const msg = err && err.message ? err.message : '';
+  return /ENOTFOUND|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EAI_AGAIN|超时|socket hang up/.test(msg) ? '连不上更新服务器，检查一下网络' : msg || '检查更新失败';
+}
+
+function result(manifest, primaryUrl, source) {
+  const currentVersion = getCurrentVersion();
+  const downloadUrl = new URL(manifest.downloadUrl, primaryUrl).toString();
+  return {
+    ok: true,
+    currentVersion,
+    hasUpdate: compareSemver(manifest.version, currentVersion) > 0,
+    manifest: { ...manifest, downloadUrl, downloadUrls: downloadCandidates(manifest, downloadUrl) },
+    source,
+    checkedAt: new Date().toISOString(),
+  };
+}
+
 async function checkForUpdates(manifestUrl = DEFAULT_MANIFEST_URL, token = '') {
   const cleanUrl = String(manifestUrl || DEFAULT_MANIFEST_URL).trim();
   const headers = {};
-  if (token && token.trim()) {
-    headers.Authorization = `Bearer ${token.trim()}`;
-  }
-  try {
-    // 加时间戳，避开中间代理/缓存拿到旧的 manifest
-    const res = await requestUrl(`${cleanUrl}${cleanUrl.includes('?') ? '&' : '?'}t=${Date.now()}`, { 'Cache-Control': 'no-cache', ...headers });
-    if (res.statusCode !== 200) {
-      res.resume();
-      return { ok: false, error: `更新服务器返回 HTTP ${res.statusCode}` };
+  if (token && token.trim()) headers.Authorization = `Bearer ${token.trim()}`;
+
+  // 自己配的更新服务器：只问它（带签名就验）
+  if (cleanUrl !== DEFAULT_MANIFEST_URL) {
+    try {
+      const m = await fetchManifest(cleanUrl, headers);
+      if (m.signature && !verifyManifestSignature(m)) return { ok: false, error: '更新清单的签名不对，已拒绝' };
+      const r = result(m, cleanUrl, 'custom');
+      r.manifest.downloadUrls = [r.manifest.downloadUrl];
+      return r;
+    } catch (err) {
+      return { ok: false, error: friendlyError(err) };
     }
+  }
+
+  // 默认：GitHub 和几个镜像一起问。第一份有效的到了以后再等 1.5 秒，取版本号最高的那份
+  const track = new Set();
+  const valid = [];
+  const errors = [];
+  await new Promise((resolve) => {
+    let pending = MANIFEST_SOURCES.length;
+    let graceTimer = null;
+    const finish = () => { clearTimeout(graceTimer); clearTimeout(hardTimer); resolve(); };
+    const hardTimer = setTimeout(finish, 20000);
+    for (const src of MANIFEST_SOURCES) {
+      fetchManifest(src.url, {}, track)
+        .then((m) => {
+          if (!verifyManifestSignature(m) && !(src.trusted && !m.signature)) throw new Error(`${src.name} 的更新清单签名不对`);
+          valid.push({ m, src });
+          if (!graceTimer) graceTimer = setTimeout(finish, 1500);
+        })
+        .catch((err) => errors.push(err))
+        .finally(() => { if (--pending === 0) finish(); });
+    }
+  });
+  for (const req of track) { try { req.destroy(); } catch { } }
+  if (!valid.length) return { ok: false, error: friendlyError(errors[0]) };
+  valid.sort((a, b) => compareSemver(b.m.version, a.m.version) || (a.src.trusted ? -1 : 0));
+  const best = valid[0];
+  return result(best.m, best.src.url, best.src.name);
+}
+
+// 从一个地址把更新包整个下到内存（几百 KB 到几 MB），边下边算 SHA-256
+function downloadOne(url, headers, track, onBytes) {
+  return requestUrl(url, headers, 5, track).then((res) => new Promise((resolve, reject) => {
+    if (res.statusCode !== 200) { res.resume(); return reject(new Error(`下载更新包失败：HTTP ${res.statusCode}`)); }
+    const hash = crypto.createHash('sha256');
     const chunks = [];
-    for await (const chunk of res) chunks.push(chunk);
-    const body = Buffer.concat(chunks).toString('utf8');
-    const manifest = JSON.parse(body);
-    if (!manifest || !manifest.version || !manifest.downloadUrl) {
-      return { ok: false, error: 'manifest.json 缺少 version 或 downloadUrl 字段' };
-    }
-    const currentVersion = getCurrentVersion();
-    const hasUpdate = compareSemver(manifest.version, currentVersion) > 0;
-    // Resolve relative downloadUrl against manifestUrl
-    const resolvedDownloadUrl = new URL(manifest.downloadUrl, cleanUrl).toString();
-    return {
-      ok: true,
-      currentVersion,
-      hasUpdate,
-      manifest: {
-        ...manifest,
-        downloadUrl: resolvedDownloadUrl,
-      },
-      checkedAt: new Date().toISOString(),
-    };
-  } catch (err) {
-    const msg = err && err.message ? err.message : '';
-    return { ok: false, error: /ENOTFOUND|ECONNREFUSED|ECONNRESET|ETIMEDOUT|超时/.test(msg) ? '连不上更新服务器，检查一下网络' : msg || '检查更新失败' };
-  }
+    let received = 0;
+    res.on('data', (chunk) => {
+      received += chunk.length;
+      if (received > 200 * 1024 * 1024) { res.destroy(new Error('更新包太大')); return; }
+      hash.update(chunk);
+      chunks.push(chunk);
+      onBytes(received);
+    });
+    res.on('error', reject);
+    res.on('aborted', () => reject(new Error('下载中断')));
+    res.on('end', () => resolve({ data: Buffer.concat(chunks), digest: hash.digest('hex').toLowerCase() }));
+  }));
 }
 
 async function downloadUpdatePackage(manifest, token = '', onProgress = null) {
+  // 必须带校验值：没有就不装
+  const want = String(manifest.sha256 || '').trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(want)) throw new Error('更新清单里没有 SHA-256 校验值，不安装');
   const tmpDir = path.join(os.tmpdir(), 'mac-glass-update');
   fs.mkdirSync(tmpDir, { recursive: true });
   const zipPath = path.join(tmpDir, `macglass-${manifest.version}.zip`);
 
   const headers = {};
-  if (token && token.trim()) {
-    headers.Authorization = `Bearer ${token.trim()}`;
-  }
+  if (token && token.trim()) headers.Authorization = `Bearer ${token.trim()}`;
+  const urls = Array.isArray(manifest.downloadUrls) && manifest.downloadUrls.length ? manifest.downloadUrls : [manifest.downloadUrl];
+  const totalBytes = Number(manifest.size) || 0;
 
-  const res = await requestUrl(manifest.downloadUrl, headers);
-  if (res.statusCode !== 200) {
-    res.resume();
-    throw new Error(`下载更新包失败：HTTP ${res.statusCode}`);
-  }
-
-  const totalBytes = parseInt(res.headers['content-length'] || '0', 10) || 0;
-  let received = 0;
-  const hash = crypto.createHash('sha256');
-  const out = fs.createWriteStream(zipPath);
-
-  await new Promise((resolve, reject) => {
-    res.on('data', (chunk) => {
-      received += chunk.length;
-      hash.update(chunk);
-      if (onProgress) {
-        const pct = totalBytes > 0 ? Math.min(99, Math.round((received / totalBytes) * 100)) : 50;
-        onProgress({ stage: 'downloading', percent: pct, received, totalBytes });
-      }
+  // 几个地址错开 1.5 秒依次开始，谁先下完、校验对就用谁，其余的停掉
+  const track = new Set();
+  let best = 0;
+  let lastPct = -1;
+  const onBytes = (n) => {
+    if (n <= best) return;
+    best = n;
+    const pct = totalBytes > 0 ? Math.min(99, Math.round((n / totalBytes) * 100)) : 50;
+    if (onProgress && pct !== lastPct) { lastPct = pct; onProgress({ stage: 'downloading', percent: pct, received: n, totalBytes }); }
+  };
+  let won = null;
+  const errors = [];
+  const timers = [];
+  await new Promise((resolve) => {
+    let pending = urls.length;
+    urls.forEach((url, i) => {
+      timers.push(setTimeout(() => {
+        if (won) { if (--pending === 0) resolve(); return; }
+        // 只给自己的服务器带口令
+        const h = i === 0 ? headers : {};
+        downloadOne(url, h, track, onBytes)
+          .then((r) => {
+            if (r.digest !== want) throw new Error('更新包 SHA-256 校验失败，文件可能已损坏');
+            if (!won) { won = { ...r, url }; resolve(); }
+          })
+          .catch((err) => errors.push(err))
+          .finally(() => { if (--pending === 0) resolve(); });
+      }, i * 1500));
     });
-    res.on('error', reject);
-    out.on('error', reject);
-    out.on('finish', resolve);
-    res.pipe(out);
   });
-
-  const digest = hash.digest('hex').toLowerCase();
-  // 必须带校验值：没有就不装
-  if (!manifest.sha256 || String(manifest.sha256).trim().toLowerCase() !== digest) {
-    try { fs.unlinkSync(zipPath); } catch {}
-    throw new Error('更新包 SHA-256 校验失败，文件可能已损坏');
+  timers.forEach(clearTimeout);
+  for (const req of track) { try { req.destroy(); } catch { } }
+  if (!won) {
+    const e = errors.find((x) => /SHA-256/.test(x.message)) || errors[0];
+    throw new Error(e ? friendlyError(e) : '下载更新包失败');
   }
-
-  if (onProgress) onProgress({ stage: 'verified', percent: 100, received, totalBytes });
-  return { zipPath, sha256: digest };
+  fs.writeFileSync(zipPath, won.data);
+  if (onProgress) onProgress({ stage: 'verified', percent: 100, received: won.data.length, totalBytes });
+  return { zipPath, sha256: won.digest, from: won.url };
 }
 
 // ---------- 安装更新：MacGlass 自己解压、覆盖文件（不再依赖后台 PowerShell，杀毒软件拦不到，也不会因为旧进程没退干净而白跑） ----------
@@ -330,5 +434,8 @@ module.exports = {
   launchElevatedCopy,
   cleanupOldFiles,
   readZip,
+  verifyManifestSignature,
+  signedPayload,
   DEFAULT_MANIFEST_URL,
+  MANIFEST_SOURCES,
 };

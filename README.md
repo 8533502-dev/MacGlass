@@ -9,6 +9,7 @@
 液态玻璃菜单栏 · 程序坞 · 神奇效果 · 灵动岛 · 通知中心 · 启动台 · 调度中心 · 聚焦搜索 · 控制中心 · 桌面小组件
 
 [![下载](https://img.shields.io/badge/下载-MacGlass--Setup.exe-0a84ff?style=for-the-badge&logo=windows)](https://github.com/8533502-dev/MacGlass/releases/latest/download/MacGlass-Setup.exe)
+[![国内下载](https://img.shields.io/badge/国内加速下载-MacGlass--Setup.exe-ff9f0a?style=for-the-badge&logo=windows)](https://ghfast.top/https://github.com/8533502-dev/MacGlass/releases/latest/download/MacGlass-Setup.exe)
 [![版本](https://img.shields.io/github/v/release/8533502-dev/MacGlass?style=for-the-badge&label=最新版本&color=34c759)](https://github.com/8533502-dev/MacGlass/releases/latest)
 ![系统](https://img.shields.io/badge/Windows-10%20%7C%2011-555?style=for-the-badge)
 [![许可证](https://img.shields.io/badge/许可证-GPL--3.0-orange?style=for-the-badge)](LICENSE)
@@ -25,9 +26,16 @@ MacGlass 不是一套主题皮肤：它接管了 Windows 的整个桌面外壳�
 
 ## 下载安装
 
-1. 下载 **[MacGlass-Setup.exe](https://github.com/8533502-dev/MacGlass/releases/latest/download/MacGlass-Setup.exe)**，双击安装（Windows 10 / 11，64 位）。
+1. 下载安装包，双击安装（Windows 10 / 11）：
+
+   | | 64 位（绝大多数电脑） | 32 位 |
+   |---|---|---|
+   | GitHub | [MacGlass-Setup.exe](https://github.com/8533502-dev/MacGlass/releases/latest/download/MacGlass-Setup.exe) | [MacGlass-Setup-32bit.exe](https://github.com/8533502-dev/MacGlass/releases/latest/download/MacGlass-Setup-32bit.exe) |
+   | 国内加速 | [MacGlass-Setup.exe](https://ghfast.top/https://github.com/8533502-dev/MacGlass/releases/latest/download/MacGlass-Setup.exe) | [MacGlass-Setup-32bit.exe](https://ghfast.top/https://github.com/8533502-dev/MacGlass/releases/latest/download/MacGlass-Setup-32bit.exe) |
+
+   不知道是几位：设置 → 系统 → 系统信息 →「系统类型」。国内加速链接由第三方（ghfast.top）提供，打不开时用 GitHub 链接；每个安装包的 SHA-256 写在 [发布页](https://github.com/8533502-dev/MacGlass/releases/latest) 上，可以核对。
 2. 装好后自动启动：任务栏收起，Mac 的菜单栏和程序坞出现。
-3. 以后在 **菜单栏 → 设置 → 软件更新** 里检查更新、一键安装，不用重新下载安装包。
+3. 以后在 **菜单栏 → 设置 → 软件更新** 里检查更新、一键安装，不用重新下载安装包。国内网络不用开代理，会自动走镜像。
 
 > Windows SmartScreen 可能提示「已保护你的电脑」：点「更多信息 → 仍要运行」。安装包没有购买代码签名证书，所以会有这个提示。
 >
@@ -107,7 +115,8 @@ MacGlass 不是一套主题皮肤：它接管了 Windows 的整个桌面外壳�
 - 最大化只收起所在那块屏的菜单栏。
 
 ### 更新与隐私
-- 软件内一键更新：新版本从本仓库的 GitHub Releases 下载（https），装之前核对 SHA-256，校验不过不装。
+- 软件内一键更新：同时向 GitHub Releases 和几个国内能用的镜像（jsDelivr、ghfast、gh-proxy）要更新清单，哪个先到用哪个，所以国内不开代理也能更新。
+- 镜像是第三方的，所以更新清单带作者的数字签名（Ed25519，公钥写在 `services/updater-service.js` 里），镜像拿来的清单签名不对就不用；清单里写着更新包的 SHA-256，下载完核对不上就不装。
 - 不收集任何数据：公开版没有任何上传功能，诊断记录只留在本机的 `%APPDATA%\mac-glass-shell\diag-live.log`；通知内容只在本机显示，不写进日志。
 - 天气小组件从 Open-Meteo 取天气（只发城市经纬度）。
 
@@ -122,7 +131,7 @@ MacGlass 不是一套主题皮肤：它接管了 Windows 的整个桌面外壳�
 | 不卡 | 系统信息由常驻的 C# 进程推送，不轮询 PowerShell；透明悬浮窗关闭了遮挡计算和后台节流 |
 | 测得出来 | 用 5ms 一帧的连拍逐帧比对，量出菜单栏、程序坞、托盘菜单的每一帧，「闪一下」这种问题靠数据确认消失 |
 
-整体结构：Electron 45 负责界面（`renderer/`），主进程 `main.js` 负责调度，`services/win32-bridge*.cs` 编译成一个小的 C# 助手，负责托盘、钩子、窗口和桌面图标这些 Win32 操作。
+整体结构：Electron 45（32 位版用 Electron 43，它是最后一个出 32 位 Windows 版的大版本）负责界面（`renderer/`），主进程 `main.js` 负责调度，`services/win32-bridge*.cs` 编译成一个小的 C# 助手，负责托盘、钩子、窗口和桌面图标这些 Win32 操作。
 
 ## 从源码运行
 

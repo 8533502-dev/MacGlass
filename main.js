@@ -118,6 +118,8 @@ function moveDockTo(disp) {
       if (!d.isDestroyed()) setBoundsIfChanged(d, dockBoundsOn(dockDisplay()), 'hop');
       dockPtrLast = '';
     } catch { }
+    // 程序坞常驻时，留出来的底部跟着换到新屏
+    setTimeout(() => { applyDockWorkAreas().catch(() => { }); }, 400);
     setTimeout(() => {
       dockHopBusy = false;
       if (!d.isDestroyed()) d.webContents.send('dock-hop', 'in');
@@ -251,7 +253,8 @@ async function applyTaskbarAndWorkArea() {
   const s = store.getState().settings || {};
   const sf = getPrimaryScale();
   // When dockAutoHide is OFF, reserve 76 logical px at bottom so maximized windows never overlap Dock!
-  const bottomReserve = s.dockAutoHide === false ? Math.ceil(56 * (s.dockScale || 1) * 1.38) + 2 : 0;
+  // 程序坞常驻时底部留的位置由 applyDockWorkAreas 登记成应用栏（直接设工作区会被资源管理器改回去）
+  const bottomReserve = 0;
   win32.setStoredAutoHideOrig(typeof s.taskbarAutoHideOrig === 'number' ? s.taskbarAutoHideOrig : -1);
   win32.setReserveTop(s.maximizeCoversMenubar === false);
   await win32.setTaskbarVisible(!s.hideWindowsTaskbar, sf, bottomReserve);
@@ -266,6 +269,38 @@ async function applyTaskbarAndWorkArea() {
   setTimeout(() => pinTopAndDockToEdges(), 180);
   // 资源管理器收到工作区变化会重设桌面图标的排列范围，等它弄完再把范围改回菜单栏下面
   setTimeout(() => tidyDesktopIcons(true), 1500);
+  // 守护进程（主屏顶部应用栏）起来以后再登记程序坞那条
+  setTimeout(() => { applyDockWorkAreas().catch(() => { }); }, 1200);
+}
+
+function dockReserveDip(s) {
+  return Math.ceil(56 * (s.dockScale || 1) * 1.38) + 2;
+}
+// 程序坞「不自动隐藏」时，最大化窗口要停在程序坞上面：程序坞在哪块屏，就在哪块屏底部登记一条应用栏；
+// 菜单栏设成「一直占着」时，副屏顶部也登记一条（主屏顶部由守护进程登记）。
+// 不能直接设工作区：资源管理器会在 0.1 秒内按已登记的应用栏改回去。只在设置变化、程序坞换屏、显示器变化时调用
+async function applyDockWorkAreas(restore = false) {
+  if (!store) return;
+  const s = store.getState().settings || {};
+  const on = s.hideWindowsTaskbar && !restore;
+  const primary = screen.getPrimaryDisplay();
+  const dockId = dockDisplay().id;
+  const bars = [];
+  if (on) {
+    for (const d of screen.getAllDisplays()) {
+      const sf = d.scaleFactor || 1;
+      const b = d.bounds;
+      let p = { x: b.x + Math.round(b.width / 2), y: b.y + Math.round(b.height / 2) };
+      if (typeof screen.dipToScreenPoint === 'function') p = screen.dipToScreenPoint(p);
+      if (d.id !== primary.id && s.maximizeCoversMenubar === false) bars.push({ edge: 'top', x: p.x, y: p.y, px: Math.round(MENUBAR_H * sf) });
+      if (s.dockAutoHide === false && d.id === dockId) bars.push({ edge: 'bottom', x: p.x, y: p.y, px: Math.round(dockReserveDip(s) * sf) });
+    }
+  }
+  try {
+    const r = await win32.setEdgeBars(bars);
+    if (r && !r.same) diag.log('edge-bars', bars);
+  } catch { }
+  setTimeout(() => pinTopAndDockToEdges(), 300);
 }
 
 // 资源管理器有时会把任务栏占的那一条（底部 48）又加回工作区：最大化的窗口底下就会露出一条壁纸。
@@ -1857,7 +1892,7 @@ function startLocalNotifyServer() {
             body: data.project || data.message || '',
           });
           if (windows.top && !windows.top.isDestroyed()) {
-            windows.top.webContents.send('island-alert', alert);
+            sendIslandAlert(alert);
           }
           broadcast('state-update', store.getState());
           res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -2027,7 +2062,7 @@ function registerIpc() {
     const res = await win32.setVolume(pct);
     if (windows.top && !windows.top.isDestroyed()) {
       windows.top.webContents.send('osd-hud', { kind: 'volume', value: res.volume ?? pct, muted: false });
-      windows.top.webContents.send('island-alert', {
+      sendIslandAlert({
         source: '音量',
         title: `系统音量 ${res.volume ?? pct}%`,
         body: '',
@@ -2040,7 +2075,7 @@ function registerIpc() {
     const res = await win32.toggleMute();
     if (windows.top && !windows.top.isDestroyed()) {
       windows.top.webContents.send('osd-hud', { kind: 'volume', value: res.volume ?? 0, muted: Boolean(res.muted) });
-      windows.top.webContents.send('island-alert', {
+      sendIslandAlert({
         source: '音量',
         title: res.muted ? '已静音 🔇' : `音量 ${res.volume}%`,
         body: '',
@@ -2054,7 +2089,7 @@ function registerIpc() {
     const res = await win32.setBrightness(pct);
     if (windows.top && !windows.top.isDestroyed()) {
       windows.top.webContents.send('osd-hud', { kind: 'brightness', value: pct, muted: false });
-      windows.top.webContents.send('island-alert', {
+      sendIslandAlert({
         source: '亮度',
         title: `屏幕亮度 ${pct}%`,
         body: '',
@@ -2250,7 +2285,7 @@ function registerIpc() {
       mute: { source: '音量', title: '静音切换 🔇' },
     };
     if (hudMap[action] && windows.top && !windows.top.isDestroyed()) {
-      windows.top.webContents.send('island-alert', { ...hudMap[action], body: 'HUD' });
+      sendIslandAlert({ ...hudMap[action], body: 'HUD' });
     }
     return res;
   });
@@ -2268,6 +2303,12 @@ function registerIpc() {
   // 渲染进程的诊断事件（Dock 重画原因等）；设置里「发送诊断信息」
   ipcMain.on('diag-log', (_, type, data) => diag.log(String(type).slice(0, 40), data));
   ipcMain.handle('diag-enabled', () => diag.enabled());
+  // 调试用：把程序坞挪到第 n 块屏（按 x 坐标从左到右），返回各屏工作区
+  ipcMain.handle('debug-dock-display', async (_e, n) => {
+    const all = screen.getAllDisplays().sort((a, b) => a.bounds.x - b.bounds.x);
+    if (typeof n === 'number' && all[n] && all[n].id !== dockDisplay().id) moveDockTo(all[n]);
+    return { dock: dockDisplay().id, displays: all.map((d) => ({ id: d.id, bounds: d.bounds, workArea: d.workArea, scale: d.scaleFactor })) };
+  });
   ipcMain.handle('send-diagnostics', () => diag.send({ ...diagCtx(), captureStrips }, { icons: true, screens: true }));
   ipcMain.handle('system-power', (_, action) => runSystemPower(action));
   ipcMain.handle('launch-target', async (_, target) => {
@@ -2349,6 +2390,18 @@ function updateFgDisplay(si) {
 }
 function fgOnPrimary() {
   return fgDisplayId == null || fgDisplayId === screen.getPrimaryDisplay().id;
+}
+
+// 灵动岛的提醒发到正在用的那块屏：前台窗口在副屏上时，发给那块屏的菜单栏（右上角横幅，副屏没有灵动岛）；
+// 媒体键 HUD、进度条这类一直刷新的只在主屏灵动岛上显示
+function sendIslandAlert(alert) {
+  let target = windows.top;
+  const live = alert && (alert.body === 'HUD' || typeof alert.progress === 'number' || /音量|亮度/.test(alert.source || ''));
+  if (!live && !fgOnPrimary()) {
+    const w = windows[SECOND_TOP + fgDisplayId];
+    if (w && !w.isDestroyed() && !w.webContents.isLoading()) target = w;
+  }
+  if (target && !target.isDestroyed()) target.webContents.send('island-alert', alert);
 }
 
 // 每条菜单栏的状态：active（前台窗口在这块屏上）、solid（那个窗口最大化 / 全屏，菜单栏滑出来时要有底色）；
@@ -2628,7 +2681,7 @@ function startBackgroundPollers() {
     if (imported > 0) {
       broadcast('state-update', store.getState());
       if (windows.top && !windows.top.isDestroyed()) {
-        windows.top.webContents.send('island-alert', {
+        sendIslandAlert({
           source: 'inbox',
           title: `已自动导入 ${imported} 条待办`,
           body: '来自 todo-inbox/',
@@ -2826,7 +2879,7 @@ function reportUpdateResult() {
   const ok = updater.compareSemver(now, rec.to) >= 0;
   setTimeout(() => {
     if (!windows.top || windows.top.isDestroyed()) return;
-    windows.top.webContents.send('island-alert', ok
+    sendIslandAlert(ok
       ? { source: '软件更新', title: `已更新到 MacGlass ${now}`, body: rec.notes || '' }
       : { source: '软件更新', title: '更新没有装上', body: `现在还是 ${now}。打开「设置 → 软件更新」再试一次，或者重新安装最新安装包。` });
   }, 2500);
@@ -3190,6 +3243,8 @@ async function quitCleanly(opts = {}) {
   try { await withTimeout(win32.stopTrayHost(), 3000, '停止托盘'); } catch { }
   // 关掉的 Windows 通知弹窗原样还回去
   if (winNotifs) { try { await withTimeout(winNotifs.shutdown(), 6000, '恢复通知弹窗'); } catch { } }
+  // 程序坞 / 副屏菜单栏登记的应用栏先注销，再恢复任务栏
+  try { await withTimeout(applyDockWorkAreas(true), 4000, '注销应用栏'); } catch { }
   try {
     await withTimeout(win32.setTaskbarVisible(true, getPrimaryScale()), 5000, '恢复任务栏');
   } catch {
@@ -3366,7 +3421,7 @@ app.whenReady().then(async () => {
     if (s.autoCheckUpdates === false) return;
     const res = await updater.checkForUpdates();
     if (res && res.ok && res.hasUpdate && res.manifest && windows.top && !windows.top.isDestroyed()) {
-      windows.top.webContents.send('island-alert', {
+      sendIslandAlert({
         source: '软件更新',
         title: `有新版本 MacGlass ${res.manifest.version}`,
         body: '打开「系统设置 → 软件更新」，点「立即更新」',

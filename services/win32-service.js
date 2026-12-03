@@ -163,6 +163,41 @@ async function setWorkArea(topMargin, bottomMargin) {
   return runBridge(['workarea', String(topMargin), String(bottomMargin)]);
 }
 
+// 指定显示器（物理像素坐标里的一个点）的工作区：顶部、底部各留多少物理像素
+async function setWorkAreaAt(x, y, topPx, bottomPx) {
+  return runBridge(['workarea-at', String(Math.round(x)), String(Math.round(y)), String(Math.max(0, Math.round(topPx))), String(Math.max(0, Math.round(bottomPx)))]);
+}
+
+// 应用栏（程序坞常驻时的底部、副屏菜单栏常驻时的顶部）：每条一个 bridge 进程（edgebar），MacGlass 退出或被杀它自己注销。
+// bars：[{ edge: 'top'|'bottom', x, y, px }]（x/y 是那块屏上一点的物理像素坐标）。和上次一样就什么都不做
+let edgeBarSig = '';
+let edgeBarProcs = [];
+let edgeBarQueue = Promise.resolve();
+function setEdgeBars(bars) {
+  const run = async () => {
+    const list = (bars || []).filter((b) => b && b.px > 0).map((b) => ({ edge: b.edge === 'top' ? 'top' : 'bottom', x: Math.round(b.x), y: Math.round(b.y), px: Math.round(b.px) }));
+    const sig = JSON.stringify(list);
+    if (sig === edgeBarSig) return { ok: true, same: true };
+    // 先把旧的全部注销（等它们还回工作区），再登记新的
+    if (edgeBarSig && edgeBarSig !== '[]') await runBridge(['edgebar-stop'], 4000).catch(() => null);
+    for (const p of edgeBarProcs) setTimeout(() => { try { p.kill(); } catch { } }, 2000);
+    edgeBarProcs = [];
+    edgeBarSig = sig;
+    if (!fs.existsSync(BRIDGE_PATH)) return { ok: false };
+    for (const b of list) {
+      try {
+        const p = spawn(BRIDGE_PATH, ['edgebar', String(process.pid), b.edge, String(b.x), String(b.y), String(b.px)], { detached: true, stdio: 'ignore', windowsHide: true });
+        p.on('error', () => { });
+        p.unref();
+        edgeBarProcs.push(p);
+      } catch { }
+    }
+    return { ok: true, count: list.length };
+  };
+  edgeBarQueue = edgeBarQueue.then(run, run);
+  return edgeBarQueue;
+}
+
 let taskbarQueue = Promise.resolve();
 
 function setTaskbarVisible(visible, scaleFactor = 1, bottomReserveLogicalPx = 0) {
@@ -847,6 +882,8 @@ module.exports = {
   resumeAnimGuard,
   isTaskbarHidden,
   setWorkArea,
+  setWorkAreaAt,
+  setEdgeBars,
   startQuickLookDaemon,
   stopQuickLookDaemon,
   buildQuickLookPayload,

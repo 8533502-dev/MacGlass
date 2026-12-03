@@ -497,6 +497,10 @@ namespace MacGlassBridge
                         OffsetDesktopIcons(topPx);
                         Console.WriteLine("{\"ok\":true}");
                         break;
+                    case "workarea-at":
+                        SetWorkAreaAt(int.Parse(args[1]), int.Parse(args[2]), int.Parse(args[3]), int.Parse(args[4]));
+                        Console.WriteLine("{\"ok\":true}");
+                        break;
                     case "volume-get":
                         GetMasterVolumeJson();
                         break;
@@ -674,6 +678,20 @@ namespace MacGlassBridge
         static void SetPrimaryWorkArea(int topPhysicalPx, int bottomPhysicalPx)
         {
             var bounds = Screen.PrimaryScreen.Bounds;
+            var rect = new RECT
+            {
+                Left = bounds.Left,
+                Top = bounds.Top + Math.Max(0, topPhysicalPx),
+                Right = bounds.Right,
+                Bottom = bounds.Bottom - Math.Max(0, bottomPhysicalPx)
+            };
+            SystemParametersInfo(SPI_SETWORKAREA, 0, ref rect, SPIF_SENDCHANGE);
+        }
+
+        // 任意一块屏的工作区（物理像素）：(x, y) 是那块屏上的一个点。程序坞挪到副屏、副屏菜单栏要占位时用
+        static void SetWorkAreaAt(int x, int y, int topPhysicalPx, int bottomPhysicalPx)
+        {
+            var bounds = Screen.FromPoint(new Point(x, y)).Bounds;
             var rect = new RECT
             {
                 Left = bounds.Left,

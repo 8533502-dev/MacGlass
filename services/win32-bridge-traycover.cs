@@ -50,7 +50,10 @@ namespace MacGlassBridge
                 [DllImport("user32.dll", EntryPoint = "GetWindowRect")] static extern bool WndRect(IntPtr h, out RC r);
                 [DllImport("user32.dll", EntryPoint = "GetSystemMetrics")] static extern int Metric(int i);
 
-                [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")] static extern IntPtr SetLongPtr(IntPtr h, int i, IntPtr v);
+                [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")] static extern IntPtr SetLongPtr64(IntPtr h, int i, IntPtr v);
+                // 32 位 Windows 的 user32 里没有 SetWindowLongPtrW（它只是 64 位的导出），要用 SetWindowLongW
+                [DllImport("user32.dll", EntryPoint = "SetWindowLongW")] static extern int SetLong32(IntPtr h, int i, int v);
+                static IntPtr SetLongPtr(IntPtr h, int i, IntPtr v) { return IntPtr.Size == 8 ? SetLongPtr64(h, i, v) : new IntPtr(SetLong32(h, i, v.ToInt32())); }
 
                 static CoverProc proc;
                 static IntPtr wnd, memDC, bmp, oldBmp;

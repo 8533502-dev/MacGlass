@@ -21,7 +21,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { execFileSync } = require('child_process');
-const { makeZip, collect, PACK, ROOT } = require('./publish-update');
+const { makeZip, collect, PACK, ROOT, signManifest } = require('./publish-update');
 
 const REPO = process.env.MACGLASS_GITHUB_REPO || '8533502-dev/MacGlass';
 const PUBLIC_DIR = process.env.MACGLASS_PUBLIC_DIR || path.resolve(ROOT, '..', 'GitHub公开仓库');
@@ -29,7 +29,7 @@ const OUT = path.join(ROOT, 'dist-github');
 // 只在开发者自己的版本里有、不能公开的文件
 const PRIVATE = new Set(['services/diag-key.json', 'scripts/.local-env.sh', 'scripts/.publish-target.json']);
 // 公开仓库里不放的文件（内部协作说明）
-const NOT_PUBLIC = ['AGENTS.md'];
+const NOT_PUBLIC = ['AGENTS.md', 'CLAUDE.md'];
 
 function die(msg) { console.error(`\n[发布中止] ${msg}`); process.exit(1); }
 function run(cmd, args, opts = {}) {
@@ -54,19 +54,26 @@ async function main() {
   fs.mkdirSync(OUT, { recursive: true });
   console.log(`发布 ${tag} 到 ${REPO}`);
 
-  // 1. 安装包
-  const setupOut = path.join(OUT, 'MacGlass-Setup.exe');
-  if (!skipInstaller) {
-    console.log('打安装包…（第一次要下载 Electron，可能要几分钟）');
-    execFileSync('zsh', [path.join(ROOT, 'scripts', 'build-win-on-mac.sh')], { cwd: ROOT, stdio: 'inherit' });
+  // 1. 安装包：64 位和 32 位各一个
+  const setups = [
+    { arch: 'x64', built: `MacGlass-Setup-${version}.exe`, out: 'MacGlass-Setup.exe', unpacked: 'win-unpacked' },
+    { arch: 'ia32', built: `MacGlass-Setup-${version}-ia32.exe`, out: 'MacGlass-Setup-32bit.exe', unpacked: 'win-ia32-unpacked' },
+  ];
+  for (const st of setups) {
+    if (!skipInstaller) {
+      console.log(`打 ${st.arch} 安装包…（第一次要下载 Electron，可能要几分钟）`);
+      execFileSync('zsh', [path.join(ROOT, 'scripts', 'build-win-on-mac.sh'), st.arch], { cwd: ROOT, stdio: 'inherit' });
+    }
+    const built = path.join(ROOT, 'dist', st.built);
+    if (!fs.existsSync(built)) die(`没找到安装包 ${built}`);
+    if (fs.existsSync(path.join(ROOT, 'dist', st.unpacked, 'resources', 'app', 'services', 'diag-key.json'))) {
+      die('安装包里带了 services/diag-key.json，不能公开发布（检查 package.json 的 build.files）');
+    }
+    st.path = path.join(OUT, st.out);
+    fs.copyFileSync(built, st.path);
+    st.sha256 = crypto.createHash('sha256').update(fs.readFileSync(st.path)).digest('hex');
+    console.log(`${st.arch} 安装包：${(fs.statSync(st.path).size / 1048576).toFixed(1)} MB`);
   }
-  const built = path.join(ROOT, 'dist', `MacGlass-Setup-${version}.exe`);
-  if (!fs.existsSync(built)) die(`没找到安装包 ${built}`);
-  if (fs.existsSync(path.join(ROOT, 'dist', 'win-unpacked', 'resources', 'app', 'services', 'diag-key.json'))) {
-    die('安装包里带了 services/diag-key.json，不能公开发布（检查 package.json 的 build.files）');
-  }
-  fs.copyFileSync(built, setupOut);
-  console.log(`安装包：${(fs.statSync(setupOut).size / 1048576).toFixed(1)} MB`);
 
   // 2. 软件内更新包 + manifest
   const entries = [];
@@ -83,6 +90,7 @@ async function main() {
     sha256: crypto.createHash('sha256').update(zip).digest('hex'),
     size: zip.length,
   };
+  try { manifest.signature = signManifest(manifest); } catch (e) { die(e.message); }
   fs.writeFileSync(path.join(OUT, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
   console.log(`更新包：${zipName}（${(zip.length / 1024).toFixed(0)} KB，${pub.filter((e) => !e.dir).length} 个文件）`);
 
@@ -122,14 +130,24 @@ async function main() {
 
   // 4. Release：先建草稿、传完文件再公开（manifest 出现时更新包一定已经在了）
   const notesFile = path.join(OUT, 'notes.md');
+  const dl = (f) => `https://github.com/${REPO}/releases/download/${tag}/${f}`;
   fs.writeFileSync(notesFile, [
     notes,
     '',
     '### 下载安装',
     '',
-    '下载下面的 **MacGlass-Setup.exe**，双击安装（Windows 10 / 11，64 位）。以后在 MacGlass 的「设置 → 软件更新」里就能直接更新，不用再下安装包。',
+    '| | 64 位（绝大多数电脑） | 32 位 |',
+    '|---|---|---|',
+    `| 直接下载 | [MacGlass-Setup.exe](${dl('MacGlass-Setup.exe')}) | [MacGlass-Setup-32bit.exe](${dl('MacGlass-Setup-32bit.exe')}) |`,
+    `| 国内加速 | [MacGlass-Setup.exe](https://ghfast.top/${dl('MacGlass-Setup.exe')}) | [MacGlass-Setup-32bit.exe](https://ghfast.top/${dl('MacGlass-Setup-32bit.exe')}) |`,
+    '',
+    '双击安装（Windows 10 / 11）。以后在 MacGlass 的「设置 → 软件更新」里就能直接更新，不用再下安装包；国内网络会自动走镜像，不用开代理。',
     '',
     '> 第一次运行时 Windows SmartScreen 可能提示「已保护你的电脑」：点「更多信息 → 仍要运行」。',
+    '',
+    '国内加速链接由第三方提供。下载后可以核对 SHA-256（PowerShell：`Get-FileHash 文件名`）：',
+    '',
+    ...setups.map((st) => `- \`${path.basename(st.path)}\`：\`${st.sha256}\``),
     '',
   ].join('\n'));
   let hasRelease = true;
@@ -137,11 +155,32 @@ async function main() {
   if (!hasRelease) {
     run('gh', ['release', 'create', tag, '--repo', REPO, '--draft', '--target', 'main', '--title', `MacGlass ${version}`, '--notes-file', notesFile]);
   }
-  run('gh', ['release', 'upload', tag, '--repo', REPO, '--clobber', setupOut, path.join(OUT, zipName)]);
+  run('gh', ['release', 'upload', tag, '--repo', REPO, '--clobber', ...setups.map((st) => st.path), path.join(OUT, zipName)]);
   run('gh', ['release', 'upload', tag, '--repo', REPO, '--clobber', path.join(OUT, 'manifest.json')]);
   run('gh', ['release', 'edit', tag, '--repo', REPO, '--draft=false', '--latest', '--notes-file', notesFile]);
+
+  // 5. 镜像分支 updates：只放最新的清单和更新包，国内用户经 jsDelivr 取（每次强推，不留历史）
+  const mirrorDir = path.join(OUT, 'updates-branch');
+  fs.rmSync(mirrorDir, { recursive: true, force: true });
+  fs.mkdirSync(mirrorDir, { recursive: true });
+  fs.copyFileSync(path.join(OUT, 'manifest.json'), path.join(mirrorDir, 'manifest.json'));
+  fs.copyFileSync(path.join(OUT, zipName), path.join(mirrorDir, zipName));
+  fs.writeFileSync(path.join(mirrorDir, 'README.md'), '这个分支只给软件内更新用（国内经 jsDelivr 镜像下载），源码在 main 分支。\n');
+  git(['init', '-q', '-b', 'updates'], mirrorDir);
+  git(['config', 'user.name', me.login], mirrorDir);
+  git(['config', 'user.email', `${me.id}+${me.login}@users.noreply.github.com`], mirrorDir);
+  git(['add', '-A'], mirrorDir);
+  git(['commit', '-q', '-m', `更新包 ${version}`], mirrorDir);
+  gitGh(['push', '-q', '-f', `https://github.com/${REPO}.git`, 'updates:updates'], mirrorDir);
+  // 让 jsDelivr 马上换成新的（不刷新的话分支缓存最长 12 小时）
+  for (const f of ['manifest.json', zipName]) {
+    try { run('curl', ['-s', '-m', '30', `https://purge.jsdelivr.net/gh/${REPO}@updates/${f}`]); } catch { console.log(`（jsDelivr 刷新 ${f} 没成功，最晚 12 小时后自动更新）`); }
+  }
+  console.log('镜像：updates 分支已更新，jsDelivr 已刷新');
+
   console.log(`\n已发布：https://github.com/${REPO}/releases/tag/${tag}`);
   console.log(`下载地址：https://github.com/${REPO}/releases/latest/download/MacGlass-Setup.exe`);
+  console.log(`国内加速：https://ghfast.top/https://github.com/${REPO}/releases/latest/download/MacGlass-Setup.exe`);
 }
 
 main().catch((e) => die((e && (e.stderr || e.message)) || String(e)));

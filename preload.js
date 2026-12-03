@@ -56,6 +56,7 @@ contextBridge.exposeInMainWorld('macShell', {
   onIslandActivity: (cb) => ipcRenderer.on('island-activity', (_, data) => cb(data)),
   getResolvedTheme: () => ipcRenderer.invoke('get-resolved-theme'),
   focusWindow: (hwnd, anchorX) => ipcRenderer.invoke('focus-window', hwnd, anchorX),
+  debugDockDisplay: (n) => ipcRenderer.invoke('debug-dock-display', n),
   minimizeWindow: (hwnd, anchorX) => ipcRenderer.invoke('minimize-window', hwnd, anchorX),
   toggleMaximizeWindow: (hwnd) => ipcRenderer.invoke('maximize-toggle', hwnd),
   tileWindow: (hwnd, mode) => ipcRenderer.invoke('tile-window', hwnd, mode),
