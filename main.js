@@ -1580,8 +1580,8 @@ let desktopMenuOwner = null; // 小组件借用这个菜单窗口时，选中结
 function syncDesktopMouse() {
   const s = store && store.getState().settings;
   // 标题栏「—」的神奇效果也靠这个钩子接管点击
-  // 菜单栏一直占着（默认）时，同一个进程还管「任何窗口都不能跑到菜单栏下面」
-  const barDip = s && s.maximizeCoversMenubar === false ? MENUBAR_H : 0;
+  // 同一个进程还管「普通窗口不能拖进 / 跑到菜单栏下面」。最大化、全屏的窗口不管（菜单栏照样自动收起）
+  const barDip = MENUBAR_H;
   const want = s && (s.desktopMacMenu !== false || s.clickWallpaperReveal !== false || s.minimizeEffect !== 'none' || barDip > 0);
   const key = want ? `${s.minimizeEffect !== 'none' ? 'min' : 'nomin'}|${barDip}` : '';
   if (key === syncDesktopMouse.key && win32.isDesktopMouseRunning && win32.isDesktopMouseRunning()) return;

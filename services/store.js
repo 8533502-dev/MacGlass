@@ -15,12 +15,12 @@ const DEFAULT_PINNED_APPS = [
 const DEFAULT_UPDATE_URL = 'https://github.com/8533502-dev/MacGlass/releases/latest/download/manifest.json';
 
 const DEFAULT_STATE = {
-  schemaVersion: 4,
+  schemaVersion: 5,
   settings: {
     hideWindowsTaskbar: true,
     quickLookEnabled: true,
     clickWallpaperReveal: true,
-    maximizeCoversMenubar: false, // 和 macOS 一样：菜单栏一直占着，任何窗口（包括最大化的）都在它下面
+    maximizeCoversMenubar: true, // 最大化 / 全屏时菜单栏自动收起，碰到最上沿再滑出来（普通窗口不能拖进菜单栏下面，见 desktop-mouse bar=）
     desktopMacMenu: true,
     dockAutoHide: true,
     hotCornersEnabled: true,
@@ -96,9 +96,9 @@ class LocalStore {
           mergedSettings.hideWindowsTaskbar = true;
           mergedSettings.quickLookEnabled = true;
         }
-        // v3 -> v4（1.0.5）：菜单栏改成一直占着，窗口不能再盖到菜单栏上 / 钻到菜单栏下面
-        if (!parsed.schemaVersion || parsed.schemaVersion < 4) {
-          mergedSettings.maximizeCoversMenubar = false;
+        // v5（1.0.6）：1.0.5 把「最大化铺满、菜单栏自动收起」强制关掉了，改回原来的默认（打开）
+        if (!parsed.schemaVersion || parsed.schemaVersion < 5) {
+          mergedSettings.maximizeCoversMenubar = true;
         }
         // 没填过更新地址的，用默认地址（GitHub Releases）
         if (!String(mergedSettings.updateManifestUrl || '').trim()) {

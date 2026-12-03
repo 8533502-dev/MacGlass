@@ -256,7 +256,7 @@ function renderState() {
   document.getElementById('sw-mag').classList.toggle('on', s.dockMagnification !== false);
   document.getElementById('sw-ql').classList.toggle('on', s.quickLookEnabled !== false);
   document.getElementById('sw-wallreveal').classList.toggle('on', s.clickWallpaperReveal !== false);
-  document.getElementById('sw-maxcover').classList.toggle('on', s.maximizeCoversMenubar === true);
+  document.getElementById('sw-maxcover').classList.toggle('on', s.maximizeCoversMenubar !== false);
   document.getElementById('sw-deskmenu').classList.toggle('on', s.desktopMacMenu !== false);
   document.getElementById('sw-hc').classList.toggle('on', s.hotCornersEnabled !== false);
   document.getElementById('sw-fsauto').classList.toggle('on', s.fullscreenAutoHide !== false);
@@ -295,7 +295,7 @@ bindSwitch('sw-autohide', 'dockAutoHide', { defaultOn: true });
 bindSwitch('sw-mag', 'dockMagnification', { defaultOn: true });
 bindSwitch('sw-ql', 'quickLookEnabled', { defaultOn: true });
 bindSwitch('sw-wallreveal', 'clickWallpaperReveal', { defaultOn: true });
-bindSwitch('sw-maxcover', 'maximizeCoversMenubar', { defaultOn: false });
+bindSwitch('sw-maxcover', 'maximizeCoversMenubar', { defaultOn: true });
 bindSwitch('sw-deskmenu', 'desktopMacMenu', { defaultOn: true });
 bindSwitch('sw-hc', 'hotCornersEnabled', { defaultOn: true });
 bindSwitch('sw-fsauto', 'fullscreenAutoHide', { defaultOn: true });
