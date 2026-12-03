@@ -179,6 +179,7 @@
     body.bar-inactive #menubar .mb-left, body.bar-inactive #menubar .mb-right { opacity: 0.55; }
     /* 副屏菜单栏没有灵动岛（Mac 外接屏没有刘海） */
     body.secondary-bar #island-anchor { display: none !important; }
+    body.island-off #island-anchor { display: none !important; }
     #island-anchor {
       transition: transform 0.32s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.24s ease;
       will-change: transform, opacity;

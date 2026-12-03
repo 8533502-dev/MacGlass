@@ -15,17 +15,19 @@ const DEFAULT_PINNED_APPS = [
 const DEFAULT_UPDATE_URL = 'https://github.com/8533502-dev/MacGlass/releases/latest/download/manifest.json';
 
 const DEFAULT_STATE = {
-  schemaVersion: 5,
+  schemaVersion: 7,
   settings: {
     hideWindowsTaskbar: true,
     quickLookEnabled: true,
     clickWallpaperReveal: true,
     maximizeCoversMenubar: true, // 最大化 / 全屏时菜单栏自动收起，碰到最上沿再滑出来（普通窗口不能拖进菜单栏下面，见 desktop-mouse bar=）
     desktopMacMenu: true,
-    dockAutoHide: true,
+    dockAutoHide: false, // 1.0.9 起默认固定显示；打开后鼠标离开就收起（等 dockHideDelay 秒），碰底边再出来
+    dockHideDelay: 1,
     hotCornersEnabled: true,
     fullscreenAutoHide: true,
-    autoStart: false,
+    autoStart: true, // 默认开机启动（1.0.9 起）
+    highPriority: true, // MacGlass 自己的进程用「高」优先级（不用实时，实时会抢系统本身）
     themeMode: 'dark',
     stageManagerEnabled: false,
     trafficLightsEnabled: false,
@@ -99,6 +101,14 @@ class LocalStore {
         // v5（1.0.6）：1.0.5 把「最大化铺满、菜单栏自动收起」强制关掉了，改回原来的默认（打开）
         if (!parsed.schemaVersion || parsed.schemaVersion < 5) {
           mergedSettings.maximizeCoversMenubar = true;
+        }
+        // v6（1.0.9）：开机启动改成默认打开，老用户升级时也打开一次（之后自己关掉就不再动）
+        if (!parsed.schemaVersion || parsed.schemaVersion < 6) {
+          mergedSettings.autoStart = true;
+        }
+        // v7（1.0.9）：以前的「自动隐藏」其实是窗口压到程序坞就让开，用户觉得莫名其妙收起：改成默认固定显示
+        if (!parsed.schemaVersion || parsed.schemaVersion < 7) {
+          mergedSettings.dockAutoHide = false;
         }
         // 没填过更新地址的，用默认地址（GitHub Releases）
         if (!String(mergedSettings.updateManifestUrl || '').trim()) {

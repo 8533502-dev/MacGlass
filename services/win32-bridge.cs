@@ -2271,12 +2271,8 @@ namespace MacGlassBridge
                             }
                             catch { good = false; }
                         }
-                        if (!good)
-                        {
-                            // 以前存下的黑图 / 截错的图删掉，免得界面一直拿来用
-                            try { if (File.Exists(outPath)) File.Delete(outPath); } catch { }
-                            return false;
-                        }
+                        // 截不到就当这次没截：之前存下的好图留着（窗口只是被挡住，比如调度中心刚盖上来，那张图还是对的）
+                        if (!good) return false;
                     }
                     int ox = Math.Max(0, vis.Left - win.Left), oy = Math.Max(0, vis.Top - win.Top);
                     int cw = Math.Min(vw, ww - ox), ch = Math.Min(vh, wh - oy);

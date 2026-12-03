@@ -252,6 +252,68 @@ popMinfx.addEventListener('mousedown', (e) => {
   });
 });
 
+// 程序坞大小
+const DOCKSCALE_OPTIONS = [
+  { value: '0.8', label: '小' },
+  { value: '1', label: '中' },
+  { value: '1.2', label: '大' },
+  { value: '1.4', label: '特大' },
+];
+function nearestOption(opts, v) {
+  let best = opts[0];
+  for (const o of opts) if (Math.abs(Number(o.value) - v) < Math.abs(Number(best.value) - v)) best = o;
+  return best;
+}
+const popDockScale = document.getElementById('pop-dockscale');
+popDockScale.addEventListener('mousedown', (e) => {
+  e.preventDefault();
+  if (openMenu && openMenu.btn === popDockScale) { closeMenu(); return; }
+  const s = (state && state.settings) || {};
+  const cur = nearestOption(DOCKSCALE_OPTIONS, Number(s.dockScale) || 1).value;
+  showPopupMenu(popDockScale, DOCKSCALE_OPTIONS, cur, (v) => {
+    popDockScale.querySelector('.pop-text').textContent = nearestOption(DOCKSCALE_OPTIONS, Number(v)).label;
+    window.macShell.updateSettings({ dockScale: Number(v) });
+  });
+});
+
+// 桌面图标排在哪
+const DESKICON_OPTIONS = [
+  { value: 'mac', label: '右上角' },
+  { value: 'win', label: '左上角' },
+];
+const popDeskIcons = document.getElementById('pop-deskicons');
+popDeskIcons.addEventListener('mousedown', (e) => {
+  e.preventDefault();
+  if (openMenu && openMenu.btn === popDeskIcons) { closeMenu(); return; }
+  const s = (state && state.settings) || {};
+  const cur = s.macDesktopIcons === false ? 'win' : 'mac';
+  showPopupMenu(popDeskIcons, DESKICON_OPTIONS, cur, (v) => {
+    popDeskIcons.querySelector('.pop-text').textContent = (DESKICON_OPTIONS.find((o) => o.value === v) || DESKICON_OPTIONS[0]).label;
+    if (window.macShell.arrangeDesktop) window.macShell.arrangeDesktop(v);
+  });
+});
+
+// 程序坞自动隐藏：鼠标离开后等多久收起
+const HIDEDELAY_OPTIONS = [
+  { value: '0', label: '立即' },
+  { value: '0.5', label: '0.5 秒' },
+  { value: '1', label: '1 秒' },
+  { value: '2', label: '2 秒' },
+  { value: '3', label: '3 秒' },
+  { value: '5', label: '5 秒' },
+];
+const popHideDelay = document.getElementById('pop-hidedelay');
+popHideDelay.addEventListener('mousedown', (e) => {
+  e.preventDefault();
+  if (openMenu && openMenu.btn === popHideDelay) { closeMenu(); return; }
+  const s = (state && state.settings) || {};
+  const cur = String(s.dockHideDelay == null ? 1 : s.dockHideDelay);
+  showPopupMenu(popHideDelay, HIDEDELAY_OPTIONS, cur, (v) => {
+    popHideDelay.querySelector('.pop-text').textContent = (HIDEDELAY_OPTIONS.find((o) => o.value === v) || HIDEDELAY_OPTIONS[2]).label;
+    window.macShell.updateSettings({ dockHideDelay: Number(v) });
+  });
+});
+
 // ── 设置值渲染 ──
 function renderState() {
   if (!state) return;
@@ -260,7 +322,19 @@ function renderState() {
   document.getElementById('sw-auto-check').classList.toggle('on', s.autoCheckUpdates !== false);
   document.getElementById('sw-taskbar').classList.toggle('on', Boolean(s.hideWindowsTaskbar));
   document.getElementById('sw-autostart').classList.toggle('on', Boolean(s.autoStart));
-  document.getElementById('sw-autohide').classList.toggle('on', s.dockAutoHide !== false);
+  document.getElementById('sw-highprio').classList.toggle('on', s.highPriority !== false);
+  document.getElementById('sw-autohide').classList.toggle('on', s.dockAutoHide === true);
+  const hd = HIDEDELAY_OPTIONS.find((o) => o.value === String(s.dockHideDelay == null ? 1 : s.dockHideDelay)) || HIDEDELAY_OPTIONS[2];
+  popHideDelay.querySelector('.pop-text').textContent = hd.label;
+  document.getElementById('row-hidedelay').style.opacity = s.dockAutoHide === true ? '' : '0.45';
+  popDockScale.querySelector('.pop-text').textContent = nearestOption(DOCKSCALE_OPTIONS, Number(s.dockScale) || 1).label;
+  popDeskIcons.querySelector('.pop-text').textContent = s.macDesktopIcons === false ? '左上角' : '右上角';
+  document.getElementById('sw-reducemotion').classList.toggle('on', s.reduceMotion === true);
+  document.getElementById('sw-island').classList.toggle('on', s.islandEnabled !== false);
+  document.getElementById('sw-islpeek').classList.toggle('on', s.islandSongPeek !== false);
+  document.getElementById('sw-islwheel').classList.toggle('on', s.islandWheel !== false);
+  document.getElementById('sw-islbatt').classList.toggle('on', s.islandBattery !== false);
+  ['sw-islpeek', 'sw-islwheel', 'sw-islbatt'].forEach((id) => { const r = document.getElementById(id).closest('.st-row'); r.style.opacity = s.islandEnabled === false ? '0.45' : ''; });
   document.getElementById('sw-mag').classList.toggle('on', s.dockMagnification !== false);
   document.getElementById('sw-ql').classList.toggle('on', s.quickLookEnabled !== false);
   document.getElementById('sw-wallreveal').classList.toggle('on', s.clickWallpaperReveal !== false);
@@ -299,7 +373,13 @@ function bindSwitch(id, key, opts = {}) {
 bindSwitch('sw-auto-check', 'autoCheckUpdates', { defaultOn: true });
 bindSwitch('sw-taskbar', 'hideWindowsTaskbar', { isTaskbar: true });
 bindSwitch('sw-autostart', 'autoStart');
-bindSwitch('sw-autohide', 'dockAutoHide', { defaultOn: true });
+bindSwitch('sw-highprio', 'highPriority', { defaultOn: true });
+bindSwitch('sw-autohide', 'dockAutoHide');
+bindSwitch('sw-reducemotion', 'reduceMotion');
+bindSwitch('sw-island', 'islandEnabled', { defaultOn: true });
+bindSwitch('sw-islpeek', 'islandSongPeek', { defaultOn: true });
+bindSwitch('sw-islwheel', 'islandWheel', { defaultOn: true });
+bindSwitch('sw-islbatt', 'islandBattery', { defaultOn: true });
 bindSwitch('sw-mag', 'dockMagnification', { defaultOn: true });
 bindSwitch('sw-ql', 'quickLookEnabled', { defaultOn: true });
 bindSwitch('sw-wallreveal', 'clickWallpaperReveal', { defaultOn: true });

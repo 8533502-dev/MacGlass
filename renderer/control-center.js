@@ -47,7 +47,7 @@ function render() {
   const s = state.settings || {};
   setOn('btn-taskbar', s.hideWindowsTaskbar);
   setOn('btn-quicklook', s.quickLookEnabled !== false);
-  setOn('btn-autohide', s.dockAutoHide !== false);
+  setOn('btn-autohide', s.dockAutoHide === true);
   setOn('btn-hotcorners', s.hotCornersEnabled !== false);
   setOn('btn-autostart', s.autoStart);
   setOn('btn-stage', s.stageManagerEnabled);
@@ -94,7 +94,7 @@ $('btn-taskbar').addEventListener('click', () => {
   window.macShell.toggleTaskbar(next);
 });
 $('btn-quicklook').addEventListener('click', () => toggleSetting('quickLookEnabled', true));
-$('btn-autohide').addEventListener('click', () => toggleSetting('dockAutoHide', true));
+$('btn-autohide').addEventListener('click', () => toggleSetting('dockAutoHide', false));
 $('btn-hotcorners').addEventListener('click', () => toggleSetting('hotCornersEnabled', true));
 $('btn-autostart').addEventListener('click', () => toggleSetting('autoStart', false));
 $('btn-stage').addEventListener('click', () => toggleSetting('stageManagerEnabled', false));

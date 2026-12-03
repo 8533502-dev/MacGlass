@@ -632,7 +632,7 @@ function buildMenuItems(key) {
         ],
       },
       { sep: true },
-      { label: '自动隐藏和显示程序坞', checked: s.dockAutoHide !== false, run: () => window.macShell.updateSettings({ dockAutoHide: !(s.dockAutoHide !== false) }) },
+      { label: '自动隐藏和显示程序坞', checked: s.dockAutoHide === true, run: () => window.macShell.updateSettings({ dockAutoHide: s.dockAutoHide !== true }) },
       { label: '程序坞放大效果', checked: s.dockMagnification !== false, run: () => window.macShell.updateSettings({ dockMagnification: !(s.dockMagnification !== false) }) },
       { label: '空格键快速查看', checked: s.quickLookEnabled !== false, run: () => window.macShell.updateSettings({ quickLookEnabled: !(s.quickLookEnabled !== false) }) },
       { label: '触发角', checked: s.hotCornersEnabled !== false, run: () => window.macShell.updateSettings({ hotCornersEnabled: !(s.hotCornersEnabled !== false) }) },
@@ -2363,6 +2363,8 @@ function renderState() {
   const todos = state.todos || [];
   const pending = todos.filter((t) => !t.done).length;
   document.getElementById('todo-count-label').textContent = `${pending} 项未完成`;
+  // 设置 → 外观 →「灵动岛」关掉时整个藏起来
+  document.body.classList.toggle('island-off', Boolean(state.settings && state.settings.islandEnabled === false));
   islandOnState();
 
   const todoList = document.getElementById('todo-list');

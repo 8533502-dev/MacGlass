@@ -317,15 +317,20 @@ function fgCoversDock() {
   return r.bottom > T + 4 && r.top < T && r.right > L + 4 && r.left < R - 4;
 }
 
+// 自动隐藏打开时，鼠标离开程序坞以后等多久收起（设置里选，默认 1 秒）；最少 minMs，免得鼠标擦边时闪
+function dockHideDelayMs(minMs) {
+  const s = (appState && appState.settings) || {};
+  const sec = Number.isFinite(Number(s.dockHideDelay)) ? Number(s.dockHideDelay) : 1;
+  return Math.max(minMs, Math.round(sec * 1000));
+}
+
 function updateAutoHideState() {
   if (hopping) { dockShell.classList.add('auto-hidden'); hideTooltip(); return; }
-  const autoHideOn = appState && appState.settings && appState.settings.dockAutoHide !== false;
+  // 自动隐藏（默认关）：打开时和 macOS 一样，鼠标不在程序坞上就收起，碰屏幕底边再出来；关着时一直显示，只有全屏时收起
+  const autoHideOn = Boolean(appState && appState.settings && appState.settings.dockAutoHide === true);
   // 全屏（设置里「全屏时自动隐藏」默认开）：不管程序坞自动隐藏开没开都收起来，碰底边再出来
   const fsHide = Boolean(systemInfo && systemInfo.isFullscreen) && !(appState && appState.settings && appState.settings.fullscreenAutoHide === false);
-  // 自动隐藏开着时：前台窗口最大化，或者窗口压到了程序坞那一块（不管是不是最大化、是什么软件），程序坞就让开；
-  // 碰到屏幕底边再出来。没有窗口挡着（桌面、窗口在上半屏）就一直露着
-  const covered = Boolean(systemInfo && (systemInfo.fgMaximized || fgCoversDock()));
-  const shouldHide = (autoHideOn || fsHide) && Date.now() > genieHoldUntil && fgHere && (covered || fsHide) && !isHoveringDock && !isHoveringPopover && !isEdgeRevealed && !ctxOpen && !winPopoverOpen && !dlPopoverOpen && !drag;
+  const shouldHide = (autoHideOn || (fsHide && fgHere)) && Date.now() > genieHoldUntil && !isHoveringDock && !isHoveringPopover && !isEdgeRevealed && !ctxOpen && !winPopoverOpen && !dlPopoverOpen && !drag;
   dockShell.classList.toggle('auto-hidden', shouldHide);
   if (shouldHide) hideTooltip();
 }
@@ -363,7 +368,7 @@ function onDockLeave() {
       isEdgeRevealed = false;
       updateAutoHideState();
     }
-  }, 300);
+  }, dockHideDelayMs(300));
   scheduleFrame(); // 放大缓回去；缓完再补上推迟的重建
 }
 
@@ -617,7 +622,7 @@ edgeTrigger.addEventListener('mouseleave', () => {
       isEdgeRevealed = false;
       updateAutoHideState();
     }
-  }, 450);
+  }, dockHideDelayMs(450));
 });
 
 hotCornerBR.addEventListener('mouseenter', () => {
@@ -1826,7 +1831,7 @@ async function init() {
       updateAutoHideState();
       edgeHideTimer = setTimeout(() => {
         if (!isHoveringDock && !ctxOpen) { isEdgeRevealed = false; updateAutoHideState(); }
-      }, 1500);
+      }, Math.max(1500, dockHideDelayMs(0)));
     });
   }
   // 拖图标、右键菜单、弹出层开着时告诉主进程：这时不换屏（换屏会让拖动坐标错位、弹层跟着跑）

@@ -498,6 +498,12 @@ function islShowAlert(a) {
     islArmAlert(1500);
     return;
   }
+  // 切歌提示不排队：正在显示上一首就原地换成新的；被别的提示占着就不弹了
+  if (a.kind === 'track') {
+    if (expanded || ISL.dragging) return;
+    if (ISL.alert && ISL.alert.kind === 'track') { ISL.alert = a; a.shownAt = Date.now(); islFillAlert(a); islArmAlert(3200); return; }
+    if (ISL.alert) return;
+  }
   if (expanded || ISL.dragging || ISL.alert) {
     ISL.queue.push(a);
     if (ISL.queue.length > 6) ISL.queue.shift();
@@ -527,7 +533,7 @@ function islNextAlert() {
   islShowAlert(ISL.queue.shift());
 }
 function islFillAlert(a) {
-  const look = alertLook(a.kind === 'download' ? '下载' : a.kind === 'clipboard' ? '剪贴板' : a.source);
+  const look = alertLook(a.kind === 'download' ? '下载' : a.kind === 'clipboard' ? '剪贴板' : a.kind === 'track' ? '音乐' : a.source);
   const ic = $isl('ia-icon');
   ic.className = 'ia-icon';
   if (a.thumb) {
@@ -536,14 +542,17 @@ function islFillAlert(a) {
     ic.style.background = '';
     ic.innerHTML = `<img src="${escapeHtml(a.thumb)}" alt="" draggable="false" />`;
   } else {
-    ic.style.background = look.bg;
+    ic.style.background = a.bg || look.bg;
     ic.innerHTML = icon(a.icon || look.ic, 21, 1.9);
   }
   $isl('ia-title').textContent = String(a.title || '新提醒').replace(/[\u{1F300}-\u{1FAFF}☀-➿]/gu, '').trim();
   $isl('ia-sub').textContent = a.body || '';
   $isl('ia-sub').hidden = !a.body;
   const src = a.kind === 'download' ? '点按显示' : a.kind === 'clipboard' ? '' : (a.source && !/^(inbox|system)$/i.test(a.source) ? a.source : '');
-  $isl('ia-acc').textContent = src;
+  const acc = $isl('ia-acc');
+  if (a.kind === 'track') acc.innerHTML = WAVE_HTML; // 和 Mac 一样：右边一串跟着节奏跳的音浪
+  else acc.textContent = a.acc != null ? a.acc : src;
+  acc.style.color = a.accColor || '';
 }
 function islFillHud(a) {
   $isl('ih-icon').innerHTML = icon(a.icon || 'speakerWave', 15, 2);
@@ -556,6 +565,7 @@ function islFillHud(a) {
 function islAlertClick() {
   const a = ISL.alert;
   if (!a) return;
+  if (a.kind === 'track') { ISL.alert = null; clearTimeout(ISL.alertTimer); setExpanded(true, 'music'); return; }
   if (a.action === 'open-update') window.macShell.openSettings('update');
   else if (a.kind === 'download' && a.path) window.macShell.revealInExplorer(a.path);
   else if (!a.hud && a.kind !== 'clipboard' && a.source !== '文件架') {
@@ -607,6 +617,106 @@ function islandHud(p) {
     islShowAlert({ hud: 'level', key: 'volume', icon: ic, label: '音量', value: muted ? 0 : pct, text: muted ? '静音' : `${pct}%` });
   }
   return true;
+}
+
+// ───── 设置 → 外观 → 灵动岛 里的开关（没设过 = 打开） ─────
+function islOpt(key) {
+  const s = (state && state.settings) || {};
+  return s[key] !== false;
+}
+
+// ───── 切歌时弹一下：封面 + 歌名 + 歌手，3 秒后缩回去（点一下展开播放器） ─────
+function islMaybePeekTrack() {
+  const np = lastNowPlaying || {};
+  if (!islHasMusic()) return;
+  const key = `${np.title}|${np.artist || ''}`;
+  const prev = ISL.lastTrack;
+  ISL.lastTrack = key;
+  if (prev === key) return;
+  // 刚启动时读到的那首不算「切歌」；之后从没有音乐到开始播放也弹
+  if (!prev && Date.now() - (ISL.readyAt || Date.now()) < 5000) return;
+  if (IS_SECONDARY || !islOpt('islandSongPeek')) return;
+  clearTimeout(ISL.peekTimer);
+  // 等一下封面：播放器经常先报歌名、过几百毫秒才给封面
+  ISL.peekTimer = setTimeout(() => {
+    const cur = lastNowPlaying || {};
+    if (`${cur.title}|${cur.artist || ''}` !== key || !cur.isPlaying || expanded) return;
+    islShowAlert({
+      kind: 'track',
+      source: islPlayerName(cur.appId),
+      icon: 'music',
+      title: cur.title,
+      body: cur.artist || islPlayerName(cur.appId) || '',
+      thumb: cur.thumbnailPath ? window.macShell.fileUrl(cur.thumbnailPath) : '',
+      acc: '',
+    });
+  }, 650);
+}
+
+// ───── 滚轮：在灵动岛上上下滚调音量，左右滑（或 Shift+滚轮）切歌 ─────
+function islWheelSetup() {
+  let accX = 0, accY = 0, lastSkip = 0, vol = null, volAt = 0, sending = false, pending = null;
+  const pushVol = async () => {
+    if (sending || pending == null) return;
+    sending = true;
+    const v = pending; pending = null;
+    try { const r = await window.macShell.setVolume(v); if (r && typeof r.volume === 'number') vol = r.volume; } catch { }
+    sending = false;
+    if (pending != null) pushVol();
+  };
+  island.addEventListener('wheel', async (e) => {
+    if (expanded || !islOpt('islandWheel')) return;
+    e.preventDefault();
+    const horiz = e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY);
+    if (horiz) {
+      if (!islHasMusic()) return;
+      accX += e.shiftKey ? e.deltaY : e.deltaX;
+      if (Math.abs(accX) >= 60 && Date.now() - lastSkip > 650) {
+        const dir = accX > 0 ? 'next' : 'prev';
+        accX = 0; lastSkip = Date.now();
+        window.macShell.sendMediaKey(dir);
+      }
+      return;
+    }
+    accY += e.deltaY;
+    const steps = Math.trunc(accY / 50);
+    if (!steps) return;
+    accY -= steps * 50;
+    // 2 秒没滚过就重新读一次音量（期间可能被别的地方改了）
+    if (vol == null || Date.now() - volAt > 2000) {
+      try { const r = await window.macShell.getVolume(); vol = Number(r && (r.volume ?? r)) || 0; } catch { vol = 50; }
+    }
+    volAt = Date.now();
+    vol = Math.max(0, Math.min(100, vol - steps * 2));
+    pending = vol;
+    pushVol();
+  }, { passive: false });
+}
+
+// ───── 电池：插上电源 / 拔掉电源 / 电量低到 20%、10% 时弹一下（台式机没有电池，不会弹） ─────
+async function islBatterySetup() {
+  if (IS_SECONDARY || !navigator.getBattery) return;
+  let b;
+  try { b = await navigator.getBattery(); } catch { return; }
+  const pct = () => Math.round(b.level * 100);
+  let warned = 0;
+  b.addEventListener('chargingchange', () => {
+    if (!islOpt('islandBattery')) return;
+    if (b.charging) {
+      warned = 0;
+      islShowAlert({ kind: 'battery', source: '电池', icon: 'batteryBolt', bg: 'linear-gradient(180deg,#4cd964,#1fa94a)', title: '正在充电', body: '', acc: `${pct()}%`, accColor: '#30d158' });
+    } else {
+      islShowAlert({ kind: 'battery', source: '电池', icon: 'battery', bg: 'linear-gradient(180deg,#8e8e93,#5b5b60)', title: '已断开电源', body: '', acc: `${pct()}%` });
+    }
+  });
+  b.addEventListener('levelchange', () => {
+    if (b.charging || !islOpt('islandBattery')) return;
+    const p = pct();
+    const th = p <= 10 ? 10 : p <= 20 ? 20 : 0;
+    if (!th || th === warned) return;
+    warned = th;
+    islShowAlert({ kind: 'battery', source: '电池', icon: 'batteryLow', bg: 'linear-gradient(180deg,#ff6b6b,#e5383b)', title: '电量不足', body: '请连接电源', acc: `${p}%`, accColor: '#ff453a' });
+  });
 }
 
 // ───── 专注计时 ─────
@@ -679,6 +789,7 @@ function islandOnMedia(np) {
   if (!ISL.ready) return;
   // posAt：主进程读到这个进度的时间（进度没跳过就不会重发，所以一直按它推算）
   ISL.npAt = np && np.posAt && np.posAt <= Date.now() + 1000 ? np.posAt : Date.now();
+  islMaybePeekTrack();
   islRenderNowPlaying();
   islRender();
   // 展开着「正在播放」但音乐没了：换到主页
@@ -714,6 +825,9 @@ function islandSetup() {
     stop: '<line x1="7" y1="7" x2="17" y2="17" stroke-width="2.6"/><line x1="17" y1="7" x2="7" y2="17" stroke-width="2.6"/>',
     download: '<circle cx="12" cy="12" r="9"/><path d="M12 7.5v8"/><path d="m8.5 12.5 3.5 3.5 3.5-3.5"/>',
     copy: '<rect x="8" y="8" width="12" height="12" rx="2.4"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>',
+    battery: '<rect x="2.5" y="7" width="17" height="10" rx="2.6"/><path d="M21.6 10.4v3.2" stroke-width="2.2"/>',
+    batteryBolt: '<rect x="2.5" y="7" width="17" height="10" rx="2.6"/><path d="M21.6 10.4v3.2" stroke-width="2.2"/><path d="M12.3 8.4 8.6 12.6h3l-1.2 3 3.8-4.4h-3z" fill="currentColor" stroke="none"/>',
+    batteryLow: '<rect x="2.5" y="7" width="17" height="10" rx="2.6"/><path d="M21.6 10.4v3.2" stroke-width="2.2"/><rect x="4.7" y="9.2" width="3.2" height="5.6" rx="1" fill="currentColor" stroke="none"/>',
     airdrop: '<path d="M7.6 16.6a6.4 6.4 0 1 1 8.8 0"/><path d="M5 19.3a10 10 0 1 1 14 0"/><path d="M10.2 13.9a2.6 2.6 0 1 1 3.6 0"/><circle cx="12" cy="12" r="0.9" fill="currentColor" stroke="none"/>',
   });
   ISL.bar = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--bar-h')) || 24;
@@ -812,6 +926,10 @@ function islandSetup() {
       showIslandAlert({ source: '镜子', title: '无法使用摄像头', body: '请检查 Windows 的相机权限' });
     }
   });
+
+  islWheelSetup();
+  islBatterySetup();
+  ISL.readyAt = Date.now();
 
   // 悬停：轻轻鼓起；展开时鼠标离开 0.7 秒收起（拖文件、正在输入时不收）
   island.addEventListener('mouseenter', () => {

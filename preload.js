@@ -1,5 +1,24 @@
 const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
+// 设置里的「减弱动态效果」：所有界面统一生效。html 上打 data-motion="reduced"，过渡和动画都缩到瞬间完成
+// （仍然会触发 transitionend / animationend，等这些事件的代码照常往下走）
+function applyMotionPref(st) {
+  try {
+    const on = Boolean(st && st.settings && st.settings.reduceMotion === true);
+    if (on) document.documentElement.dataset.motion = 'reduced';
+    else delete document.documentElement.dataset.motion;
+  } catch { }
+}
+ipcRenderer.on('state-update', (_, st) => applyMotionPref(st));
+window.addEventListener('DOMContentLoaded', () => {
+  try {
+    const style = document.createElement('style');
+    style.textContent = 'html[data-motion="reduced"] *, html[data-motion="reduced"] *::before, html[data-motion="reduced"] *::after { transition-duration: 0.01ms !important; transition-delay: 0s !important; animation-duration: 0.01ms !important; animation-delay: 0s !important; }';
+    document.head.appendChild(style);
+  } catch { }
+  ipcRenderer.invoke('get-state').then(applyMotionPref).catch(() => { });
+});
+
 // Windows 路径 -> file:// 地址（文件名里的 # % ? 空格等都要编码，否则图片/视频打不开）
 function fileUrl(p, bust) {
   if (!p) return '';
@@ -97,6 +116,8 @@ contextBridge.exposeInMainWorld('macShell', {
   toggleMissionControl: (mode) => ipcRenderer.send('toggle-mission-control', mode),
   hideMissionControl: () => ipcRenderer.send('hide-mission-control'),
   missionControlReady: (seq) => ipcRenderer.send('mission-control-ready', seq),
+  mcLiveShow: (items) => ipcRenderer.send('mc-live-show', items),
+  mcLiveHide: () => ipcRenderer.send('mc-live-hide'),
   // { type: 'open', seq, mode, windows:[{hwnd,title,appName,iconPath,thumbPath,rect(DIP)}], wallpaperPath } / { type: 'update', seq, thumbs } / { type: 'close' }
   onMissionControlShow: (cb) => ipcRenderer.on('mission-control-show', (_, data) => cb(data)),
   switchSpace: (dir) => ipcRenderer.invoke('switch-space', dir),

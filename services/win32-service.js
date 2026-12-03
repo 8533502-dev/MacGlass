@@ -40,6 +40,14 @@ function runBridge(args, timeoutMs = 4000) {
 
 // 常驻 bridge（bridge serve）：系统信息每 0.5 秒、窗口列表每秒都要查，常驻一个进程按行收发，不用每次启动新进程。
 // 出错/超时就杀掉重开；启动不了（老版本 exe）就退回每次 execFile。
+// MacGlass 自己的后台进程（钩子、常驻服务）也用高优先级：系统忙的时候鼠标钩子、菜单栏、Dock 照样跟手
+let highPrio = true;
+function setHighPriority(on) { highPrio = Boolean(on); }
+function boost(p) {
+  try { if (p && p.pid) os.setPriority(p.pid, highPrio ? os.constants.priority.PRIORITY_HIGH : os.constants.priority.PRIORITY_NORMAL); } catch { }
+  return p;
+}
+
 function createBridgeServer(name) {
   let proc = null;
   let buf = '';
@@ -50,7 +58,7 @@ function createBridgeServer(name) {
   function start() {
     if (proc || !fs.existsSync(BRIDGE_PATH)) return;
     try {
-      proc = spawn(BRIDGE_PATH, ['serve'], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
+      proc = boost(spawn(BRIDGE_PATH, ['serve'], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true }));
     } catch {
       proc = null;
       return;
@@ -144,6 +152,42 @@ async function viaServer(server, args, timeoutMs = 4000) {
   if (r && !r.error) return r;
   return runBridge(args, timeoutMs); // 常驻进程不行就退回老办法
 }
+// 调度中心的实时缩略图宿主（截不到画面的窗口用系统的 DWM 缩略图显示）：常驻，标准输入发 show/hide/snap
+let liveProc = null;
+let liveBuf = '';
+let liveHandler = null;
+function startLiveThumbHost(onEvent) {
+  if (onEvent) liveHandler = onEvent;
+  if (liveProc || !fs.existsSync(BRIDGE_PATH)) return;
+  try {
+    liveProc = boost(spawn(BRIDGE_PATH, ['live-thumb-host', String(process.pid)], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true }));
+  } catch { liveProc = null; return; }
+  liveBuf = '';
+  liveProc.stdout.setEncoding('utf8');
+  liveProc.stdout.on('data', (chunk) => {
+    liveBuf += chunk;
+    let i;
+    while ((i = liveBuf.indexOf('\n')) >= 0) {
+      const line = liveBuf.slice(0, i).trim();
+      liveBuf = liveBuf.slice(i + 1);
+      if (!line) continue;
+      try { const m = JSON.parse(line); if (liveHandler) liveHandler(m); } catch { }
+    }
+  });
+  const p = liveProc;
+  p.on('exit', () => { if (liveProc === p) liveProc = null; });
+  p.on('error', () => { if (liveProc === p) liveProc = null; });
+  p.stdin.on('error', () => { });
+}
+function liveThumbSend(line) {
+  startLiveThumbHost();
+  if (!liveProc) return false;
+  try { liveProc.stdin.write(line + '\n'); return true; } catch { return false; }
+}
+function stopLiveThumbHost() {
+  if (liveProc) { try { liveProc.stdin.end(); } catch { } }
+  liveProc = null;
+}
 // 启动后先把常驻进程开好，第一次按 F3、点按钮也不用等
 function warmBridgeServers() {
   mcRectServer.request(['window-rects'], 3000).catch(() => { });
@@ -180,6 +224,7 @@ function startWatchdog(topBarPhysicalPx = 30, origAutoHide = -1) {
       stdio: 'ignore',
       windowsHide: true,
     });
+    boost(watchdogProc);
     watchdogProc.on('error', () => { watchdogProc = null; });
     watchdogProc.on('exit', () => { watchdogProc = null; });
     watchdogProc.unref();
@@ -215,7 +260,7 @@ function setEdgeBars(bars) {
     if (!fs.existsSync(BRIDGE_PATH)) return { ok: false };
     for (const b of list) {
       try {
-        const p = spawn(BRIDGE_PATH, ['edgebar', String(process.pid), b.edge, String(b.x), String(b.y), String(b.px)], { detached: true, stdio: 'ignore', windowsHide: true });
+        const p = boost(spawn(BRIDGE_PATH, ['edgebar', String(process.pid), b.edge, String(b.x), String(b.y), String(b.px)], { detached: true, stdio: 'ignore', windowsHide: true }));
         p.on('error', () => { });
         p.unref();
         edgeBarProcs.push(p);
@@ -291,6 +336,15 @@ async function enforceTaskbarHidden() {
 
 function cleanupTempCaches(maxAgeMs = 6 * 3600 * 1000) {
   const now = Date.now();
+  // 1.0.7 及以前可能存下了黑图或截到别的窗口的图（按窗口句柄命名，窗口没关就一直被拿来用）：升级后清一次
+  try {
+    const dir = path.join(os.tmpdir(), 'mac-glass-thumbs');
+    const mark = path.join(dir, '.clean-v2');
+    if (fs.existsSync(dir) && !fs.existsSync(mark)) {
+      for (const e of fs.readdirSync(dir)) { try { fs.unlinkSync(path.join(dir, e)); } catch { } }
+      fs.writeFileSync(mark, '1');
+    }
+  } catch { }
   for (const name of ['mac-glass-thumbs', 'mac-glass-icons']) {
     const dir = path.join(os.tmpdir(), name);
     let entries = [];
@@ -310,10 +364,10 @@ function cleanupTempCaches(maxAgeMs = 6 * 3600 * 1000) {
 function startAnimGuard(restoreTo = -1, onOrig = null) {
   if (!fs.existsSync(BRIDGE_PATH)) return null;
   try {
-    const proc = spawn(BRIDGE_PATH, ['anim-guard', String(process.pid), String(restoreTo)], {
+    const proc = boost(spawn(BRIDGE_PATH, ['anim-guard', String(process.pid), String(restoreTo)], {
       stdio: ['pipe', 'pipe', 'ignore'],
       windowsHide: true,
-    });
+    }));
     proc.on('error', () => { });
     proc.stdout.setEncoding('utf8');
     proc.stdout.once('data', (line) => {
@@ -352,10 +406,10 @@ function startQuickLookDaemon(onTrigger, onMinimizeStart, onForeground) {
   stopQuickLookDaemon();
   if (!fs.existsSync(BRIDGE_PATH)) return;
   try {
-    quickLookProc = spawn(BRIDGE_PATH, ['quicklook-daemon', String(process.pid)], {
+    quickLookProc = boost(spawn(BRIDGE_PATH, ['quicklook-daemon', String(process.pid)], {
       stdio: ['ignore', 'pipe', 'ignore'],
       windowsHide: true,
-    });
+    }));
     let buffer = '';
     quickLookProc.stdout.setEncoding('utf8');
     quickLookProc.stdout.on('data', (chunk) => {
@@ -400,7 +454,7 @@ function startDesktopMouse(onEvent, opts = {}) {
     const args = ['desktop-mouse', String(process.pid)];
     if (opts.noMin) args.push('nomin');
     if (opts.barDip > 0) args.push(`bar=${Math.round(opts.barDip)}`);
-    const proc = spawn(BRIDGE_PATH, args, { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
+    const proc = boost(spawn(BRIDGE_PATH, args, { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true }));
     desktopMouseProc = proc;
     let buf = '';
     proc.stdout.setEncoding('utf8');
@@ -754,7 +808,7 @@ function startMacKeys(onEvent) {
   macKeysWanted = true;
   if (macKeysProc || !fs.existsSync(BRIDGE_PATH)) return;
   try {
-    const proc = spawn(BRIDGE_PATH, ['keys', String(process.pid)], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
+    const proc = boost(spawn(BRIDGE_PATH, ['keys', String(process.pid)], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true }));
     macKeysProc = proc;
     let buf = '';
     proc.stdout.setEncoding('utf8');
@@ -888,6 +942,7 @@ function stopBridgeServers() {
   quickServer.stop();
   wakeServer.stop();
   revealServer.stop();
+  stopLiveThumbHost();
 }
 
 // 调度中心：一次截好多个窗口（一个进程、并行截），返回 [{hwnd, ok, path, rect}]（rect 是物理像素的可见区域）
@@ -923,6 +978,10 @@ module.exports = {
   stopMacKeys,
   stopBridgeServers,
   warmBridgeServers,
+  setHighPriority,
+  startLiveThumbHost,
+  liveThumbSend,
+  stopLiveThumbHost,
   getWallpaperInfo,
   desktopClearTop,
   desktopWinFix,
@@ -1019,7 +1078,7 @@ function spawnTrayHost() {
   if (!trayHostWanted || trayHostProc || !fs.existsSync(BRIDGE_PATH)) return;
   let proc;
   try {
-    proc = spawn(BRIDGE_PATH, ['tray-host', String(process.pid)], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true, detached: false });
+    proc = boost(spawn(BRIDGE_PATH, ['tray-host', String(process.pid)], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true, detached: false }));
   } catch {
     return;
   }

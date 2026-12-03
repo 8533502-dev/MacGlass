@@ -6,7 +6,8 @@
 const shell = window.macShell;
 const stage = document.getElementById('mc-stage');
 const wallEl = document.getElementById('mc-wall');
-const DURATION = 320;
+// 减弱动态效果：飞入飞出直接到位（html[data-motion=reduced] 由 preload 按设置打上）
+const dur = () => (document.documentElement.dataset.motion === 'reduced' ? 1 : 320);
 const EASE = 'cubic-bezier(0.2, 0.8, 0.2, 1)';
 
 let tiles = []; // { hwnd, el, img, real:{x,y,w,h}, slot:{x,y,w,h}, data }
@@ -221,23 +222,45 @@ function open(p) {
     if (seq !== mySeq || state !== 'opening') return;
     document.body.classList.add('mc-open');
     for (const t of tiles) {
-      t.el.style.transition = `transform ${DURATION}ms ${EASE}`;
+      t.el.style.transition = `transform ${dur()}ms ${EASE}`;
       t.el.style.transform = 'none';
     }
     animTimer = setTimeout(() => {
       if (seq !== mySeq) return;
       state = 'open';
       document.body.classList.remove('mc-animating');
+      pushLive();
       // 已经停在某个窗口上：直接显示描边
       const hov = stage.querySelector('.mc-win:hover');
       if (hov) setSel(Number(hov.dataset.idx));
-    }, DURATION + 20);
+    }, dur() + 20);
   }));
+}
+
+// 截不到画面的窗口：卡片停稳以后，让主进程在卡片位置盖系统实时缩略图（关的时候先收掉）
+function pushLive() {
+  if (state !== 'open' || !shell.mcLiveShow) return;
+  const items = tiles.filter((t) => t.live && t.el.isConnected).map((t) => {
+    const r = t.frame.getBoundingClientRect();
+    return { hwnd: t.hwnd, x: r.left, y: r.top, w: r.width, h: r.height };
+  });
+  if (items.length) shell.mcLiveShow(items);
+}
+function hideLive() {
+  if (shell.mcLiveHide) shell.mcLiveHide();
 }
 
 // 新截图到了：预加载好再换，不闪
 function update(p) {
   if (!p || p.seq !== seq) return;
+  if (Array.isArray(p.failed) && p.failed.length) {
+    let added = false;
+    for (const h of p.failed) {
+      const t = tiles.find((x) => x.hwnd === String(h));
+      if (t && !t.live) { t.live = true; added = true; }
+    }
+    if (added) pushLive();
+  }
   for (const th of p.thumbs || []) {
     const t = tiles.find((x) => x.hwnd === String(th.hwnd));
     if (!t || !th.thumbPath) continue;
@@ -273,6 +296,7 @@ function close(targetIdx) {
     return;
   }
   clearAnimTimer();
+  hideLive();
   state = 'closing';
   const mySeq = seq;
   const target = tiles[targetIdx] || null;
@@ -287,7 +311,7 @@ function close(targetIdx) {
   void stage.offsetWidth;
   if (target) target.el.style.zIndex = '5000';
   tiles.forEach((t) => {
-    t.el.style.transition = `transform ${DURATION}ms ${EASE}`;
+    t.el.style.transition = `transform ${dur()}ms ${EASE}`;
     t.el.style.transform = transformTo(t.slot, t.real);
   });
   setSel(-1);
@@ -299,7 +323,7 @@ function close(targetIdx) {
     if (seq !== mySeq) return;
     state = 'idle';
     shell.hideMissionControl();
-  }, DURATION + 10);
+  }, dur() + 10);
 }
 
 // ---------- 鼠标 ----------
@@ -378,6 +402,7 @@ if (shell.onMissionControlShow) {
 // 窗口被主进程藏起来（失焦等）以后，下次打开从头来
 document.addEventListener('visibilitychange', () => {
   if (document.hidden && state !== 'opening') {
+    hideLive();
     clearAnimTimer();
     state = 'idle';
   }

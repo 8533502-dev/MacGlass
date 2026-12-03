@@ -156,9 +156,30 @@ function getResolvedTheme() {
 function syncLoginItem() {
   try {
     const enabled = Boolean(store && store.getState().settings && store.getState().settings.autoStart);
-    app.setLoginItemSettings({ openAtLogin: enabled });
+    // enabled：同时写「启动应用已允许」，任务管理器里被关掉过的也重新打开
+    app.setLoginItemSettings({ openAtLogin: enabled, enabled, path: process.execPath, args: [] });
+    if (enabled && process.platform === 'win32' && app.isPackaged) {
+      // Windows 默认把开机自启的软件推迟约 10 秒才启动：取消这个推迟，一登录就把桌面换好
+      require('child_process').execFile('reg', ['add', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Serialize', '/v', 'StartupDelayInMSec', '/t', 'REG_DWORD', '/d', '0', '/f'], { windowsHide: true }, () => { });
+    }
   } catch {
     // ignore in dev mode if restricted
+  }
+}
+
+// 进程优先级：MacGlass 的主进程、界面、显卡进程都设成「高」（不用「实时」，会抢系统本身导致整机卡死）。
+// 新开的界面进程隔一会儿补上；MacGlass 打开的别的软件按 Windows 规则仍是「正常」，不受影响
+const prioApplied = new Map();
+function applyProcessPriority() {
+  if (process.platform !== 'win32') return;
+  const on = !store || (store.getState().settings || {}).highPriority !== false;
+  const level = on ? require('os').constants.priority.PRIORITY_HIGH : require('os').constants.priority.PRIORITY_NORMAL;
+  try { win32.setHighPriority(on); } catch { }
+  const pids = [process.pid];
+  try { for (const m of app.getAppMetrics()) if (m && m.pid) pids.push(m.pid); } catch { }
+  for (const pid of pids) {
+    if (prioApplied.get(pid) === level) continue;
+    try { require('os').setPriority(pid, level); prioApplied.set(pid, level); } catch { }
   }
 }
 
@@ -336,7 +357,7 @@ async function applyDockWorkAreas(restore = false) {
       let p = { x: b.x + Math.round(b.width / 2), y: b.y + Math.round(b.height / 2) };
       if (typeof screen.dipToScreenPoint === 'function') p = screen.dipToScreenPoint(p);
       if (d.id !== primary.id && s.maximizeCoversMenubar === false) bars.push({ edge: 'top', x: p.x, y: p.y, px: Math.round(MENUBAR_H * sf) });
-      if (s.dockAutoHide === false && d.id === dockId) bars.push({ edge: 'bottom', x: p.x, y: p.y, px: Math.round(dockReserveDip(s) * sf) });
+      if (s.dockAutoHide !== true && d.id === dockId) bars.push({ edge: 'bottom', x: p.x, y: p.y, px: Math.round(dockReserveDip(s) * sf) });
     }
   }
   try {
@@ -362,7 +383,7 @@ function checkWorkAreaDrift() {
     const s = store.getState().settings || {};
     const d = screen.getPrimaryDisplay();
     const gap = (d.bounds.y + d.bounds.height) - (d.workArea.y + d.workArea.height);
-    if (s.dockAutoHide !== false && gap > 4 && Date.now() - APP_STARTED_AT > 10000) {
+    if (s.dockAutoHide === true && gap > 4 && Date.now() - APP_STARTED_AT > 10000) {
       checkWorkAreaDrift.lastGapFix = Date.now();
       checkWorkAreaDrift.gapFixes = (checkWorkAreaDrift.gapFixes || 0) + 1;
       diag.log('workarea-gap', { gap, wa: d.workArea, n: checkWorkAreaDrift.gapFixes });
@@ -373,7 +394,7 @@ function checkWorkAreaDrift() {
   if (Date.now() - lastWorkAreaFix < 5000) return;
   const s = store.getState().settings || {};
   const d = screen.getPrimaryDisplay();
-  const reserve = s.dockAutoHide === false ? Math.ceil(56 * (s.dockScale || 1) * 1.38) + 2 : 0;
+  const reserve = s.dockAutoHide !== true ? Math.ceil(56 * (s.dockScale || 1) * 1.38) + 2 : 0;
   const wantTop = d.bounds.y + MENUBAR_H;
   const wantBottom = d.bounds.y + d.bounds.height - reserve;
   const wa = d.workArea;
@@ -1432,6 +1453,7 @@ function createMissionControlWindow() {
     if (!win.isDestroyed() && win.isVisible()) win.hide();
   });
   win.on('hide', () => {
+    mcLiveHide();
     clearTimeout(mcHideTimer);
     if (windows.dock && !windows.dock.isDestroyed()) windows.dock.webContents.send('dock-pointer-out'); setTimeout(() => syncDockPointer(true), 30);
   });
@@ -1457,7 +1479,47 @@ function mcToDip(r) {
   return { left: Math.round(d.left - b.x), top: Math.round(d.top - b.y), right: Math.round(d.right - b.x), bottom: Math.round(d.bottom - b.y) };
 }
 
+// 调度中心里截不到画面的窗口：用系统实时缩略图盖在卡片上（见 win32-bridge-livethumb.cs）
+const mcLiveSnaps = new Map(); // hwnd -> 从实时画面取下来的图（下次打开先用它）
+let mcLiveOn = false;
+function onLiveThumbEvent(m) {
+  if (!m) return;
+  if (m.event === 'live-snap' && m.hwnd && m.path) {
+    mcLiveSnaps.set(String(m.hwnd), m.path);
+    const win = windows.missionControl;
+    if (win && !win.isDestroyed() && win.isVisible()) {
+      win.webContents.send('mission-control-show', { type: 'update', seq: mcSeq, stamp: Date.now(), thumbs: [{ hwnd: String(m.hwnd), thumbPath: m.path }] });
+    }
+  }
+  if (m.event === 'live-shown') diag.log('mc-live', { n: m.n });
+}
+function mcLiveShow(items) {
+  const win = windows.missionControl;
+  if (!win || win.isDestroyed() || !win.isVisible() || !Array.isArray(items) || !items.length) return;
+  if (process.platform !== 'win32' || typeof screen.dipToScreenRect !== 'function') return;
+  const b = win.getBounds();
+  const sf = (screen.getDisplayMatching(b) || screen.getPrimaryDisplay()).scaleFactor || 1;
+  const parts = [];
+  for (const it of items) {
+    if (!it || !/^\d+$/.test(String(it.hwnd)) || !(it.w > 8) || !(it.h > 8)) continue;
+    const r = screen.dipToScreenRect(win, { x: b.x + it.x, y: b.y + it.y, width: it.w, height: it.h });
+    parts.push([String(it.hwnd), Math.round(r.x), Math.round(r.y), Math.round(r.x + r.width), Math.round(r.y + r.height), Math.round(8 * sf)].join(','));
+  }
+  if (!parts.length) return;
+  if (win32.liveThumbSend('show ' + parts.join(';'))) {
+    mcLiveOn = true;
+    // 淡入完以后取一张下来，换到卡片底下（实时画面收起时卡片上就是这张图）
+    setTimeout(() => { if (mcLiveOn) win32.liveThumbSend('snap'); }, 300);
+  }
+}
+function mcLiveHide() {
+  if (!mcLiveOn) return;
+  mcLiveOn = false;
+  win32.liveThumbSend('hide');
+}
+
 function hideMissionControl() {
+  mcLiveHide();
   const win = windows.missionControl;
   if (win && !win.isDestroyed() && win.isVisible()) win.hide();
 }
@@ -1513,7 +1575,7 @@ async function toggleMissionControl(mode) {
         title: w.title || '',
         appName: w.appName || w.processName || '',
         iconPath: w.iconPath || '',
-        thumbPath: (fresh && fresh.path) || (meta && meta.path) || w.thumbPath || '',
+        thumbPath: (fresh && fresh.path) || (meta && meta.path) || mcLiveSnaps.get(key) || w.thumbPath || '',
         rect,
         z: i,
         isForeground: Boolean(w.isForeground),
@@ -1546,7 +1608,10 @@ async function toggleMissionControl(mode) {
       capP.then((res) => {
         if (seq !== mcSeq || win.isDestroyed() || !win.isVisible()) return;
         const thumbs = (res || []).filter((r) => r && r.ok && r.path).map((r) => ({ hwnd: String(r.hwnd), thumbPath: r.path, rect: mcToDip(r.rect) }));
-        if (thumbs.length) win.webContents.send('mission-control-show', { type: 'update', seq, stamp: Date.now(), thumbs });
+        // 没截到的（软件不让截、被挡着）：界面给这些卡片盖系统实时缩略图
+        const okSet = new Set(thumbs.map((t) => t.hwnd));
+        const failed = hwnds.filter((h) => !okSet.has(h));
+        if (thumbs.length || failed.length) win.webContents.send('mission-control-show', { type: 'update', seq, stamp: Date.now(), thumbs, failed });
       });
     }
   } catch {
@@ -2072,7 +2137,7 @@ function registerIpc() {
   ipcMain.handle('get-state', () => store.getState());
   ipcMain.handle('update-settings', async (_, patch) => {
     const next = store.updateSettings(patch);
-    if (typeof patch.hideWindowsTaskbar === 'boolean' || typeof patch.dockAutoHide === 'boolean' || typeof patch.maximizeCoversMenubar === 'boolean') {
+    if (typeof patch.hideWindowsTaskbar === 'boolean' || typeof patch.dockAutoHide === 'boolean' || typeof patch.maximizeCoversMenubar === 'boolean' || typeof patch.dockScale === 'number') {
       await applyTaskbarAndWorkArea();
     }
     if (typeof patch.quickLookEnabled === 'boolean') {
@@ -2087,6 +2152,10 @@ function registerIpc() {
     }
     if (typeof patch.autoStart === 'boolean') {
       syncLoginItem();
+    }
+    if (typeof patch.highPriority === 'boolean') {
+      prioApplied.clear();
+      applyProcessPriority();
     }
     if (typeof patch.themeMode === 'string') {
       broadcast('theme-update', getResolvedTheme());
@@ -2295,7 +2364,11 @@ function registerIpc() {
     // 'mac' = 整理（保持现有顺序重新对齐）；'sort:name|kind|modified|created|size' = 整理方式
     store.updateSettings({ macDesktopIcons: mode !== 'win' });
     let res;
-    if (mode === 'win') res = await win32.arrangeDesktop(mode);
+    if (mode === 'win') {
+      res = await win32.arrangeDesktop(mode);
+      // 排列区域让开菜单栏和小组件（见 desktopWinAreas）
+      setTimeout(() => tidyDesktopIcons(true), 400);
+    }
     else {
       const sf = getPrimaryScale();
       const sortBy = String(mode || '').startsWith('sort:') ? String(mode).slice(5) : '';
@@ -2399,6 +2472,8 @@ function registerIpc() {
   ipcMain.on('toggle-mission-control', (_, mode) => toggleMissionControl(mode));
   ipcMain.on('hide-mission-control', () => hideMissionControl());
   ipcMain.on('mission-control-ready', () => { if (mcReadyWaiter) mcReadyWaiter(); });
+  ipcMain.on('mc-live-show', (_, items) => mcLiveShow(items));
+  ipcMain.on('mc-live-hide', () => mcLiveHide());
   ipcMain.handle('switch-space', (_, dir) => win32.switchSpace(dir));
   ipcMain.handle('open-recycle-bin', () => win32.openRecycleBin());
   ipcMain.handle('empty-recycle-bin', () => win32.emptyRecycleBin());
@@ -3467,7 +3542,10 @@ app.whenReady().then(async () => {
   setTimeout(syncSecondaryTops, 1500);
   createDockWindow();
   setTimeout(() => { try { if (!windows.desktopMenu || windows.desktopMenu.isDestroyed()) createDesktopMenuWindow(); } catch { } }, 2500);
-  setTimeout(() => { try { if (win32.warmBridgeServers) win32.warmBridgeServers(); } catch { } }, 3000);
+  setTimeout(() => {
+    try { if (win32.warmBridgeServers) win32.warmBridgeServers(); } catch { }
+    try { if (win32.startLiveThumbHost) win32.startLiveThumbHost(onLiveThumbEvent); } catch { }
+  }, 3000);
   createControlCenterWindow();
   createSpotlightWindow();
   createLaunchpadWindow();
@@ -3575,6 +3653,8 @@ app.whenReady().then(async () => {
   });
   nativeTheme.on('updated', () => broadcast('theme-update', getResolvedTheme()));
   syncLoginItem();
+  applyProcessPriority();
+  setInterval(applyProcessPriority, 5000).unref();
   reportUpdateResult();
   setTimeout(() => refreshWallpaper(true), 1500);
   // 只在装好的正式版里自动上报（开发、测试时不传）
