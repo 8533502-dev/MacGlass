@@ -316,10 +316,13 @@ function updateAutoHideState() {
   if (shouldHide) hideTooltip();
 }
 
-let lastDockIgnore = true;
+// 主程序有时会自己把窗口改回穿透（截图遮罩结束、全屏收起菜单栏…）而网页不知道：同样的状态也每 0.4 秒重发一次，
+// 否则网页以为「正在接收点击」不再发，窗口却一直穿透，按钮全都点不了（1.0.4 修）
+let lastDockIgnore = true, lastDockIgnoreSent = 0;
 function setDockIgnore(ignore) {
-  if (ignore === lastDockIgnore) return;
-  lastDockIgnore = ignore;
+  const now = performance.now();
+  if (ignore === lastDockIgnore && now - lastDockIgnoreSent < 400) return;
+  lastDockIgnore = ignore; lastDockIgnoreSent = now;
   window.macShell.setIgnoreMouse('dock', ignore);
 }
 

@@ -122,10 +122,13 @@ function shortcutHtml(accel) {
 }
 
 // ───────────── 鼠标穿透（按 mousemove 命中测试） ─────────────
-let lastIgnoreState = true;
+// 主程序有时会自己把窗口改回穿透（截图遮罩结束、全屏收起菜单栏…）而网页不知道：同样的状态也每 0.4 秒重发一次，
+// 否则网页以为「正在接收点击」不再发，窗口却一直穿透，按钮全都点不了（1.0.4 修）
+let lastIgnoreState = true, lastIgnoreSent = 0;
 function setTopIgnore(ignore) {
-  if (ignore === lastIgnoreState) return;
-  lastIgnoreState = ignore;
+  const now = performance.now();
+  if (ignore === lastIgnoreState && now - lastIgnoreSent < 400) return;
+  lastIgnoreState = ignore; lastIgnoreSent = now;
   window.macShell.setIgnoreMouse('top', ignore);
 }
 
