@@ -785,11 +785,16 @@ async function getWallpaperInfo() {
 
 // 桌面图标按 macOS 排（右上角、菜单栏正下方开始，从右往左一列列排）。lastCount=-1 强制重排
 // avoid：桌面小组件占的位置（物理像素 "l,t,r,b;l,t,r,b"），图标排的时候跳过
-async function desktopMacLayout(topPx, bottomPx, lastCount = -1, sortBy = '', avoid = '') {
-  const args = ['desktop-mac-layout', String(Math.round(topPx)), String(Math.round(bottomPx)), String(lastCount)];
-  if (sortBy || avoid) args.push(String(sortBy || '-'));
-  if (avoid) args.push(String(avoid));
-  return runBridge(args, 10000);
+// pin：最近在桌面右键的位置（物理像素 {x, y}），新出现的图标放它附近；没有就放右上角往下第一个空位
+async function desktopMacLayout(topPx, bottomPx, lastCount = -1, sortBy = '', avoid = '', pin = null) {
+  const args = ['desktop-mac-layout', String(Math.round(topPx)), String(Math.round(bottomPx)), String(lastCount),
+    String(sortBy || '-'), String(avoid || '-'), pin ? `${Math.round(pin.x)},${Math.round(pin.y)}` : '-'];
+  // 常驻进程里跑（每次新开进程要 0.1 秒多，新图标会先在左上角闪一下）
+  return viaServer(quickServer, args, 10000);
+}
+// 桌面右键「粘贴」：check=true 只看剪贴板里有没有文件
+async function desktopPaste(check = false) {
+  return runBridge(check ? ['desktop-paste', 'check'] : ['desktop-paste'], check ? 4000 : 600000);
 }
 
 // 保留 Windows 图标布局时：桌面图标的排列区域（每块屏一块，物理像素屏幕坐标）+ 小组件位置
@@ -986,6 +991,7 @@ module.exports = {
   desktopClearTop,
   desktopWinFix,
   desktopMacLayout,
+  desktopPaste,
   systemPower,
   setTaskbarVisible,
   enforceTaskbarHidden,

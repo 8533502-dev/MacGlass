@@ -379,7 +379,7 @@ namespace MacGlassBridge
                         c == "window-rects" || c == "capture-many" || c == "wake-app" || c == "reveal-desktop" ||
                         c == "media" || c == "volume-get" || c == "volume-set" || c == "volume-mute-toggle" || c == "brightness-get" ||
                         c == "brightness-set" || c == "tile-window" || c == "kill-pid" || c == "show-desktop" || c == "space-left" ||
-                        c == "space-right" || c == "z-bottom" || c == "lock")
+                        c == "space-right" || c == "z-bottom" || c == "lock" || c == "desktop-mac-layout")
                     {
                         var buf = new StringWriter();
                         Console.SetOut(buf);
@@ -3157,6 +3157,23 @@ namespace MacGlassBridge
                             fgProcess = fgInfo.Name;
                             fgHwnd = fg.ToInt64().ToString();
                             fgMaximized = IsZoomed(fg);
+                            // 前台是对话框 / 弹出窗口（「打开文件」、设置小窗、右键菜单…）：看它属于的那个主窗口。
+                            // 主窗口铺满屏幕时照样算最大化 / 全屏，菜单栏和程序坞不会因为弹了个对话框就冒出来
+                            if (!fgMaximized && !isFullscreen)
+                            {
+                                IntPtr owner = fg;
+                                for (int k = 0; k < 6; k++)
+                                {
+                                    IntPtr o = GetWindow(owner, 4 /* GW_OWNER */);
+                                    if (o == IntPtr.Zero) break;
+                                    owner = o;
+                                }
+                                if (owner != IntPtr.Zero && owner != fg && IsWindowVisible(owner) && !IsIconic(owner))
+                                {
+                                    if (IsZoomed(owner)) fgMaximized = true;
+                                    else if (IsForegroundFullscreen(owner, excludePid)) isFullscreen = true;
+                                }
+                            }
                             RECT fgR, fgWin;
                             if (GetVisibleRect(fg, out fgR, out fgWin))
                             {

@@ -1245,7 +1245,7 @@ function pressTray(ic, el, button) {
   if (trayOpen) setTrayOpen(false);
   if (aboutOpen) setAboutOpen(false);
   if (expanded) setExpanded(false);
-  traySess = { id: ic.id, ic, el, button, mode: 'wait' };
+  traySess = { id: ic.id, ic, el, button, mode: 'wait', t0: performance.now() };
   el.classList.add('open');
   reportTrayRects(true);
   syncTips();
@@ -1375,6 +1375,8 @@ function onTrayMenuEvent(msg) {
       s.menuItems = normalizeChecks(nativeToItems(msg.items, []));
       openDropdown(`tray:${s.id}`, s.el);
       traySess = s;
+      // 按下到菜单画出来用了多久（诊断日志里看哪个应用慢）
+      if (s.t0) { const ms = Math.round(performance.now() - s.t0); s.t0 = 0; window.__trayLat = (window.__trayLat || []).concat([[s.ic.processName || s.id, 'menu', ms]]).slice(-20); if (window.macShell.diagLog) window.macShell.diagLog('tray-latency', { p: s.ic.processName, ms, how: 'menu' }); }
       s.el.classList.add('open');
       startMenuRectReports();
       menuEsc(true);
@@ -1383,6 +1385,7 @@ function onTrayMenuEvent(msg) {
       if ((s.mode === 'fallback' && openMenuKey) || openMenuKey === 'swap') closeDropdown();
       traySess = s;
       s.mode = 'native';
+      if (s.t0) { const ms = Math.round(performance.now() - s.t0); s.t0 = 0; window.__trayLat = (window.__trayLat || []).concat([[s.ic.processName || s.id, 'native', ms]]).slice(-20); if (window.macShell.diagLog) window.macShell.diagLog('tray-latency', { p: s.ic.processName, ms, how: 'native' }); }
       s.el.classList.add('open');
     }
   } else if (msg.event === 'menu-sub') {

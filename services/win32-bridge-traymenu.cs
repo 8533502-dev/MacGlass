@@ -117,6 +117,7 @@ namespace MacGlassBridge
 
             class Session
             {
+                public int ReadMs, ReadAt, ShownAt;
                 public TIcon Icon; public string Button; public DateTime Start; public HashSet<IntPtr> PreVisible;
                 public int Phase; // 0 等待, 5 正在读, 1 我们的菜单开着, 2 显示应用原来的菜单, 4 正在执行选择
                 public IntPtr Popup; public string PopupClass = ""; public string Method = "none"; public int ItemCount;
@@ -140,7 +141,7 @@ namespace MacGlassBridge
                 public DateTime LastMouseEmit = DateTime.MinValue; public int Replaced; public IntPtr PrevFg; public int ShowLag; public string HideTiming = ""; public int Rehid;
             }
 
-            class ReadResult { public Session S; public int Gen; public string Method = "none"; public List<Dictionary<string, object>> Items; public IntPtr HMenu; public Dictionary<string, object> Map; public string Error = ""; public int Level; public string ParentKey = ""; public int Tries; public int Nodes = -1; }
+            class ReadResult { public Session S; public int Gen; public string Method = "none"; public List<Dictionary<string, object>> Items; public IntPtr HMenu; public Dictionary<string, object> Map; public string Error = ""; public int Level; public string ParentKey = ""; public int Tries; public int Nodes = -1; public int ReadMs; }
 
             static Session session;
             static int savedMenuAnim = -1;
@@ -341,6 +342,7 @@ namespace MacGlassBridge
                         { "select", s.Select }, { "fail", s.Fail }, { "phase", s.Phase }, { "ms", (int)(DateTime.UtcNow - s.Start).TotalMilliseconds },
                         { "names", s.Names }, { "tries", s.Tries }, { "restore", s.Restore }, { "skipped", s.Skipped }, { "layout", s.Method.StartsWith("uia-layout") ? LastLayout : "" },
                         { "showLag", s.ShowLag }, { "hideTiming", s.HideTiming }, { "rehid", s.Rehid }, { "selectMs", s.SelectStart == DateTime.MinValue ? -1 : (int)(DateTime.UtcNow - s.SelectStart).TotalMilliseconds },
+                        { "readAt", s.ReadAt }, { "readMs", s.ReadMs }, { "shownAt", s.ShownAt },
                     });
                 }
                 catch { }
@@ -781,6 +783,7 @@ namespace MacGlassBridge
                 var t = new Thread(() =>
                 {
                     var res = new ReadResult { S = s, Gen = gen, Level = level, ParentKey = parentKey };
+                    var tRead = DateTime.UtcNow;
                     try
                     {
                         if (cls == "#32768")
@@ -795,9 +798,20 @@ namespace MacGlassBridge
                                 else res.Error = err + "; " + r2.Error;
                             }
                         }
-                        else ReadWithRetries(w, res, budget, strict, selfDrawn, hint);
+                        else
+                        {
+                            // Chromium / Electron 的菜单：先用它原生支持的 MSAA 读（UIA 要它现搭一层，约 0.4 秒），读不到再走老路
+                            if (strict)
+                            {
+                                var rm = new ReadResult { S = s, Gen = gen };
+                                try { ReadMsaa(w, rm); } catch (Exception ex) { rm.Error = "msaa " + ex.GetType().Name; }
+                                if (rm.Items != null) { res.Items = rm.Items; res.Map = rm.Map; res.Method = "msaa-first"; }
+                            }
+                            if (res.Items == null) ReadWithRetries(w, res, budget, strict, selfDrawn, hint);
+                        }
                     }
                     catch (Exception ex) { res.Error = ex.GetType().Name + ": " + ex.Message; res.Items = null; }
+                    res.ReadMs = (int)(DateTime.UtcNow - tRead).TotalMilliseconds;
                     readQueue.Enqueue(res);
                     PostMessageW(hwnd, WM_APP_MENU, new IntPtr(MSG_READ_DONE), IntPtr.Zero);
                 }) { IsBackground = true };
@@ -996,7 +1010,14 @@ namespace MacGlassBridge
                 var map = new Dictionary<string, object>();
                 var items = new List<Dictionary<string, object>>();
                 int count = 0;
-                WalkUia(root, items, map, prefix, 0, ref count, false);
+                // 先一次把整棵树连同要用的属性取回来（跨进程只问一次）；Chromium / Electron 的菜单这样从约 0.5 秒降到几十毫秒
+                AutomationElement croot = CacheTree(root);
+                if (croot != null)
+                {
+                    try { WalkUiaCached(croot, items, map, prefix, 0, ref count, false); res.Method = "uia-c"; }
+                    catch { items.Clear(); map.Clear(); count = 0; croot = null; }
+                }
+                if (croot == null) WalkUia(root, items, map, prefix, 0, ref count, false);
                 res.Nodes = count;
                 if (CountNamed(items) == 0 && generic)
                 {
@@ -1131,6 +1152,91 @@ namespace MacGlassBridge
                         list.Add(MakeItem(c.Name, "", false, c.Enabled, false));
                         map[key] = c.El;
                     }
+                }
+            }
+
+            static AutomationElement CacheTree(AutomationElement root)
+            {
+                try
+                {
+                    var cr = new CacheRequest();
+                    cr.TreeScope = TreeScope.Subtree;
+                    cr.TreeFilter = Automation.RawViewCondition;
+                    cr.AutomationElementMode = AutomationElementMode.Full;
+                    cr.Add(AutomationElement.ControlTypeProperty);
+                    cr.Add(AutomationElement.NameProperty);
+                    cr.Add(AutomationElement.AcceleratorKeyProperty);
+                    cr.Add(AutomationElement.IsEnabledProperty);
+                    cr.Add(AutomationElement.IsTogglePatternAvailableProperty);
+                    cr.Add(AutomationElement.IsSelectionItemPatternAvailableProperty);
+                    cr.Add(AutomationElement.IsExpandCollapsePatternAvailableProperty);
+                    cr.Add(TogglePattern.ToggleStateProperty);
+                    cr.Add(SelectionItemPattern.IsSelectedProperty);
+                    cr.Add(ExpandCollapsePattern.ExpandCollapseStateProperty);
+                    return root.GetUpdatedCache(cr);
+                }
+                catch { return null; }
+            }
+
+            static object CachedProp(AutomationElement e, AutomationProperty p)
+            {
+                try
+                {
+                    object v = e.GetCachedPropertyValue(p, true);
+                    return v == AutomationElement.NotSupported ? null : v;
+                }
+                catch { return null; }
+            }
+
+            // 和 WalkUia 一样的规则，只是全部读缓存（不再一项一项跨进程问）
+            static void WalkUiaCached(AutomationElement parent, List<Dictionary<string, object>> list, Dictionary<string, object> map, string prefix, int depth, ref int count, bool generic)
+            {
+                if (depth > 12 || count > 300) return;
+                AutomationElementCollection kids;
+                try { kids = parent.CachedChildren; } catch { return; }
+                if (kids == null) return;
+                foreach (AutomationElement child in kids)
+                {
+                    if (count > 300) break;
+                    count++;
+                    var ct = CachedProp(child, AutomationElement.ControlTypeProperty) as ControlType;
+                    if (ct == null) continue;
+                    string name = (CachedProp(child, AutomationElement.NameProperty) as string) ?? "";
+                    string acc = (CachedProp(child, AutomationElement.AcceleratorKeyProperty) as string) ?? "";
+                    object en = CachedProp(child, AutomationElement.IsEnabledProperty);
+                    bool enabled = !(en is bool) || (bool)en;
+                    bool isItem = ct == ControlType.MenuItem || (generic && (ct == ControlType.ListItem || ct == ControlType.Button ||
+                        ct == ControlType.CheckBox || ct == ControlType.RadioButton || ct == ControlType.Hyperlink || ct == ControlType.DataItem));
+                    if (ct == ControlType.Separator)
+                    {
+                        if (list.Count > 0 && !(bool)list[list.Count - 1]["separator"]) list.Add(MakeItem("", "", true, true, false));
+                    }
+                    else if (isItem)
+                    {
+                        if (name.Trim().Length > 0)
+                        {
+                            string key = prefix.Length == 0 ? list.Count.ToString() : prefix + "," + list.Count;
+                            bool isChecked = false, expandable = false;
+                            object ts = CachedProp(child, TogglePattern.ToggleStateProperty);
+                            if (ts is ToggleState) isChecked = (ToggleState)ts == ToggleState.On;
+                            if (!isChecked && ct == ControlType.MenuItem)
+                            {
+                                object sel = CachedProp(child, SelectionItemPattern.IsSelectedProperty);
+                                if (sel is bool) isChecked = (bool)sel;
+                            }
+                            object ec = CachedProp(child, ExpandCollapsePattern.ExpandCollapseStateProperty);
+                            if (ec is ExpandCollapseState) expandable = (ExpandCollapseState)ec != ExpandCollapseState.LeafNode;
+                            var d = MakeItem(name, acc, false, enabled, isChecked);
+                            var subs = new List<Dictionary<string, object>>();
+                            WalkUiaCached(child, subs, map, key, depth + 1, ref count, generic);
+                            TrimSeparators(subs);
+                            if (CountNamed(subs) > 0) d["submenu"] = subs;
+                            else if (expandable) d["lazySubmenu"] = true;
+                            map[key] = child;
+                            list.Add(d);
+                        }
+                    }
+                    else WalkUiaCached(child, list, map, prefix, depth + 1, ref count, generic);
                 }
             }
 
@@ -1324,6 +1430,9 @@ namespace MacGlassBridge
                 else if (res.Items != null && res.Method.StartsWith("uia-layout")) Learn(s, "layout");
                 s.Method = res.Method;
                 s.Tries = res.Tries;
+                s.ReadMs = res.ReadMs;
+                s.ReadAt = (int)(s.ReadStart - s.Start).TotalMilliseconds;
+                s.ShownAt = (int)(DateTime.UtcNow - s.Start).TotalMilliseconds;
                 if (res.Items == null)
                 {
                     s.Fail = res.Error;

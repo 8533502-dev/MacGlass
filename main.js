@@ -281,6 +281,34 @@ function desktopWinAreas() {
   return { rects: parts.join(';'), avoid };
 }
 
+let deskClipHasFiles = false; // 剪贴板里有复制 / 剪切的文件：桌面菜单的「粘贴」才能点
+let deskPin = null;
+let lastDeskLayout = null; // 最近一次桌面整理的结果（排查用）
+// 远程排查用：global.__mgDesk.last() 看最近一次摆放结果
+global.__mgDesk = { last: () => lastDeskLayout, pin: (x, y) => { deskPin = { x, y, at: Date.now() }; }, tidy: (f) => tidyDesktopIcons(f) }; // 最近一次在桌面空白处右键的位置（物理像素）和时间
+// 桌面文件夹一有新文件（粘贴、新建、下载到桌面）马上摆好位置，不等每 4 秒一次的轮询（不然会先在左上角出现一下）
+let deskWatchers = [];
+let deskWatchTimer = null;
+function watchDesktopFolders() {
+  for (const w of deskWatchers) { try { w.close(); } catch { } }
+  deskWatchers = [];
+  const dirs = [app.getPath('desktop'), process.env.PUBLIC ? path.join(process.env.PUBLIC, 'Desktop') : ''].filter(Boolean);
+  for (const d of dirs) {
+    try {
+      const w = fs.watch(d, { persistent: false }, () => {
+        clearTimeout(deskWatchTimer);
+        deskWatchTimer = setTimeout(() => {
+          tidyDesktopIcons(false);
+          // 资源管理器要过一会儿（实测最长约 2 秒）才把图标加进去：多看几次，加进来就马上摆好
+          for (const ms of [250, 600, 1100, 1800, 2600]) setTimeout(() => tidyDesktopIcons(false), ms);
+        }, 90);
+      });
+      w.on('error', () => { });
+      deskWatchers.push(w);
+    } catch { }
+  }
+}
+
 async function tidyDesktopIcons(force) {
   if (desktopTidyBusy || !store) return;
   const s = store.getState().settings || {};
@@ -304,9 +332,12 @@ async function tidyDesktopIcons(force) {
     // 小组件挪了 / 加了 / 删了：图标整体重排一次
     const avoidChanged = avoid !== lastAvoidSig;
     lastAvoidSig = avoid;
-    const r = await win32.desktopMacLayout(MENUBAR_H * sf, 96 * sf, force || avoidChanged ? -1 : desktopIconCount, '', avoid);
+    // 一分钟内在桌面右键过：新出现的图标（粘贴、新建）放到右键的位置
+    const pin = deskPin && Date.now() - deskPin.at < 60000 ? deskPin : null;
+    const r = await win32.desktopMacLayout(MENUBAR_H * sf, 96 * sf, force || avoidChanged ? -1 : desktopIconCount, '', avoid, pin);
     if (r && typeof r.count === 'number') desktopIconCount = r.count;
     if (r && (r.moved || r.relayout)) diag.log('desktop-layout', r);
+    lastDeskLayout = r;
   } catch { } finally {
     desktopTidyBusy = false;
   }
@@ -337,6 +368,9 @@ async function applyTaskbarAndWorkArea() {
   setTimeout(() => { applyDockWorkAreas().catch(() => { }); }, 1200);
 }
 
+function dockReservesBottom(s) {
+  return s.dockAutoHide !== true && s.maximizeCoversMenubar === false;
+}
 function dockReserveDip(s) {
   return Math.ceil(56 * (s.dockScale || 1) * 1.38) + 2;
 }
@@ -357,7 +391,8 @@ async function applyDockWorkAreas(restore = false) {
       let p = { x: b.x + Math.round(b.width / 2), y: b.y + Math.round(b.height / 2) };
       if (typeof screen.dipToScreenPoint === 'function') p = screen.dipToScreenPoint(p);
       if (d.id !== primary.id && s.maximizeCoversMenubar === false) bars.push({ edge: 'top', x: p.x, y: p.y, px: Math.round(MENUBAR_H * sf) });
-      if (s.dockAutoHide !== true && d.id === dockId) bars.push({ edge: 'bottom', x: p.x, y: p.y, px: Math.round(dockReserveDip(s) * sf) });
+      // 「最大化铺满整个屏幕」开着（默认）：底部不给程序坞留位置，最大化的窗口铺满，程序坞跟着收起、碰底边再出来（同菜单栏）
+      if (dockReservesBottom(s) && d.id === dockId) bars.push({ edge: 'bottom', x: p.x, y: p.y, px: Math.round(dockReserveDip(s) * sf) });
     }
   }
   try {
@@ -383,7 +418,7 @@ function checkWorkAreaDrift() {
     const s = store.getState().settings || {};
     const d = screen.getPrimaryDisplay();
     const gap = (d.bounds.y + d.bounds.height) - (d.workArea.y + d.workArea.height);
-    if (s.dockAutoHide === true && gap > 4 && Date.now() - APP_STARTED_AT > 10000) {
+    if (!dockReservesBottom(s) && gap > 4 && Date.now() - APP_STARTED_AT > 10000) {
       checkWorkAreaDrift.lastGapFix = Date.now();
       checkWorkAreaDrift.gapFixes = (checkWorkAreaDrift.gapFixes || 0) + 1;
       diag.log('workarea-gap', { gap, wa: d.workArea, n: checkWorkAreaDrift.gapFixes });
@@ -1817,6 +1852,7 @@ function desktopMenuItems() {
   const s = store.getState().settings;
   return [
     { id: 'new-folder', label: '新建文件夹' },
+    { id: 'paste', label: '粘贴', disabled: !deskClipHasFiles },
     { id: 'refresh', label: '刷新' },
     { sep: true },
     { id: 'wallpaper', label: '更改墙纸…' },
@@ -1851,6 +1887,12 @@ function openDesktopMenu(px, py) {
   if (!win || win.isDestroyed()) win = createDesktopMenuWindow();
   desktopMenuOwner = null;
   desktopMenuAt = { x: px, y: py };
+  deskPin = { x: px, y: py, at: Date.now() };
+  // 剪贴板里有没有文件：资源管理器复制文件时会放 FileNameW / Shell IDList Array 这些格式
+  try {
+    const f = clipboard.availableFormats().map((x) => String(x).toLowerCase());
+    deskClipHasFiles = f.some((x) => x.includes('filename') || x.includes('shell idlist') || x === 'text/uri-list');
+  } catch { deskClipHasFiles = false; }
   desktopMenuDip = process.platform === 'win32' ? screen.screenToDipPoint({ x: px, y: py }) : { x: px, y: py };
   const send = () => win.webContents.send('desktop-menu-open', { theme: getResolvedTheme(), items: desktopMenuItems() });
   if (win.webContents.isLoading()) win.webContents.once('did-finish-load', send);
@@ -1912,7 +1954,12 @@ ipcMain.on('desktop-menu-choose', async (_, id) => {
       let name = '未命名文件夹';
       for (let i = 2; fs.existsSync(path.join(dir, name)); i++) name = `未命名文件夹 ${i}`;
       fs.mkdirSync(path.join(dir, name));
-      setTimeout(() => tidyDesktopIcons(true), 600);
+      // 和 macOS 一样：新文件夹出现在右键的位置
+      setTimeout(() => tidyDesktopIcons(false), 150);
+    } else if (id === 'paste') {
+      if (deskPin) deskPin.at = Date.now();
+      await win32.desktopPaste(false);
+      setTimeout(() => tidyDesktopIcons(false), 150);
     } else if (id === 'refresh') {
       await win32.runBridge(['desktop-refresh']);
       setTimeout(() => tidyDesktopIcons(true), 800);
@@ -2699,11 +2746,12 @@ function syncTopVisibilityInFullscreen() {
   const relY = pt.y - bounds.y;
 
   // macOS：整条上沿都能把菜单栏叫出来（窗口的标题栏会跟着让到菜单栏下面，— □ × 不会被挡）
-  const inTopSlideZone = relY <= 2 && relX >= 0 && relX < bounds.width;
+  const inTopSlideZone = relY <= 0 && relY >= -1 && relX >= 0 && relX < bounds.width;
 
   if (inTopSlideZone) {
     if (!topEdgeDwellSince) topEdgeDwellSince = Date.now();
-    if (Date.now() - topEdgeDwellSince >= 140) {
+    // 停稳 0.45 秒才滑下来（和 macOS 全屏一样）：去点浏览器标签页、截图从最上面开始框选时一扫而过，不会被菜单栏挡住
+    if (Date.now() - topEdgeDwellSince >= 450) {
       isTopHoveredInFs = true;
     }
   } else {
@@ -3661,6 +3709,7 @@ app.whenReady().then(async () => {
   if (app.isPackaged) diag.start(diagCtx());
   setTimeout(() => { if (!isQuitting) startMenubarTrayHost(); }, 2500);
   setTimeout(() => tidyDesktopIcons(true), 4000);
+  setTimeout(() => { try { watchDesktopFolders(); } catch { } }, 5000);
 
   // Silent cloud update check 6 seconds after startup (if configured)
   setTimeout(async () => {

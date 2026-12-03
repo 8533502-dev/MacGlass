@@ -329,8 +329,11 @@ function updateAutoHideState() {
   // 自动隐藏（默认关）：打开时和 macOS 一样，鼠标不在程序坞上就收起，碰屏幕底边再出来；关着时一直显示，只有全屏时收起
   const autoHideOn = Boolean(appState && appState.settings && appState.settings.dockAutoHide === true);
   // 全屏（设置里「全屏时自动隐藏」默认开）：不管程序坞自动隐藏开没开都收起来，碰底边再出来
-  const fsHide = Boolean(systemInfo && systemInfo.isFullscreen) && !(appState && appState.settings && appState.settings.fullscreenAutoHide === false);
-  const shouldHide = (autoHideOn || (fsHide && fgHere)) && Date.now() > genieHoldUntil && !isHoveringDock && !isHoveringPopover && !isEdgeRevealed && !ctxOpen && !winPopoverOpen && !dlPopoverOpen && !drag;
+  const st = (appState && appState.settings) || {};
+  const fsHide = Boolean(systemInfo && systemInfo.isFullscreen) && st.fullscreenAutoHide !== false;
+  // 最大化的窗口铺满整个屏幕（设置默认开）：和全屏一样让开，鼠标碰底边再滑出来
+  const maxHide = Boolean(systemInfo && systemInfo.fgMaximized) && st.maximizeCoversMenubar !== false;
+  const shouldHide = (autoHideOn || ((fsHide || maxHide) && fgHere)) && Date.now() > genieHoldUntil && !isHoveringDock && !isHoveringPopover && !isEdgeRevealed && !ctxOpen && !winPopoverOpen && !dlPopoverOpen && !drag;
   dockShell.classList.toggle('auto-hidden', shouldHide);
   if (shouldHide) hideTooltip();
 }
