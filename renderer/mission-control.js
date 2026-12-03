@@ -291,13 +291,11 @@ function close(targetIdx) {
     t.el.style.transform = transformTo(t.slot, t.real);
   });
   setSel(-1);
+  // 飞回去的同时就把选中的窗口切到前面（调度中心盖在最上面，看不出来），动画放完马上收起，不再等
+  const focusP = target ? Promise.resolve().then(() => shell.focusWindow(target.hwnd)).catch(() => { }) : null;
   animTimer = setTimeout(async () => {
     if (seq !== mySeq) return;
-    if (target) {
-      try {
-        await Promise.race([shell.focusWindow(target.hwnd), new Promise((r) => setTimeout(r, 700))]);
-      } catch { }
-    }
+    if (focusP) await Promise.race([focusP, new Promise((r) => setTimeout(r, 250))]);
     if (seq !== mySeq) return;
     state = 'idle';
     shell.hideMissionControl();

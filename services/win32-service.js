@@ -132,6 +132,27 @@ const motionServer = createBridgeServer('motion');
 // 点 Dock / 标题栏要马上见效的窗口操作（最小化、还原、最大化、关闭、截窗口）也走常驻进程：
 // 以前每次新开一个 win32-bridge.exe，别人电脑上杀毒软件一扫，每下多等几百毫秒，看起来就是「点了没反应 / 神奇效果卡一下」（1.0.5）
 const actionServer = createBridgeServer('actions');
+// 调度中心：取窗口位置和批量截图各一个常驻进程（以前每按一次 F3 都现开一个进程，光启动就要 0.2~0.4 秒）
+const mcRectServer = createBridgeServer('mc-rects');
+const mcCaptureServer = createBridgeServer('mc-capture');
+// 点一下就要有反应的命令（音量、亮度、媒体键、平铺、切桌面、强制退出…）也走常驻进程；唤醒应用和露出桌面会等一会儿，各用一个，不挡别的
+const quickServer = createBridgeServer('quick');
+const wakeServer = createBridgeServer('wake');
+const revealServer = createBridgeServer('reveal');
+async function viaServer(server, args, timeoutMs = 4000) {
+  const r = await server.request(args, timeoutMs).catch(() => null);
+  if (r && !r.error) return r;
+  return runBridge(args, timeoutMs); // 常驻进程不行就退回老办法
+}
+// 启动后先把常驻进程开好，第一次按 F3、点按钮也不用等
+function warmBridgeServers() {
+  mcRectServer.request(['window-rects'], 3000).catch(() => { });
+  mcCaptureServer.request(['capture-many', '1280'], 3000).catch(() => { });
+  actionServer.request(['window-normal-rect', '0'], 3000).catch(() => { });
+  quickServer.request(['volume-get'], 4000).catch(() => { });
+  wakeServer.request(['window-normal-rect', '0'], 3000).catch(() => { });
+  revealServer.request(['window-normal-rect', '0'], 3000).catch(() => { });
+}
 async function bridgeAction(args, timeoutMs = 3000) {
   const r = await actionServer.request(args, timeoutMs);
   if (r && r.error) return runBridge(args, timeoutMs); // 常驻进程不行就退回老办法
@@ -491,7 +512,7 @@ async function listTrayApps() {
 }
 
 async function wakeApp(pid, name, exePath, hwnd = 0) {
-  return runBridge(['wake-app', String(pid || 0), String(name || ''), String(exePath || ''), String(hwnd || 0)]);
+  return viaServer(wakeServer, ['wake-app', String(pid || 0), String(name || ''), String(exePath || ''), String(hwnd || 0)], 8000);
 }
 
 async function extractIcon(filePath) {
@@ -501,7 +522,7 @@ async function extractIcon(filePath) {
 }
 
 async function killPid(pid) {
-  return runBridge(['kill-pid', String(pid)]);
+  return viaServer(quickServer, ['kill-pid', String(pid)]);
 }
 
 async function arrangeDesktop(mode = 'mac') {
@@ -551,29 +572,29 @@ async function pinTopmostBounds(hwnd, x, y, w, h) {
 }
 
 async function sendMediaKey(action) {
-  return runBridge(['media', String(action)]);
+  return viaServer(quickServer, ['media', String(action)]);
 }
 
 async function getVolume() {
-  const res = await runBridge(['volume-get']);
+  const res = await viaServer(quickServer, ['volume-get']);
   return res && typeof res.volume === 'number' ? res : { ok: false, volume: 50, muted: false };
 }
 
 async function setVolume(pct) {
-  return runBridge(['volume-set', String(Math.max(0, Math.min(100, Math.round(pct))))]);
+  return viaServer(quickServer, ['volume-set', String(Math.max(0, Math.min(100, Math.round(pct))))]);
 }
 
 async function toggleMute() {
-  return runBridge(['volume-mute-toggle']);
+  return viaServer(quickServer, ['volume-mute-toggle']);
 }
 
 async function getBrightness() {
-  const res = await runBridge(['brightness-get']);
+  const res = await viaServer(quickServer, ['brightness-get']);
   return res && typeof res.brightness === 'number' ? res : { ok: false, supported: false, brightness: 80 };
 }
 
 async function setBrightness(pct) {
-  return runBridge(['brightness-set', String(Math.max(5, Math.min(100, Math.round(pct))))]);
+  return viaServer(quickServer, ['brightness-set', String(Math.max(5, Math.min(100, Math.round(pct))))]);
 }
 
 // 正在播放：常驻一个 PowerShell（smtc-reader.ps1 -Loop），每次要数据写一行、读回一行 JSON。
@@ -671,16 +692,16 @@ function scanLocalFiles() {
 }
 
 async function lockScreen() {
-  return runBridge(['lock']);
+  return viaServer(quickServer, ['lock']);
 }
 
 async function showDesktop() {
-  return runBridge(['show-desktop']);
+  return viaServer(quickServer, ['show-desktop']);
 }
 
 // macOS「点按墙纸以显示桌面」：on 把窗口推到屏幕两边，off 滑回原位（原位置 bridge 记在临时文件里）
 async function revealDesktop(mode) {
-  return runBridge(['reveal-desktop', mode === 'on' ? 'on' : 'off']);
+  return viaServer(revealServer, ['reveal-desktop', mode === 'on' ? 'on' : 'off']);
 }
 function revealDesktopOffSync() {
   if (!fs.existsSync(BRIDGE_PATH)) return;
@@ -692,7 +713,7 @@ async function missionControl() {
 }
 
 async function switchSpace(dir) {
-  return runBridge([dir === 'left' ? 'space-left' : 'space-right']);
+  return viaServer(quickServer, [dir === 'left' ? 'space-left' : 'space-right']);
 }
 
 // 开始菜单快捷方式 + 商店应用，整理成干净的清单（见 app-catalog.js）；新 bridge 不可用时退回老接口
@@ -717,6 +738,10 @@ async function desktopMacLayout(topPx, bottomPx, lastCount = -1, sortBy = '', av
   return runBridge(args, 10000);
 }
 
+// 保留 Windows 图标布局时：桌面图标的排列区域（每块屏一块，物理像素屏幕坐标）+ 小组件位置
+async function desktopWinFix(rects, avoid) {
+  return sysInfoServer.request(['desktop-win-fix', rects, avoid || '-'], 4000);
+}
 async function desktopClearTop(px) {
   return sysInfoServer.request(['desktop-clear-top', String(Math.round(px))], 4000);
 }
@@ -839,7 +864,7 @@ function listDownloadsStack() {
 }
 
 async function tileWindow(hwnd, mode) {
-  return runBridge(['tile-window', String(hwnd), String(mode || 'fill')]);
+  return viaServer(quickServer, ['tile-window', String(hwnd), String(mode || 'fill')]);
 }
 
 async function captureWindow(hwnd) {
@@ -858,13 +883,20 @@ function stopBridgeServers() {
   windowsServer.stop();
   motionServer.stop();
   actionServer.stop();
+  mcRectServer.stop();
+  mcCaptureServer.stop();
+  quickServer.stop();
+  wakeServer.stop();
+  revealServer.stop();
 }
 
 // 调度中心：一次截好多个窗口（一个进程、并行截），返回 [{hwnd, ok, path, rect}]（rect 是物理像素的可见区域）
 async function captureMany(hwnds, maxW = 1280) {
   const ids = (hwnds || []).map((h) => String(h)).filter((h) => /^\d+$/.test(h) && h !== '0');
   if (!ids.length) return [];
-  const res = await runBridge(['capture-many', String(Math.round(maxW) || 1280), ...ids], 6000);
+  const args = ['capture-many', String(Math.round(maxW) || 1280), ...ids];
+  let res = await mcCaptureServer.request(args, 6000).catch(() => null);
+  if (!Array.isArray(res)) res = await runBridge(args, 6000);
   return Array.isArray(res) ? res : [];
 }
 
@@ -872,7 +904,8 @@ async function captureMany(hwnds, maxW = 1280) {
 async function windowRects(hwnds) {
   const ids = (hwnds || []).map((h) => String(h)).filter((h) => /^\d+$/.test(h) && h !== '0');
   if (!ids.length) return [];
-  const res = await runBridge(['window-rects', ...ids], 2500);
+  let res = await mcRectServer.request(['window-rects', ...ids], 1500).catch(() => null);
+  if (!Array.isArray(res)) res = await runBridge(['window-rects', ...ids], 2500);
   return Array.isArray(res) ? res : [];
 }
 
@@ -889,8 +922,10 @@ module.exports = {
   startMacKeys,
   stopMacKeys,
   stopBridgeServers,
+  warmBridgeServers,
   getWallpaperInfo,
   desktopClearTop,
+  desktopWinFix,
   desktopMacLayout,
   systemPower,
   setTaskbarVisible,
@@ -953,7 +988,7 @@ module.exports = {
 // 桌面小组件窗口压回最底层（在所有应用窗口后面，桌面之上）。hwnd 是十进制字符串
 async function zBottom(hwnd) {
   if (!hwnd || hwnd === '0') return { ok: false };
-  return runBridge(['z-bottom', String(hwnd)], 3000);
+  return viaServer(quickServer, ['z-bottom', String(hwnd)], 3000);
 }
 module.exports.zBottom = zBottom;
 

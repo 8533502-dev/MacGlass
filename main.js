@@ -226,12 +226,54 @@ function widgetAvoid() {
     .join(';');
 }
 
+// 每块屏的图标排列区域（物理像素屏幕坐标）：系统工作区，顶边让开这块屏的菜单栏；
+// 主屏有小组件时，从小组件所在的一侧切掉一条（四个方向里留下面积最大的那种切法）
+function desktopWinAreas() {
+  if (process.platform !== 'win32' || typeof screen.dipToScreenRect !== 'function') return {};
+  const parts = [];
+  const prim = screen.getPrimaryDisplay();
+  const avoid = widgetAvoid();
+  const wr = avoid ? avoid.split(';').map((t) => t.split(',').map(Number)).filter((v) => v.length === 4 && v.every(Number.isFinite)) : [];
+  for (const d of screen.getAllDisplays()) {
+    const b = screen.dipToScreenRect(null, d.bounds);
+    const w = screen.dipToScreenRect(null, d.workArea);
+    const sf = d.scaleFactor || 1;
+    let l = w.x, t = Math.max(w.y, b.y + Math.round(MENUBAR_H * sf)), r = w.x + w.width, btm = w.y + w.height;
+    if (d.id === prim.id && wr.length) {
+      const inside = wr.filter((q) => q[0] < r && q[2] > l && q[1] < btm && q[3] > t);
+      if (inside.length) {
+        const bl = Math.min(...inside.map((q) => q[0])), bt = Math.min(...inside.map((q) => q[1]));
+        const br = Math.max(...inside.map((q) => q[2])), bb = Math.max(...inside.map((q) => q[3]));
+        const gap = Math.round(8 * sf);
+        const opts = [
+          { area: (bl - gap - l) * (btm - t), set: () => { r = bl - gap; } },
+          { area: (r - br - gap) * (btm - t), set: () => { l = br + gap; } },
+          { area: (r - l) * (btm - bb - gap), set: () => { t = bb + gap; } },
+          { area: (r - l) * (bt - gap - t), set: () => { btm = bt - gap; } },
+        ].sort((a, c) => c.area - a.area);
+        if (opts[0].area > 0) opts[0].set();
+      }
+    }
+    if (r - l < 100 || btm - t < 100) return {};
+    parts.push([l, t, r, btm].map((v) => Math.round(v)).join(','));
+  }
+  return { rects: parts.join(';'), avoid };
+}
+
 async function tidyDesktopIcons(force) {
   if (desktopTidyBusy || !store) return;
   const s = store.getState().settings || {};
   if (s.macDesktopIcons === false) {
-    // 按 Windows 方式：只保证不压在菜单栏下面
-    win32.desktopClearTop(Math.ceil(36 * getPrimaryScale())).catch(() => { });
+    // 按 Windows 方式排：把桌面图标的排列区域改成「每块屏让开菜单栏，主屏让开小组件」，系统自己排（自动排列、对齐网格都照样用）
+    desktopTidyBusy = true;
+    try {
+      const { rects, avoid } = desktopWinAreas();
+      const r = rects ? await win32.desktopWinFix(rects, avoid) : null;
+      if (!r || r.error) await win32.desktopClearTop(Math.ceil(36 * getPrimaryScale())).catch(() => { });
+      else if (r.changed || r.moved) diag.log('desktop-winfix', r);
+    } catch { } finally {
+      desktopTidyBusy = false;
+    }
     return;
   }
   desktopTidyBusy = true;
@@ -1607,7 +1649,8 @@ function onDesktopMouseEvent(msg) {
       const meta = liveWindowMeta.get(hwnd);
       fresh = meta && meta.path && meta.rect && Date.now() - (meta.t || 0) < 1000 ? meta : null;
     }
-    const run = genie ? genie.minimize(hwnd, fresh) : win32.minimizeWindow(hwnd);
+    const info = Array.isArray(mcWindowCache) ? mcWindowCache.find((w) => w && String(w.hwnd) === hwnd) : null;
+    const run = genie ? genie.minimize(hwnd, fresh, info) : win32.minimizeWindow(hwnd);
     Promise.resolve(run).catch(() => win32.minimizeWindow(hwnd).catch(() => { }));
     return;
   }
@@ -2294,7 +2337,8 @@ function registerIpc() {
   });
 
   ipcMain.handle('minimize-window', async (_, hwnd) => {
-    if (genie) return genie.minimize(hwnd);
+    const info = Array.isArray(mcWindowCache) ? mcWindowCache.find((w) => w && String(w.hwnd) === String(hwnd)) : null;
+    if (genie) return genie.minimize(hwnd, null, info);
     return win32.minimizeWindow(hwnd);
   });
   ipcMain.handle('maximize-toggle', (_, hwnd) => win32.toggleMaximizeWindow(hwnd));
@@ -3423,6 +3467,7 @@ app.whenReady().then(async () => {
   setTimeout(syncSecondaryTops, 1500);
   createDockWindow();
   setTimeout(() => { try { if (!windows.desktopMenu || windows.desktopMenu.isDestroyed()) createDesktopMenuWindow(); } catch { } }, 2500);
+  setTimeout(() => { try { if (win32.warmBridgeServers) win32.warmBridgeServers(); } catch { } }, 3000);
   createControlCenterWindow();
   createSpotlightWindow();
   createLaunchpadWindow();

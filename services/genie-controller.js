@@ -270,16 +270,25 @@ function createGenieController({ getWindows, screen, win32, store, getScale, ref
 
   // Dock 上点「最小化」或右键菜单
   // pre：调用方手上已有的新鲜快照 { path, rect(DIP) }，有就不再截图
-  async function minimize(hwnd, pre) {
+  async function minimize(hwnd, pre, info) {
     const key = String(hwnd);
     handledAt.set(key, Date.now());
     if (onMinimized) onMinimized(key);
     if (effect() === 'none') return win32.minimizeWindow(hwnd);
-    const snap = pre && pre.path && pre.rect ? { path: pre.path, rect: null } : await win32.captureWindow(hwnd);
-    const rect = pre && pre.rect ? pre.rect : (snap && toDip(snap.rect));
-    if (!snap || !snap.path || !rect) return win32.minimizeWindow(hwnd);
-    snapshots.set(key, { path: snap.path, rect });
-    const anim = await animateIn(key, snap.path, rect);
+    let snap = pre && pre.path && pre.rect ? { path: pre.path, rect: null } : await win32.captureWindow(hwnd).catch(() => null);
+    let rect = pre && pre.rect ? pre.rect : (snap && toDip(snap.rect));
+    let card = false;
+    if (!snap || !snap.path || !rect) {
+      // 截不到（软件不让截、被挡住）：按窗口的位置播一张带应用图标的卡片，不放黑图或别的窗口
+      let pr = null;
+      try { pr = await win32.windowNormalRect(hwnd); } catch { }
+      rect = pr ? toDip(pr) : null;
+      if (!rect) return win32.minimizeWindow(hwnd);
+      snap = { path: (info && info.iconPath) || '' };
+      card = true;
+    }
+    snapshots.set(key, { path: snap.path, rect, card });
+    const anim = await animateIn(key, snap.path, rect, card);
     await anim.ready; // 动画第一帧已经盖在窗口上，窗口再消失就看不出空档
     pauseSys();
     let res;

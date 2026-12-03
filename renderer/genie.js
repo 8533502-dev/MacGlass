@@ -278,9 +278,13 @@ async function play(payload) {
   const done = () => window.macShell.genieDone(id);
   try {
     if (!initGl() || !payload || !payload.rect || !payload.target || (!payload.card && !payload.dataUrl && !payload.imgPath)) throw new Error('bad payload');
-    const img = payload.card
-      ? await makeCard(payload)
-      : await loadImage(payload.dataUrl || window.macShell.fileUrl(payload.imgPath, Date.now()));
+    let img;
+    if (payload.card) img = await makeCard(payload);
+    else {
+      // 截图文件读不到（被清掉了）：退回卡片，动画照样播
+      try { img = await loadImage(payload.dataUrl || window.macShell.fileUrl(payload.imgPath, Date.now())); }
+      catch { img = await makeCard({ ...payload, imgPath: payload.iconPath || '', dataUrl: '' }); }
+    }
     if (currentId !== id) return;
     if (img.decode) await img.decode().catch(() => {});
     uploadTexture(img);

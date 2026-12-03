@@ -374,8 +374,12 @@ namespace MacGlassBridge
                 {
                     var argList = Json.Deserialize<List<string>>(line);
                     string c = argList.Count > 0 ? argList[0] : "";
-                    if (c == "system-info" || c == "windows" || c == "wallpaper" || c == "desktop-clear-top" || c == "window-shift" ||
-                        c == "focus" || c == "minimize" || c == "maximize-toggle" || c == "capture-window" || c == "close" || c == "window-normal-rect")
+                    if (c == "system-info" || c == "windows" || c == "wallpaper" || c == "desktop-clear-top" || c == "window-shift" || c == "desktop-win-fix" ||
+                        c == "focus" || c == "minimize" || c == "maximize-toggle" || c == "capture-window" || c == "close" || c == "window-normal-rect" ||
+                        c == "window-rects" || c == "capture-many" || c == "wake-app" || c == "reveal-desktop" ||
+                        c == "media" || c == "volume-get" || c == "volume-set" || c == "volume-mute-toggle" || c == "brightness-get" ||
+                        c == "brightness-set" || c == "tile-window" || c == "kill-pid" || c == "show-desktop" || c == "space-left" ||
+                        c == "space-right" || c == "z-bottom" || c == "lock")
                     {
                         var buf = new StringWriter();
                         Console.SetOut(buf);
@@ -2224,8 +2228,9 @@ namespace MacGlassBridge
                         {
                             try
                             {
-                                g.CopyFromScreen(win.Left, win.Top, 0, 0, new Size(ww, wh), CopyPixelOperation.SourceCopy);
-                                ok = true;
+                                if (IsIconic(hWnd) || !WindowShowsAt(hWnd, vis)) return false;
+                                if (!ScreenCopy(g, win.Left, win.Top, ww, wh)) return false;
+                                ok = !IsIconic(hWnd) && WindowShowsAt(hWnd, vis);
                             }
                             catch { }
                         }
@@ -2245,15 +2250,33 @@ namespace MacGlassBridge
                             g4.DrawImage(small, new Rectangle(0, 0, ww, wh), new Rectangle(0, 0, lw, lh), GraphicsUnit.Pixel);
                         }
                     }
-                    // 有的软件（微信、部分 Qt/Chromium/游戏引擎做的）PrintWindow 截出来一片黑：窗口在屏幕上看得见时，直接从屏幕上取这块
-                    if (WinFix.LooksBlank(full) && WindowShowsAt(hWnd, vis))
+                    // 有的软件 PrintWindow 截出来是一片黑或一片底色（分层窗口：微信 3.x、网易云音乐、QQ、钉钉这类自己画界面的；
+                    // 部分 Qt/Chromium/游戏引擎用显卡直接出画面的）。窗口在屏幕上整块露着时，直接从屏幕上取这块；
+                    // 取完再核对一遍窗口还在原地、没被最小化、没被挡住（点「—」那一下窗口正在缩下去，取到的会是后面的窗口），
+                    // 对不上就当没截到：不存黑图、不存别的窗口，界面继续用上一张好的，没有就用应用图标卡片
+                    // MACGLASS_TEST_BLANK=1：测试用，把 PrintWindow 的结果当成黑图，走下面的从屏幕取 / 作废流程
+                    if (WinFix.LooksBlank(full) || Environment.GetEnvironmentVariable("MACGLASS_TEST_BLANK") == "1")
                     {
-                        try
+                        bool good = false;
+                        if (!IsIconic(hWnd) && WindowShowsAt(hWnd, vis))
                         {
-                            using (var g2 = Graphics.FromImage(full))
-                                g2.CopyFromScreen(win.Left, win.Top, 0, 0, new Size(ww, wh), CopyPixelOperation.SourceCopy);
+                            try
+                            {
+                                using (var g2 = Graphics.FromImage(full))
+                                    if (!ScreenCopy(g2, win.Left, win.Top, ww, wh)) throw new Exception("blt");
+                                RECT vis2, win2;
+                                good = !IsIconic(hWnd) && IsWindowVisible(hWnd) && GetVisibleRect(hWnd, out vis2, out win2)
+                                    && vis2.Left == vis.Left && vis2.Top == vis.Top && vis2.Right == vis.Right && vis2.Bottom == vis.Bottom
+                                    && WindowShowsAt(hWnd, vis) && !WinFix.LooksBlank(full);
+                            }
+                            catch { good = false; }
                         }
-                        catch { }
+                        if (!good)
+                        {
+                            // 以前存下的黑图 / 截错的图删掉，免得界面一直拿来用
+                            try { if (File.Exists(outPath)) File.Delete(outPath); } catch { }
+                            return false;
+                        }
                     }
                     int ox = Math.Max(0, vis.Left - win.Left), oy = Math.Max(0, vis.Top - win.Top);
                     int cw = Math.Min(vw, ww - ox), ch = Math.Min(vh, wh - oy);
@@ -2283,6 +2306,17 @@ namespace MacGlassBridge
         }
 
         [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(POINT p);
+        [DllImport("gdi32.dll")] private static extern bool BitBlt(IntPtr dst, int x, int y, int w, int h, IntPtr src, int sx, int sy, uint rop);
+
+        // 从屏幕上取一块（SRCCOPY | CAPTUREBLT：分层窗口也取进来）。.NET 的 CopyFromScreen 不认组合的取法参数，会直接报错
+        static bool ScreenCopy(Graphics g, int x, int y, int w, int h)
+        {
+            IntPtr src = GetDC(IntPtr.Zero);
+            if (src == IntPtr.Zero) return false;
+            IntPtr dst = g.GetHdc();
+            try { return BitBlt(dst, 0, 0, w, h, src, x, y, 0x00CC0020 | 0x40000000); }
+            finally { g.ReleaseHdc(dst); ReleaseDC(IntPtr.Zero, src); }
+        }
 
         static void WindowNormalRect(IntPtr h)
         {

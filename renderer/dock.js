@@ -565,7 +565,7 @@ function showWinPopover(anchorEl, wins) {
     card.className = 'win-pop-card';
     card.title = w.title || w.appName || w.processName;
     const thumbHtml = w.thumbPath
-      ? `<img class="win-pop-thumb" src="${toFileUrl(w.thumbPath, thumbBust())}" alt="" />`
+      ? `<img class="win-pop-thumb" src="${toFileUrl(w.thumbPath, thumbBust())}" alt="" onerror="this.style.visibility='hidden'" />`
       : '<div class="win-pop-thumb"></div>';
     card.innerHTML = `<button class="win-pop-close" title="关闭窗口">×</button>${thumbHtml}<div class="win-pop-title"></div>`;
     card.querySelector('.win-pop-title').textContent = w.title || w.appName || w.processName;
