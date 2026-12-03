@@ -1,0 +1,452 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+
+namespace MacGlassBridge
+{
+    // 窗口相关的几件通用小事（所有软件一样处理，不针对某一个软件）：
+    //  · ForceForeground：把窗口真正拿到前台。从后台进程直接 SetForegroundWindow 常被系统拦下（任务栏只闪一下，看起来就是「点了打不开」）
+    //  · IsMainLike：这个窗口像不像一个软件的主窗口（有标题栏/最小化按钮、够大、不是工具窗口）
+    //  · LooksBlank：截出来的图是不是一片黑（微信这类软件用 PrintWindow 截出来是黑的）
+    //  · TopGuard：和 macOS 一样，任何窗口都不能跑到顶部菜单栏下面去：
+    //      拖动窗口时把鼠标限制在「窗口顶边碰到菜单栏」为止；松手后、窗口刚出现时，还在菜单栏下面的就挪下来
+    partial class Program
+    {
+        internal static class WinFix
+        {
+            [StructLayout(LayoutKind.Sequential)] public struct RC { public int L, T, R, B; }
+            [StructLayout(LayoutKind.Sequential)] public struct PT { public int X, Y; }
+            [StructLayout(LayoutKind.Sequential)] struct MI { public int cbSize; public RC rcMonitor; public RC rcWork; public uint dwFlags; }
+            delegate void WinEventProc(IntPtr hook, uint ev, IntPtr hwnd, int idObject, int idChild, uint thread, uint time);
+            delegate bool MonProc(IntPtr hMon, IntPtr hdc, ref RC rc, IntPtr data);
+
+            [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+            [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
+            [DllImport("user32.dll")] static extern bool BringWindowToTop(IntPtr h);
+            [DllImport("user32.dll")] static extern void SwitchToThisWindow(IntPtr h, bool altTab);
+            [DllImport("user32.dll")] static extern bool AttachThreadInput(uint a, uint b, bool attach);
+            [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+            [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+            [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int cmd);
+            [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
+            [DllImport("user32.dll")] static extern bool IsZoomed(IntPtr h);
+            [DllImport("user32.dll")] static extern bool IsWindow(IntPtr h);
+            [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+            [DllImport("user32.dll")] static extern int GetWindowLongW(IntPtr h, int i);
+            [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr h, uint f);
+            [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RC r);
+            [DllImport("user32.dll")] static extern int GetWindowTextLengthW(IntPtr h);
+            [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr h, StringBuilder sb, int n);
+            [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
+            [DllImport("user32.dll")] static extern IntPtr MonitorFromPoint(PT p, uint flags);
+            [DllImport("user32.dll")] static extern IntPtr MonitorFromRect(ref RC r, uint flags);
+            [DllImport("user32.dll")] static extern bool GetMonitorInfoW(IntPtr hMon, ref MI mi);
+            [DllImport("user32.dll")] static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr clip, MonProc proc, IntPtr data);
+            [DllImport("shcore.dll")] static extern int GetDpiForMonitor(IntPtr hMon, int type, out uint dx, out uint dy);
+            [DllImport("user32.dll")] static extern bool GetCursorPos(out PT p);
+            [DllImport("user32.dll")] static extern bool ClipCursor(ref RC r);
+            [DllImport("user32.dll", EntryPoint = "ClipCursor")] static extern bool ClipCursorNull(IntPtr r);
+            [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vk);
+            [DllImport("user32.dll")] static extern int GetSystemMetrics(int i);
+            [DllImport("user32.dll")] static extern IntPtr SetWinEventHook(uint min, uint max, IntPtr mod, WinEventProc proc, uint pid, uint tid, uint flags);
+            [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr h, int attr, out RC r, int size);
+            [DllImport("dwmapi.dll", EntryPoint = "DwmGetWindowAttribute")] static extern int DwmGetWindowAttributeInt(IntPtr h, int attr, out int v, int size);
+            [DllImport("user32.dll")] static extern bool PhysicalToLogicalPointForPerMonitorDPI(IntPtr h, ref PT p);
+            [DllImport("user32.dll")] static extern IntPtr SendMessageTimeoutW(IntPtr h, uint msg, IntPtr w, IntPtr l, uint flags, uint timeout, out IntPtr result);
+
+            const int GWL_STYLE = -16, GWL_EXSTYLE = -20;
+            const int WS_CHILD = 0x40000000, WS_CAPTION = 0x00C00000, WS_MINIMIZEBOX = 0x00020000, WS_MAXIMIZEBOX = 0x00010000;
+            const int WS_EX_TOOLWINDOW = 0x80, WS_EX_NOACTIVATE = 0x08000000, WS_EX_TRANSPARENT = 0x20;
+
+            // ---------- 前台 ----------
+            public static bool ForceForeground(IntPtr h)
+            {
+                if (h == IntPtr.Zero || !IsWindow(h)) return false;
+                if (IsIconic(h)) ShowWindow(h, 9 /* SW_RESTORE */);
+                else if (!IsWindowVisible(h)) ShowWindow(h, 5 /* SW_SHOW */);
+                if (SetForegroundWindow(h) && GetForegroundWindow() == h) return true;
+                // 系统不让后台进程抢前台：临时把输入队列挂到当前前台窗口和目标窗口上再设（不模拟任何按键）
+                uint pid;
+                IntPtr fg = GetForegroundWindow();
+                uint me = GetCurrentThreadId();
+                uint fgT = fg != IntPtr.Zero ? GetWindowThreadProcessId(fg, out pid) : 0;
+                uint tgT = GetWindowThreadProcessId(h, out pid);
+                bool a1 = fgT != 0 && fgT != me && AttachThreadInput(me, fgT, true);
+                bool a2 = tgT != 0 && tgT != me && tgT != fgT && AttachThreadInput(me, tgT, true);
+                try
+                {
+                    BringWindowToTop(h);
+                    SetForegroundWindow(h);
+                }
+                finally
+                {
+                    if (a1) AttachThreadInput(me, fgT, false);
+                    if (a2) AttachThreadInput(me, tgT, false);
+                }
+                if (GetForegroundWindow() == h) return true;
+                SwitchToThisWindow(h, true);
+                return GetForegroundWindow() == h;
+            }
+
+            public static string ClassOf(IntPtr h)
+            {
+                var sb = new StringBuilder(128);
+                GetClassNameW(h, sb, sb.Capacity);
+                return sb.ToString();
+            }
+
+            static readonly HashSet<string> ShellClasses = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "#32768", "tooltips_class32",
+                "Windows.UI.Core.CoreWindow", "XamlExplorerHostIslandWindow", "ForegroundStaging", "MultitaskingViewFrame",
+                "TaskSwitcherWnd", "NotifyIconOverflowWindow", "TopLevelWindowForOverflowXamlIsland", "SysShadow",
+                "Windows.UI.Input.InputSite.WindowClass", "IME", "MSCTFIME UI", "Shell_InputSwitchTopLevelWindow",
+                "ThumbnailDeviceHelperWnd", "TaskListThumbnailWnd", "DesktopWindowXamlSource", "Ghost"
+            };
+
+            // 像不像一个软件的主窗口 / 对话框（菜单、下拉框、提示、浮层都不算）。requireVisible=false 时也看隐藏的窗口（托盘软件藏起来的主窗口）
+            public static bool IsMainLike(IntPtr h, bool requireVisible)
+            {
+                if (h == IntPtr.Zero || !IsWindow(h)) return false;
+                if (requireVisible && !IsWindowVisible(h)) return false;
+                int st = GetWindowLongW(h, GWL_STYLE), ex = GetWindowLongW(h, GWL_EXSTYLE);
+                if ((st & WS_CHILD) != 0) return false;
+                if ((ex & WS_EX_TOOLWINDOW) != 0 || (ex & WS_EX_NOACTIVATE) != 0) return false;
+                if ((st & WS_CAPTION) != WS_CAPTION && (st & (WS_MINIMIZEBOX | WS_MAXIMIZEBOX)) == 0) return false;
+                if (ShellClasses.Contains(ClassOf(h))) return false;
+                if (GetWindowTextLengthW(h) == 0 && (st & WS_CAPTION) != WS_CAPTION) return false;
+                RC r;
+                if (!GetWindowRect(h, out r)) return false;
+                if (IsIconic(h)) return true; // 最小化的窗口矩形是 160x28，不按大小算
+                return (r.R - r.L) >= 160 && (r.B - r.T) >= 100;
+            }
+
+            // ---------- 最小化窗口原来在哪（神奇效果没有截图时用） ----------
+            [StructLayout(LayoutKind.Sequential)] struct WP { public int length, flags, showCmd; public PT ptMin, ptMax; public RC rcNormal; }
+            [DllImport("user32.dll")] static extern bool GetWindowPlacement(IntPtr h, ref WP wp);
+            [DllImport("user32.dll")] static extern IntPtr MonitorFromWindow(IntPtr h, uint flags);
+            public static bool NormalRect(IntPtr h, out RC r)
+            {
+                r = new RC();
+                var wp = new WP();
+                wp.length = Marshal.SizeOf(typeof(WP));
+                if (!GetWindowPlacement(h, ref wp)) return false;
+                r = wp.rcNormal;
+                // 普通窗口的这个位置是相对工作区的，换成屏幕坐标
+                if ((GetWindowLongW(h, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) == 0)
+                {
+                    var mi = new MI();
+                    mi.cbSize = Marshal.SizeOf(typeof(MI));
+                    if (GetMonitorInfoW(MonitorFromRect(ref r, 2), ref mi))
+                    {
+                        int dx = mi.rcWork.L - mi.rcMonitor.L, dy = mi.rcWork.T - mi.rcMonitor.T;
+                        r.L += dx; r.R += dx; r.T += dy; r.B += dy;
+                    }
+                }
+                // 最大化前最小化的：用最大化时的样子（整块工作区）
+                if ((wp.flags & 2 /* WPF_RESTORETOMAXIMIZED */) != 0)
+                {
+                    var mi = new MI();
+                    mi.cbSize = Marshal.SizeOf(typeof(MI));
+                    if (GetMonitorInfoW(MonitorFromRect(ref r, 2), ref mi)) r = mi.rcWork;
+                }
+                return r.R - r.L > 40 && r.B - r.T > 40;
+            }
+
+            // ---------- 截图是不是一片黑 ----------
+            public static bool LooksBlank(Bitmap bmp)
+            {
+                try
+                {
+                    int w = bmp.Width, h = bmp.Height;
+                    if (w < 8 || h < 8) return true;
+                    var data = bmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+                    try
+                    {
+                        int dark = 0, total = 0, first = -1;
+                        bool allSame = true;
+                        for (int gy = 1; gy < 24; gy++)
+                        {
+                            int y = (int)((long)h * gy / 24);
+                            for (int gx = 1; gx < 24; gx++)
+                            {
+                                int x = (int)((long)w * gx / 24);
+                                int px = Marshal.ReadInt32(data.Scan0, y * data.Stride + x * 4);
+                                int r = (px >> 16) & 0xFF, g = (px >> 8) & 0xFF, b = px & 0xFF;
+                                int rgb = px & 0xFFFFFF;
+                                if (first < 0) first = rgb; else if (rgb != first) allSame = false;
+                                if (r < 10 && g < 10 && b < 10) dark++;
+                                total++;
+                            }
+                        }
+                        // 九成七以上纯黑，或者整张同一个颜色（截不到内容时常见），都算没截到
+                        return dark * 100 >= total * 97 || allSame;
+                    }
+                    finally { bmp.UnlockBits(data); }
+                }
+                catch { return false; }
+            }
+
+            // ---------- 菜单栏保护 ----------
+            static int barDip = 0; // 0 = 不管
+            static uint ownPid = (uint)Process.GetCurrentProcess().Id, shellPid;
+            static WinEventProc evProc;
+            static System.Windows.Forms.Timer clipTimer;
+            static IntPtr movingHwnd = IntPtr.Zero;
+            static int grabFromTop = -1; // 拖动开始时鼠标离窗口可见顶边多远；-1 = 这次不限制鼠标
+            static bool clipped;
+            static readonly Dictionary<IntPtr, List<DateTime>> nudges = new Dictionary<IntPtr, List<DateTime>>();
+
+            public static void StartTopGuard(int dip, uint macGlassPid)
+            {
+                if (dip <= 0) return;
+                barDip = dip;
+                shellPid = macGlassPid;
+                evProc = OnEvent;
+                // 0x000A/0x000B 拖动/改大小开始、结束；0x0003 前台换了；0x8002 窗口出现
+                SetWinEventHook(0x0003, 0x0003, IntPtr.Zero, evProc, 0, 0, 0x0002);
+                SetWinEventHook(0x000A, 0x000B, IntPtr.Zero, evProc, 0, 0, 0x0002);
+                SetWinEventHook(0x8002, 0x8002, IntPtr.Zero, evProc, 0, 0, 0x0002);
+                clipTimer = new System.Windows.Forms.Timer();
+                clipTimer.Interval = 15;
+                clipTimer.Tick += delegate { UpdateClip(); };
+                // 启动时把已经在菜单栏下面的窗口挪下来
+                var t = new System.Windows.Forms.Timer();
+                t.Interval = 1500;
+                t.Tick += delegate { t.Stop(); try { CheckWindow(GetForegroundWindow(), false); } catch { } };
+                t.Start();
+            }
+
+            // 窗口被藏起来（最小化后又缩回托盘的软件：QQ音乐、网易云、微信…）：马上告诉主程序，
+            // Dock 上那个最小化格子立刻撤掉，不在那儿停一下
+            static WinEventProc hideProc;
+            public static void StartHideWatch(Action<string> emit)
+            {
+                hideProc = delegate (IntPtr hook, uint ev, IntPtr hwnd, int idObject, int idChild, uint thread, uint time)
+                {
+                    try
+                    {
+                        if (hwnd == IntPtr.Zero || idObject != 0) return;
+                        if (GetAncestor(hwnd, 2) != hwnd || IsWindowVisible(hwnd)) return;
+                        if (!IsMainLike(hwnd, false)) return;
+                        emit("{\"event\":\"window-hide\",\"hwnd\":\"" + hwnd.ToInt64() + "\"}");
+                    }
+                    catch { }
+                };
+                SetWinEventHook(0x8003, 0x8003, IntPtr.Zero, hideProc, 0, 0, 0x0002);
+            }
+
+            // 排查用：win32-bridge.exe topguard-check <hwnd> <dip>
+            public static string Diagnose(IntPtr h, int dip)
+            {
+                barDip = dip;
+                var sb = new StringBuilder();
+                sb.Append("root=" + (GetAncestor(h, 2) == h) + " vis=" + IsWindowVisible(h) + " icon=" + IsIconic(h) + " zoom=" + IsZoomed(h));
+                uint pid; GetWindowThreadProcessId(h, out pid);
+                sb.Append(" pid=" + pid + " own=" + ownPid);
+                int ex = GetWindowLongW(h, GWL_EXSTYLE), st = GetWindowLongW(h, GWL_STYLE);
+                sb.Append(" st=" + st.ToString("X8") + " ex=" + ex.ToString("X8") + " cls=" + ClassOf(h));
+                int cloaked = -1; DwmGetWindowAttributeInt(h, 14, out cloaked, 4);
+                sb.Append(" cloaked=" + cloaked + " mainLike=" + IsMainLike(h, true) + " eligible=" + Eligible(h));
+                RC v = Visible(h);
+                IntPtr hMon = MonitorFromRect(ref v, 2);
+                RC mon; MonitorOf(hMon, out mon);
+                sb.Append(" vis=" + v.L + "," + v.T + "," + v.R + "," + v.B + " mon=" + mon.L + "," + mon.T + "," + mon.R + "," + mon.B + " bar=" + BarPx(hMon) + " above=" + HasMonitorAbove(mon, (v.L + v.R) / 2));
+                return sb.ToString();
+            }
+
+            // 退出时一定把鼠标限制解掉
+            public static void ReleaseClip()
+            {
+                if (clipped) { ClipCursorNull(IntPtr.Zero); clipped = false; }
+            }
+
+            static void OnEvent(IntPtr hook, uint ev, IntPtr hwnd, int idObject, int idChild, uint thread, uint time)
+            {
+                try
+                {
+                    if (hwnd == IntPtr.Zero || idObject != 0) return;
+                    if (ev == 0x000A) BeginMove(hwnd);
+                    else if (ev == 0x000B) EndMove(hwnd);
+                    else if (ev == 0x8002 || ev == 0x0003)
+                    {
+                        if (hwnd == movingHwnd) return;
+                        // 窗口刚出现时有的软件会马上再挪一次自己，稍后再看一眼
+                        IntPtr h = hwnd;
+                        var t = new System.Windows.Forms.Timer();
+                        t.Interval = ev == 0x8002 ? 120 : 40;
+                        t.Tick += delegate { t.Stop(); t.Dispose(); try { CheckWindow(h, false); } catch { } };
+                        t.Start();
+                    }
+                }
+                catch { }
+            }
+
+            // 鼠标松开（低级钩子里调）：自己画标题栏、自己挪窗口的软件不会发「拖动开始/结束」，松手后看一眼前台窗口
+            public static void OnMouseUp()
+            {
+                if (barDip <= 0) return;
+                var t = new System.Windows.Forms.Timer();
+                t.Interval = 60;
+                t.Tick += delegate { t.Stop(); t.Dispose(); try { CheckWindow(GetForegroundWindow(), false); } catch { } };
+                t.Start();
+            }
+
+            static bool Eligible(IntPtr h)
+            {
+                if (barDip <= 0 || h == IntPtr.Zero) return false;
+                if (GetAncestor(h, 2 /* GA_ROOT */) != h) return false;
+                if (!IsWindowVisible(h) || IsIconic(h) || IsZoomed(h)) return false;
+                uint pid;
+                GetWindowThreadProcessId(h, out pid);
+                if (pid == 0 || pid == ownPid || (shellPid != 0 && pid == shellPid)) return false;
+                int ex = GetWindowLongW(h, GWL_EXSTYLE);
+                if ((ex & WS_EX_TRANSPARENT) != 0) return false;
+                int cloaked;
+                if (DwmGetWindowAttributeInt(h, 14 /* DWMWA_CLOAKED */, out cloaked, 4) == 0 && cloaked != 0) return false;
+                return IsMainLike(h, true);
+            }
+
+            static RC Visible(IntPtr h)
+            {
+                RC r;
+                if (DwmGetWindowAttribute(h, 9 /* DWMWA_EXTENDED_FRAME_BOUNDS */, out r, Marshal.SizeOf(typeof(RC))) == 0 && r.R > r.L && r.B > r.T) return r;
+                GetWindowRect(h, out r);
+                return r;
+            }
+
+            static bool MonitorOf(IntPtr hMon, out RC mon)
+            {
+                var mi = new MI();
+                mi.cbSize = Marshal.SizeOf(typeof(MI));
+                mon = new RC();
+                if (hMon == IntPtr.Zero || !GetMonitorInfoW(hMon, ref mi)) return false;
+                mon = mi.rcMonitor;
+                return true;
+            }
+
+            static int BarPx(IntPtr hMon)
+            {
+                uint dx = 96, dy = 96;
+                try { if (GetDpiForMonitor(hMon, 0, out dx, out dy) != 0) dx = 96; } catch { dx = 96; }
+                return (int)Math.Round(barDip * dx / 96.0);
+            }
+
+            // 这块屏正上方还有别的屏：窗口往上拖是要去那块屏，不拦
+            static bool HasMonitorAbove(RC mon, int x)
+            {
+                bool found = false;
+                EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, delegate (IntPtr hm, IntPtr hdc, ref RC rc, IntPtr d)
+                {
+                    RC m;
+                    if (MonitorOf(hm, out m) && Math.Abs(m.B - mon.T) <= 2 && x >= m.L && x < m.R) found = true;
+                    return true;
+                }, IntPtr.Zero);
+                return found;
+            }
+
+            static void BeginMove(IntPtr h)
+            {
+                ReleaseClip();
+                movingHwnd = IntPtr.Zero;
+                grabFromTop = -1;
+                if (!Eligible(h)) return;
+                PT p;
+                if (!GetCursorPos(out p)) return;
+                RC v = Visible(h);
+                // 问窗口鼠标按在哪：标题栏 / 窗口里（自己画标题栏的软件）= 拖动；上边框 = 往上拉大小。其余方向改大小不管
+                int ht = 2;
+                try
+                {
+                    PT q = p;
+                    try { PhysicalToLogicalPointForPerMonitorDPI(h, ref q); } catch { }
+                    IntPtr res;
+                    long lp = (long)((((uint)q.Y & 0xFFFFu) << 16) | ((uint)q.X & 0xFFFFu));
+                    if (SendMessageTimeoutW(h, 0x0084, IntPtr.Zero, new IntPtr(lp), 0x0002, 30, out res) != IntPtr.Zero) ht = (int)res.ToInt64();
+                }
+                catch { }
+                bool move = ht == 2 /* HTCAPTION */ || ht == 1 /* HTCLIENT */ || ht == 3 /* HTSYSMENU */;
+                bool topSize = ht == 12 || ht == 13 || ht == 14;
+                if (!move && !topSize) return;
+                movingHwnd = h;
+                grabFromTop = Math.Max(0, p.Y - v.T);
+                clipTimer.Start();
+                UpdateClip();
+            }
+
+            static void UpdateClip()
+            {
+                if (movingHwnd == IntPtr.Zero || grabFromTop < 0) { clipTimer.Stop(); ReleaseClip(); return; }
+                // 左键已经松开（拖动结束的事件丢了）：马上解除
+                if ((GetAsyncKeyState(0x01) & 0x8000) == 0 && (GetAsyncKeyState(0x02) & 0x8000) == 0)
+                {
+                    movingHwnd = IntPtr.Zero;
+                    clipTimer.Stop();
+                    ReleaseClip();
+                    return;
+                }
+                PT p;
+                if (!GetCursorPos(out p)) return;
+                IntPtr hMon = MonitorFromPoint(p, 2 /* NEAREST */);
+                RC mon;
+                if (!MonitorOf(hMon, out mon)) return;
+                if (HasMonitorAbove(mon, p.X)) { ReleaseClip(); return; }
+                int minY = mon.T + BarPx(hMon) + grabFromTop;
+                var r = new RC();
+                r.L = GetSystemMetrics(76); r.T = GetSystemMetrics(77);
+                r.R = r.L + GetSystemMetrics(78); r.B = r.T + GetSystemMetrics(79);
+                if (minY <= r.T) { ReleaseClip(); return; }
+                r.T = Math.Min(minY, r.B - 1);
+                ClipCursor(ref r);
+                clipped = true;
+            }
+
+            static void EndMove(IntPtr h)
+            {
+                movingHwnd = IntPtr.Zero;
+                grabFromTop = -1;
+                if (clipTimer != null) clipTimer.Stop();
+                ReleaseClip();
+                CheckWindow(h, true);
+            }
+
+            // 窗口顶边在菜单栏下面（或者跑到屏幕上面去了）：挪到菜单栏正下方。全屏、最大化、不像主窗口的都不动
+            static void CheckWindow(IntPtr h, bool afterMove)
+            {
+                if (!Eligible(h)) return;
+                RC v = Visible(h);
+                IntPtr hMon = MonitorFromRect(ref v, 2);
+                RC mon;
+                if (!MonitorOf(hMon, out mon)) return;
+                // 铺满整块屏的（全屏视频、游戏、演示）不管
+                if (v.L <= mon.L && v.T <= mon.T && v.R >= mon.R && v.B >= mon.B) return;
+                int bar = mon.T + BarPx(hMon);
+                if (v.T >= bar) return;
+                if (v.B <= mon.T) return; // 整个在这块屏上面（在另一块屏上）
+                if (HasMonitorAbove(mon, (v.L + v.R) / 2) && v.T < mon.T) return;
+                // 同一个窗口 10 秒内最多挪 3 次：有的软件会一直把自己挪回去，不跟它抢
+                List<DateTime> list;
+                if (!nudges.TryGetValue(h, out list)) { list = new List<DateTime>(); nudges[h] = list; }
+                list.RemoveAll(d => (DateTime.UtcNow - d).TotalSeconds > 10);
+                if (list.Count >= 3) return;
+                list.Add(DateTime.UtcNow);
+                if (nudges.Count > 200) nudges.Clear();
+                RC w;
+                GetWindowRect(h, out w);
+                int dy = bar - v.T;
+                int height = w.B - w.T;
+                int maxH = mon.B - bar + (v.T - w.T) + (w.B - v.B);
+                uint flags = 0x0004 /* NOZORDER */ | 0x0010 /* NOACTIVATE */ | 0x0200 /* NOOWNERZORDER */ | 0x4000 /* ASYNCWINDOWPOS */;
+                if (height > maxH && maxH > 100)
+                    SetWindowPos(h, IntPtr.Zero, w.L, w.T + dy, w.R - w.L, maxH, flags);
+                else
+                    SetWindowPos(h, IntPtr.Zero, w.L, w.T + dy, 0, 0, flags | 0x0001 /* NOSIZE */);
+            }
+        }
+    }
+}

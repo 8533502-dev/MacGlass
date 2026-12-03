@@ -129,6 +129,14 @@ const sysInfoServer = createBridgeServer('system-info');
 const windowsServer = createBridgeServer('windows');
 // 跟着菜单栏挪窗口的动画单独一个常驻进程：不和系统信息查询排队，碰顶时窗口和菜单栏同时动
 const motionServer = createBridgeServer('motion');
+// 点 Dock / 标题栏要马上见效的窗口操作（最小化、还原、最大化、关闭、截窗口）也走常驻进程：
+// 以前每次新开一个 win32-bridge.exe，别人电脑上杀毒软件一扫，每下多等几百毫秒，看起来就是「点了没反应 / 神奇效果卡一下」（1.0.5）
+const actionServer = createBridgeServer('actions');
+async function bridgeAction(args, timeoutMs = 3000) {
+  const r = await actionServer.request(args, timeoutMs);
+  if (r && r.error) return runBridge(args, timeoutMs); // 常驻进程不行就退回老办法
+  return r;
+}
 function shiftWindow(hwnd, dy, ms = 280) {
   return motionServer.request(['window-shift', String(hwnd), String(Math.round(dy)), String(ms)], 2000);
 }
@@ -363,11 +371,15 @@ function startQuickLookDaemon(onTrigger, onMinimizeStart, onForeground) {
 
 // 桌面鼠标：单击桌面空白处 / 右键桌面空白处（右键会被拦下来，改弹我们的 Mac 样式菜单）
 let desktopMouseProc = null;
-function startDesktopMouse(onEvent) {
+// opts.barDip：菜单栏高度（逻辑像素）。给了就由这个进程管「窗口不能跑到菜单栏下面」
+function startDesktopMouse(onEvent, opts = {}) {
   stopDesktopMouse();
   if (!fs.existsSync(BRIDGE_PATH)) return;
   try {
-    const proc = spawn(BRIDGE_PATH, ['desktop-mouse', String(process.pid)], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
+    const args = ['desktop-mouse', String(process.pid)];
+    if (opts.noMin) args.push('nomin');
+    if (opts.barDip > 0) args.push(`bar=${Math.round(opts.barDip)}`);
+    const proc = spawn(BRIDGE_PATH, args, { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
     desktopMouseProc = proc;
     let buf = '';
     proc.stdout.setEncoding('utf8');
@@ -388,6 +400,7 @@ function startDesktopMouse(onEvent) {
     desktopMouseProc = null;
   }
 }
+function isDesktopMouseRunning() { return Boolean(desktopMouseProc); }
 function stopDesktopMouse() {
   if (desktopMouseProc) {
     try { desktopMouseProc.stdin.end(); } catch { }
@@ -504,15 +517,15 @@ async function getSystemInfo() {
 }
 
 async function focusWindow(hwnd) {
-  return runBridge(['focus', String(hwnd)]);
+  return bridgeAction(['focus', String(hwnd)]);
 }
 
 async function minimizeWindow(hwnd) {
-  return runBridge(['minimize', String(hwnd)]);
+  return bridgeAction(['minimize', String(hwnd)]);
 }
 
 async function toggleMaximizeWindow(hwnd) {
-  return runBridge(['maximize-toggle', String(hwnd)]);
+  return bridgeAction(['maximize-toggle', String(hwnd)]);
 }
 
 async function triggerScreenshot() {
@@ -524,7 +537,7 @@ async function getAboutInfo() {
 }
 
 async function closeWindow(hwnd) {
-  return runBridge(['close', String(hwnd)]);
+  return bridgeAction(['close', String(hwnd)]);
 }
 
 async function stripOverlayFrame(hwnd, noActivate = true) {
@@ -830,14 +843,21 @@ async function tileWindow(hwnd, mode) {
 }
 
 async function captureWindow(hwnd) {
-  const res = await runBridge(['capture-window', String(hwnd)]);
+  const res = await bridgeAction(['capture-window', String(hwnd)], 4000);
   return res && res.ok ? res : null;
+}
+
+// 最小化的窗口还原后会在哪（物理像素）：没有截图时神奇效果从这里开始
+async function windowNormalRect(hwnd) {
+  const res = await bridgeAction(['window-normal-rect', String(hwnd)], 2000);
+  return res && res.ok ? res.rect : null;
 }
 
 function stopBridgeServers() {
   sysInfoServer.stop();
   windowsServer.stop();
   motionServer.stop();
+  actionServer.stop();
 }
 
 // 调度中心：一次截好多个窗口（一个进程、并行截），返回 [{hwnd, ok, path, rect}]（rect 是物理像素的可见区域）
@@ -860,6 +880,7 @@ module.exports = {
   setReserveTop,
   stopSmtcReader,
   startDesktopMouse,
+  isDesktopMouseRunning,
   stopDesktopMouse,
   desktopNativeMenu,
   setStoredAutoHideOrig,
@@ -899,6 +920,7 @@ module.exports = {
   toggleMaximizeWindow,
   tileWindow,
   captureWindow,
+  windowNormalRect,
   triggerScreenshot,
   getAboutInfo,
   closeWindow,

@@ -8,7 +8,7 @@
 
 const os = require('os');
 
-function createGenieController({ getWindows, screen, win32, store, getScale, refreshWindowList }) {
+function createGenieController({ getWindows, screen, win32, store, getScale, refreshWindowList, onMinimized }) {
   let seq = 0;
   const waiters = new Map(); // id -> { ready, done, readyTimer, doneTimer }
   let dockMetrics = null; // Dock 窗口上报：新格子位置、各最小化格子位置（Dock 窗口内坐标）
@@ -233,11 +233,11 @@ function createGenieController({ getWindows, screen, win32, store, getScale, ref
     });
   }
 
-  async function animateIn(key, imgPath, rect) {
+  async function animateIn(key, imgPath, rect, card) {
     const fx = effect();
     sendDock('genie-dock', { hwnd: key, phase: 'incoming' }); // Dock 让出一个格子（自动隐藏时先冒出来）
     const target = targetFor(key);
-    const anim = play({ direction: 'in', effect: fx, imgPath, rect, target });
+    const anim = play({ direction: 'in', effect: fx, imgPath, rect, target, card: Boolean(card) });
     return anim;
   }
 
@@ -273,6 +273,7 @@ function createGenieController({ getWindows, screen, win32, store, getScale, ref
   async function minimize(hwnd, pre) {
     const key = String(hwnd);
     handledAt.set(key, Date.now());
+    if (onMinimized) onMinimized(key);
     if (effect() === 'none') return win32.minimizeWindow(hwnd);
     const snap = pre && pre.path && pre.rect ? { path: pre.path, rect: null } : await win32.captureWindow(hwnd);
     const rect = pre && pre.rect ? pre.rect : (snap && toDip(snap.rect));
@@ -288,15 +289,25 @@ function createGenieController({ getWindows, screen, win32, store, getScale, ref
     return res;
   }
 
-  // 窗口自己标题栏上的「—」按钮（系统最小化事件）：窗口已经没了，用最近一次前台快照
-  function onNativeMinimize(hwnd, meta) {
+  // 窗口自己标题栏上的「—」按钮（系统最小化事件）：窗口已经没了，用最近一次前台快照。
+  // 一张快照都没有（软件不让截、窗口从没到过前台）：按窗口原来的位置播一张带应用图标的卡片，不能让窗口「直接没了」
+  async function onNativeMinimize(hwnd, meta, info) {
     const key = String(hwnd);
     if (Date.now() - (handledAt.get(key) || 0) < 1200) return;
     handledAt.set(key, Date.now());
-    if (effect() === 'none' || !meta || !meta.path || !meta.rect) return;
-    snapshots.set(key, { path: meta.path, rect: meta.rect });
+    if (onMinimized) onMinimized(key);
+    if (effect() === 'none') { refreshWindowList(); return; }
+    let snap = meta && meta.path && meta.rect ? { path: meta.path, rect: meta.rect } : null;
+    if (!snap) {
+      let pr = null;
+      try { pr = await win32.windowNormalRect(hwnd); } catch { }
+      const rect = pr ? toDip(pr) : null;
+      if (!rect) { refreshWindowList(); return; }
+      snap = { path: (info && info.iconPath) || '', rect, card: true };
+    }
+    snapshots.set(key, snap);
     // 系统的最小化动画一直关着（holdSys），这里窗口已经直接消失了，从最近一次的快照接着播
-    animateIn(key, meta.path, meta.rect).then((anim) => finishIn(key, anim));
+    animateIn(key, snap.path, snap.rect, snap.card).then((anim) => finishIn(key, anim));
     refreshWindowList();
   }
 
@@ -310,7 +321,7 @@ function createGenieController({ getWindows, screen, win32, store, getScale, ref
     handledAt.set(key, Date.now());
     const target = targetFor(key);
     sendDock('genie-dock', { hwnd: key, phase: 'outgoing' }); // Dock 里的格子隐藏并收起
-    const anim = play({ direction: 'out', effect: effect(), imgPath: snap.path, rect: snap.rect, target });
+    const anim = play({ direction: 'out', effect: effect(), imgPath: snap.path, rect: snap.rect, target, card: Boolean(snap.card) });
     pauseSys();
     let res;
     try {

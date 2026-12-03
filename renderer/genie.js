@@ -243,6 +243,33 @@ function loadImage(src) {
   });
 }
 
+// 截不到窗口的时候（窗口已经不见了、软件不让截）：用窗口大小的一张浅色卡片 + 应用图标代替，神奇效果照样播，不会「窗口直接没了」
+async function makeCard(payload) {
+  const r = payload.rect;
+  const w0 = Math.max(40, r.right - r.left), h0 = Math.max(40, r.bottom - r.top);
+  const k = Math.min(1, 900 / Math.max(w0, h0));
+  const w = Math.round(w0 * k), h = Math.round(h0 * k);
+  const c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  const g = c.getContext('2d');
+  const dark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+  const grad = g.createLinearGradient(0, 0, 0, h);
+  grad.addColorStop(0, dark ? '#3a3a3e' : '#f4f4f6');
+  grad.addColorStop(1, dark ? '#2c2c30' : '#e4e4e8');
+  g.fillStyle = grad;
+  g.fillRect(0, 0, w, h);
+  g.fillStyle = dark ? 'rgba(255,255,255,0.06)' : 'rgba(0,0,0,0.05)';
+  g.fillRect(0, 0, w, Math.min(h, Math.round(34 * k)));
+  if (payload.imgPath || payload.dataUrl) {
+    try {
+      const icon = await loadImage(payload.dataUrl || window.macShell.fileUrl(payload.imgPath));
+      const s = Math.round(Math.min(w, h) * 0.26);
+      g.drawImage(icon, Math.round((w - s) / 2), Math.round((h - s) / 2), s, s);
+    } catch { }
+  }
+  return c;
+}
+
 async function play(payload) {
   if (raf) cancelAnimationFrame(raf);
   raf = 0;
@@ -250,10 +277,12 @@ async function play(payload) {
   currentId = id;
   const done = () => window.macShell.genieDone(id);
   try {
-    if (!initGl() || !payload || !payload.rect || !payload.target || (!payload.dataUrl && !payload.imgPath)) throw new Error('bad payload');
-    const img = await loadImage(payload.dataUrl || window.macShell.fileUrl(payload.imgPath, Date.now()));
+    if (!initGl() || !payload || !payload.rect || !payload.target || (!payload.card && !payload.dataUrl && !payload.imgPath)) throw new Error('bad payload');
+    const img = payload.card
+      ? await makeCard(payload)
+      : await loadImage(payload.dataUrl || window.macShell.fileUrl(payload.imgPath, Date.now()));
     if (currentId !== id) return;
-    await img.decode().catch(() => {});
+    if (img.decode) await img.decode().catch(() => {});
     uploadTexture(img);
 
     const r = payload.rect;

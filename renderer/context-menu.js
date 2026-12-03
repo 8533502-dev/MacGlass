@@ -78,12 +78,12 @@ function choose(row) {
   closing = true;
   // macOS：选中项闪一下（灭 → 亮），再整个菜单淡出
   row.classList.remove('active');
-  setTimeout(() => row.classList.add('active'), 55);
+  setTimeout(() => row.classList.add('active'), 45);
   setTimeout(() => {
     menuEl.classList.add('fade-out');
     subEl.classList.add('fade-out');
-  }, 110);
-  setTimeout(() => window.macShell.desktopMenuChoose(it.id), 270);
+  }, 90);
+  setTimeout(() => window.macShell.desktopMenuChoose(it.id), 170);
 }
 
 function closeNow() {
@@ -91,7 +91,7 @@ function closeNow() {
   closing = true;
   menuEl.classList.add('fade-out');
   subEl.classList.add('fade-out');
-  setTimeout(() => window.macShell.desktopMenuChoose(null), 140);
+  setTimeout(() => window.macShell.desktopMenuChoose(null), 90);
 }
 
 // 量尺寸：主菜单、子菜单（取最宽的那个）、子菜单所在行的位置

@@ -306,12 +306,26 @@ function hideTooltip() {
 // 多块屏：Dock 换屏时先藏住（hopping）；前台的最大化 / 全屏窗口不在 Dock 这块屏上时不用藏（fgHere）
 let hopping = false;
 let fgHere = true;
+// 前台窗口有没有压到程序坞（按程序坞没藏起来时的位置算：offsetTop 不受收起动画的 transform 影响，不会藏了又出来来回闪）
+function fgCoversDock() {
+  const r = systemInfo && systemInfo.fgRectDip;
+  if (!r || !dockShell) return false;
+  let x = 0, y = 0, el = dockShell;
+  while (el) { x += el.offsetLeft || 0; y += el.offsetTop || 0; el = el.offsetParent; }
+  const L = window.screenX + x, T = window.screenY + y, R = L + dockShell.offsetWidth;
+  if (!dockShell.offsetWidth) return false;
+  return r.bottom > T + 4 && r.top < T && r.right > L + 4 && r.left < R - 4;
+}
+
 function updateAutoHideState() {
   if (hopping) { dockShell.classList.add('auto-hidden'); hideTooltip(); return; }
   const autoHideOn = appState && appState.settings && appState.settings.dockAutoHide !== false;
   // 全屏（设置里「全屏时自动隐藏」默认开）：不管程序坞自动隐藏开没开都收起来，碰底边再出来
   const fsHide = Boolean(systemInfo && systemInfo.isFullscreen) && !(appState && appState.settings && appState.settings.fullscreenAutoHide === false);
-  const shouldHide = (autoHideOn || fsHide) && Date.now() > genieHoldUntil && fgHere && Boolean(systemInfo && (systemInfo.fgMaximized || fsHide)) && !isHoveringDock && !isHoveringPopover && !isEdgeRevealed && !ctxOpen && !winPopoverOpen && !dlPopoverOpen && !drag;
+  // 自动隐藏开着时：前台窗口最大化，或者窗口压到了程序坞那一块（不管是不是最大化、是什么软件），程序坞就让开；
+  // 碰到屏幕底边再出来。没有窗口挡着（桌面、窗口在上半屏）就一直露着
+  const covered = Boolean(systemInfo && (systemInfo.fgMaximized || fgCoversDock()));
+  const shouldHide = (autoHideOn || fsHide) && Date.now() > genieHoldUntil && fgHere && (covered || fsHide) && !isHoveringDock && !isHoveringPopover && !isEdgeRevealed && !ctxOpen && !winPopoverOpen && !dlPopoverOpen && !drag;
   dockShell.classList.toggle('auto-hidden', shouldHide);
   if (shouldHide) hideTooltip();
 }
@@ -868,7 +882,7 @@ function computeModel() {
     .map((e) => e[1])
     .slice(0, 14);
 
-  const minimizedWins = openWindows.filter((w) => w.isMinimized).slice(0, 8);
+  const minimizedWins = openWindows.filter((w) => w.isMinimized && w.dockMin !== false).slice(0, 8);
   const trashCount = systemInfo.recycleCount || 0;
 
   const fingerprint = JSON.stringify({
@@ -990,6 +1004,23 @@ function makeTileShell(key, tip) {
   return { el, lift, scale };
 }
 
+// 右键一按下就弹菜单（和 macOS 一样）。Windows 上 contextmenu 要等松开右键才来，每次都慢一拍（1.0.5）
+function onRightPress(el, fn) {
+  el.addEventListener('mousedown', (ev) => {
+    if (ev.button !== 2) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    el._rightPressAt = performance.now();
+    fn(ev);
+  });
+  el.addEventListener('contextmenu', (ev) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    if (performance.now() - (el._rightPressAt || 0) < 2000) return; // 按下时已经弹过了
+    fn(ev);
+  });
+}
+
 // 按下变暗；按住 0.48 秒弹出菜单（macOS 的按住 Dock 图标）
 function attachPress(el, onLongPress) {
   let timer = null;
@@ -1078,9 +1109,7 @@ function createDockItem({ key, name, iconHtml, bare, iconPath, iconDataUrl, isRu
   });
 
   if (onContextMenu) {
-    el.addEventListener('contextmenu', (ev) => {
-      ev.preventDefault();
-      ev.stopPropagation();
+    onRightPress(el, (ev) => {
       if (el._cancelPress) el._cancelPress();
       onContextMenu(el, ev);
     });
@@ -1385,9 +1414,7 @@ function renderDock(force = false) {
       hideContextMenu();
       window.macShell.focusWindow(w.hwnd);
     });
-    el.addEventListener('contextmenu', (ev) => {
-      ev.preventDefault();
-      ev.stopPropagation();
+    onRightPress(el, () => {
       showContextMenu(el, [
         { label: '打开', run: () => window.macShell.focusWindow(w.hwnd) },
         { sep: true },

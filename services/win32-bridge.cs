@@ -374,7 +374,8 @@ namespace MacGlassBridge
                 {
                     var argList = Json.Deserialize<List<string>>(line);
                     string c = argList.Count > 0 ? argList[0] : "";
-                    if (c == "system-info" || c == "windows" || c == "wallpaper" || c == "desktop-clear-top" || c == "window-shift")
+                    if (c == "system-info" || c == "windows" || c == "wallpaper" || c == "desktop-clear-top" || c == "window-shift" ||
+                        c == "focus" || c == "minimize" || c == "maximize-toggle" || c == "capture-window" || c == "close" || c == "window-normal-rect")
                     {
                         var buf = new StringWriter();
                         Console.SetOut(buf);
@@ -441,6 +442,12 @@ namespace MacGlassBridge
                         break;
                     case "capture-window":
                         CaptureWindowForGenie(new IntPtr(long.Parse(args[1])));
+                        break;
+                    case "topguard-check":
+                        Console.WriteLine(WinFix.Diagnose(new IntPtr(long.Parse(args[1])), int.Parse(args[2])));
+                        break;
+                    case "window-normal-rect":
+                        WindowNormalRect(new IntPtr(long.Parse(args[1])));
                         break;
                     case "screenshot":
                         SendThreeKeyCombo(0x5B, 0x10, 0x53); // Win+Shift+S
@@ -860,15 +867,17 @@ namespace MacGlassBridge
                 DateTime outTime = File.Exists(outFile) ? File.GetLastWriteTimeUtc(outFile) : DateTime.MinValue;
                 if (isMinimized)
                 {
-                    foreach (var name in new[] { "genie-" + id + ".jpg", "genie-fg-" + id + ".jpg" })
+                    // 用最新的那张（按下「—」时截的 / 点右上角时补截的 / 轮询截的）
+                    string newest = null;
+                    DateTime newestAt = outTime;
+                    foreach (var name in new[] { "genie-" + id + ".jpg", "genie-pre-" + id + ".jpg", "genie-fg-" + id + ".jpg" })
                     {
                         string src = Path.Combine(ThumbCacheDir, name);
-                        if (File.Exists(src) && File.GetLastWriteTimeUtc(src) > outTime)
-                        {
-                            MakeThumbFromFile(src, outFile, 240);
-                            break;
-                        }
+                        if (!File.Exists(src)) continue;
+                        DateTime t = File.GetLastWriteTimeUtc(src);
+                        if (t > newestAt) { newestAt = t; newest = src; }
                     }
+                    if (newest != null) MakeThumbFromFile(newest, outFile, 240);
                     return File.Exists(outFile) ? outFile : "";
                 }
                 // 每个窗口最多 8 秒截一次，省 CPU
@@ -1945,8 +1954,7 @@ namespace MacGlassBridge
 
         static void FocusWindow(IntPtr hWnd)
         {
-            if (IsIconic(hWnd)) ShowWindow(hWnd, SW_RESTORE);
-            SetForegroundWindow(hWnd);
+            WinFix.ForceForeground(hWnd);
         }
 
         static string GetFriendlyAppName(string procName, string exePath)
@@ -2005,8 +2013,9 @@ namespace MacGlassBridge
                         pidHasVisible.Add(pid);
                         pidToHwnd[pid] = hWnd;
                     }
-                    else if (!pidToHwnd.ContainsKey(pid))
+                    else if (!pidToHwnd.ContainsKey(pid) && WinFix.IsMainLike(hWnd, false))
                     {
+                        // 只记「像主窗口」的隐藏窗口：Edge/Chrome 关掉窗口后后台常驻的进程只有内部窗口，不能当成「在运行、点一下就出来」的软件
                         pidToHwnd[pid] = hWnd;
                     }
                 }
@@ -2222,6 +2231,16 @@ namespace MacGlassBridge
                         }
                     }
                     if (!ok) return false;
+                    // 有的软件（微信、部分 Qt/Chromium/游戏引擎做的）PrintWindow 截出来一片黑：窗口在屏幕上看得见时，直接从屏幕上取这块
+                    if (WinFix.LooksBlank(full) && WindowShowsAt(hWnd, vis))
+                    {
+                        try
+                        {
+                            using (var g2 = Graphics.FromImage(full))
+                                g2.CopyFromScreen(win.Left, win.Top, 0, 0, new Size(ww, wh), CopyPixelOperation.SourceCopy);
+                        }
+                        catch { }
+                    }
                     int ox = Math.Max(0, vis.Left - win.Left), oy = Math.Max(0, vis.Top - win.Top);
                     int cw = Math.Min(vw, ww - ox), ch = Math.Min(vh, wh - oy);
                     if (cw < 20 || ch < 20) return false;
@@ -2247,6 +2266,34 @@ namespace MacGlassBridge
             {
                 return false;
             }
+        }
+
+        [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(POINT p);
+
+        static void WindowNormalRect(IntPtr h)
+        {
+            WinFix.RC r;
+            if (!WinFix.NormalRect(h, out r)) { Console.WriteLine("{\"ok\":false}"); return; }
+            Console.WriteLine("{\"ok\":true,\"rect\":{\"left\":" + r.L + ",\"top\":" + r.T + ",\"right\":" + r.R + ",\"bottom\":" + r.B + "}}");
+        }
+
+        // 窗口这块在屏幕上是不是露着（中间和四个角附近的点都落在它自己身上）
+        static bool WindowShowsAt(IntPtr hWnd, RECT vis)
+        {
+            try
+            {
+                int cx = (vis.Left + vis.Right) / 2, cy = (vis.Top + vis.Bottom) / 2;
+                int dx = (vis.Right - vis.Left) / 4, dy = (vis.Bottom - vis.Top) / 4;
+                int[][] pts = new int[][] { new[] { cx, cy }, new[] { cx - dx, cy - dy }, new[] { cx + dx, cy - dy }, new[] { cx - dx, cy + dy }, new[] { cx + dx, cy + dy } };
+                int hits = 0;
+                foreach (var q in pts)
+                {
+                    IntPtr w = WindowFromPoint(new POINT { X = q[0], Y = q[1] });
+                    if (w != IntPtr.Zero && GetAncestor(w, 2) == hWnd) hits++;
+                }
+                return hits >= 4;
+            }
+            catch { return false; }
         }
 
         static Dictionary<string, int> RectJson(RECT r)
@@ -2384,14 +2431,20 @@ namespace MacGlassBridge
                             procName.Equals("WeChat", StringComparison.OrdinalIgnoreCase) ||
                             (appName != null && appName.Contains("微信"));
 
-            // Tier 1: Restore & focus existing hidden/minimized main window of this running PID
-            IntPtr hWnd = hwndVal != 0 ? new IntPtr(hwndVal) : FindBestMainWindowForPid(pid);
-            if (hWnd == IntPtr.Zero && pid > 0) hWnd = FindBestMainWindowForPid(pid);
+            // Tier 1: 这个进程有像样的主窗口（藏起来的 / 最小化的）就把它拿出来
+            // 只认「像主窗口」的：浏览器、Edge 后台常驻时那些隐藏的内部窗口拿出来是空白的，等于点了没反应
+            IntPtr hWnd = hwndVal != 0 ? new IntPtr(hwndVal) : IntPtr.Zero;
+            if (!WinFix.IsMainLike(hWnd, false)) hWnd = IntPtr.Zero;
+            if (hWnd == IntPtr.Zero && pid > 0)
+            {
+                IntPtr best = FindBestMainWindowForPid(pid);
+                if (WinFix.IsMainLike(best, false)) hWnd = best;
+            }
             if (hWnd != IntPtr.Zero)
             {
-                ShowWindow(hWnd, SW_SHOW);
-                ShowWindow(hWnd, SW_RESTORE);
-                SetForegroundWindow(hWnd);
+                if (!IsWindowVisible(hWnd)) ShowWindow(hWnd, SW_SHOW);
+                if (IsIconic(hWnd)) ShowWindow(hWnd, SW_RESTORE);
+                WinFix.ForceForeground(hWnd);
                 if (IsWindowVisible(hWnd)) return;
             }
 
@@ -2403,21 +2456,64 @@ namespace MacGlassBridge
                 return;
             }
 
-            // Tier 3: Programmatically invoke the real Windows System Tray button via UI Automation
+            // Tier 3: 点它在任务栏通知区的图标（和用户自己点一样）
             if (TryInvokeTrayIconByUia(appName, procName))
             {
-                return;
+                if (WaitMainWindow(exePath, pid, 900)) return;
             }
 
-            // Tier 4: Only launch exe if process is NOT already running (prevents opening duplicate login/shortcut)
-            if (pid <= 0 && !string.IsNullOrEmpty(exePath) && File.Exists(exePath))
+            // Tier 4: 还是没有窗口：再启动一次。正在运行的软件大多只会把自己的窗口拿出来（浏览器会开一个新窗口），和 macOS 点 Dock 图标一样
+            if (!string.IsNullOrEmpty(exePath) && File.Exists(exePath) && !IsDuplicateLoginApp(procName))
             {
                 try
                 {
-                    Process.Start(new ProcessStartInfo(exePath) { UseShellExecute = true });
+                    Process.Start(new ProcessStartInfo(exePath) { UseShellExecute = true, WorkingDirectory = Path.GetDirectoryName(exePath) });
                 }
                 catch { }
+                if (WaitMainWindow(exePath, pid, 2500))
+                {
+                    IntPtr w = FindVisibleMainWindowOf(exePath, pid);
+                    if (w != IntPtr.Zero) WinFix.ForceForeground(w);
+                }
             }
+        }
+
+        // QQ / TIM / 微信再启动一次会弹出新的登录窗口，不能这么做
+        static bool IsDuplicateLoginApp(string procName)
+        {
+            string p = (procName ?? "").ToLowerInvariant();
+            return p == "qq" || p == "tim" || p == "weixin" || p == "wechat" || p == "wxwork" || p == "dingtalk";
+        }
+
+        static IntPtr FindVisibleMainWindowOf(string exePath, int pid)
+        {
+            string exe = string.IsNullOrEmpty(exePath) ? "" : Path.GetFileNameWithoutExtension(exePath);
+            var pids = new HashSet<uint>();
+            if (pid > 0) pids.Add((uint)pid);
+            if (exe.Length > 0)
+            {
+                foreach (var p in Process.GetProcessesByName(exe)) { try { pids.Add((uint)p.Id); } catch { } finally { p.Dispose(); } }
+            }
+            IntPtr found = IntPtr.Zero;
+            EnumWindows((h, l) =>
+            {
+                uint wp;
+                GetWindowThreadProcessId(h, out wp);
+                if (pids.Contains(wp) && IsWindowVisible(h) && !IsIconic(h) && WinFix.IsMainLike(h, true)) { found = h; return false; }
+                return true;
+            }, IntPtr.Zero);
+            return found;
+        }
+
+        static bool WaitMainWindow(string exePath, int pid, int ms)
+        {
+            var sw = Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < ms)
+            {
+                if (FindVisibleMainWindowOf(exePath, pid) != IntPtr.Zero) return true;
+                Thread.Sleep(80);
+            }
+            return false;
         }
 
         static void KillProcessById(int pid)
@@ -2991,6 +3087,7 @@ namespace MacGlassBridge
             string fgTitle = "";
             string fgHwnd = "";
             string fgSnap = "";
+            string fgClass = "";
             bool isFullscreen = false;
             bool isOverlay = false;
             bool fgMaximized = false;
@@ -3031,10 +3128,13 @@ namespace MacGlassBridge
                                 GetWindowText(fg, sb, sb.Capacity);
                                 fgTitle = sb.ToString();
                             }
-                            if (!isFullscreen && !IsIconic(fg))
+                            fgClass = GetWindowClassName(fg);
+                            // 最大化的窗口也截（铺满整屏的「最大化」以前被当成全屏不截，最小化时就没有神奇效果）；真全屏的视频、游戏不截
+                            if ((!isFullscreen || IsZoomed(fg)) && !IsIconic(fg))
                             {
                                 string snap = Path.Combine(ThumbCacheDir, "genie-fg-" + fg.ToInt64().ToString() + ".jpg");
-                                bool fresh = File.Exists(snap) && (DateTime.UtcNow - File.GetLastWriteTimeUtc(snap)).TotalMilliseconds < 1500;
+                                // 前台窗口最多 2.5 秒截一次：点标题栏右上角时鼠标钩子还会马上补截一张最新的
+                                bool fresh = File.Exists(snap) && (DateTime.UtcNow - File.GetLastWriteTimeUtc(snap)).TotalMilliseconds < 2500;
                                 RECT snapRect;
                                 if (fresh || CaptureVisibleToFile(fg, snap, 1920, out snapRect)) fgSnap = snap;
                             }
@@ -3068,6 +3168,7 @@ namespace MacGlassBridge
                 { "isFullscreen", isFullscreen },
                 { "fgMaximized", fgMaximized },
                 { "fgSnap", fgSnap },
+                { "fgClass", fgClass },
                 { "cursorX", pt.X },
                 { "cursorY", pt.Y }
             };

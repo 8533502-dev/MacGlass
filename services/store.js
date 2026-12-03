@@ -15,12 +15,12 @@ const DEFAULT_PINNED_APPS = [
 const DEFAULT_UPDATE_URL = 'https://github.com/8533502-dev/MacGlass/releases/latest/download/manifest.json';
 
 const DEFAULT_STATE = {
-  schemaVersion: 3,
+  schemaVersion: 4,
   settings: {
     hideWindowsTaskbar: true,
     quickLookEnabled: true,
     clickWallpaperReveal: true,
-    maximizeCoversMenubar: true,
+    maximizeCoversMenubar: false, // 和 macOS 一样：菜单栏一直占着，任何窗口（包括最大化的）都在它下面
     desktopMacMenu: true,
     dockAutoHide: true,
     hotCornersEnabled: true,
@@ -95,6 +95,10 @@ class LocalStore {
         if (!parsed.schemaVersion || parsed.schemaVersion < 2) {
           mergedSettings.hideWindowsTaskbar = true;
           mergedSettings.quickLookEnabled = true;
+        }
+        // v3 -> v4（1.0.5）：菜单栏改成一直占着，窗口不能再盖到菜单栏上 / 钻到菜单栏下面
+        if (!parsed.schemaVersion || parsed.schemaVersion < 4) {
+          mergedSettings.maximizeCoversMenubar = false;
         }
         // 没填过更新地址的，用默认地址（GitHub Releases）
         if (!String(mergedSettings.updateManifestUrl || '').trim()) {
