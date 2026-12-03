@@ -379,7 +379,8 @@ namespace MacGlassBridge
                         c == "window-rects" || c == "capture-many" || c == "wake-app" || c == "reveal-desktop" ||
                         c == "media" || c == "volume-get" || c == "volume-set" || c == "volume-mute-toggle" || c == "brightness-get" ||
                         c == "brightness-set" || c == "tile-window" || c == "kill-pid" || c == "show-desktop" || c == "space-left" ||
-                        c == "space-right" || c == "z-bottom" || c == "lock" || c == "desktop-mac-layout")
+                        c == "space-right" || c == "z-bottom" || c == "lock" || c == "desktop-mac-layout" ||
+                        c == "hub-perf" || c == "hub-bt" || c == "hub-clipseq")
                     {
                         var buf = new StringWriter();
                         Console.SetOut(buf);
@@ -1096,6 +1097,40 @@ namespace MacGlassBridge
             return new List<object> { cx - 32, cy - 32, cx + 32, cy + 32 };
         }
 
+        [DllImport("user32.dll")] static extern short GetKeyState(int vk);
+        [DllImport("imm32.dll")] static extern IntPtr ImmGetDefaultIMEWnd(IntPtr h);
+        [DllImport("user32.dll")] static extern IntPtr GetKeyboardLayout(uint thread);
+        [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW")] static extern IntPtr SendMessageTimeoutImm(IntPtr h, uint msg, IntPtr w, IntPtr l, uint flags, uint ms, out IntPtr result);
+
+        static void EmitLine(Dictionary<string, object> evt)
+        {
+            lock (Console.Out)
+            {
+                Console.WriteLine(Json.Serialize(evt));
+                Console.Out.Flush();
+            }
+        }
+
+        // 前台窗口的输入法状态："zh"（中文输入法、中文模式）/ "en"（中文输入法的英文模式）/ "kbd:0409"（别的键盘布局）
+        static string ReadImeState()
+        {
+            IntPtr fg = GetForegroundWindow();
+            if (fg == IntPtr.Zero) return "";
+            uint pid;
+            uint tid = GetWindowThreadProcessId(fg, out pid);
+            int lang = GetKeyboardLayout(tid).ToInt32() & 0xFFFF;
+            if (lang != 0x0804 && lang != 0x0404 && lang != 0x0C04)
+                return "kbd:" + lang.ToString("x4");
+            IntPtr ime = ImmGetDefaultIMEWnd(fg);
+            if (ime == IntPtr.Zero) return "zh";
+            IntPtr open, conv;
+            // WM_IME_CONTROL：IMC_GETOPENSTATUS = 5，IMC_GETCONVERSIONMODE = 1（IME_CMODE_NATIVE = 1 是中文）
+            if (SendMessageTimeoutImm(ime, 0x0283, (IntPtr)5, IntPtr.Zero, 0x0002, 120, out open) == IntPtr.Zero) return "";
+            if (open == IntPtr.Zero) return "en";
+            if (SendMessageTimeoutImm(ime, 0x0283, (IntPtr)1, IntPtr.Zero, 0x0002, 120, out conv) == IntPtr.Zero) return "";
+            return (conv.ToInt64() & 1) != 0 ? "zh" : "en";
+        }
+
         static void RunQuickLookDaemon(int parentPid)
         {
             if (parentPid > 0)
@@ -1137,8 +1172,65 @@ namespace MacGlassBridge
             qlWorker.SetApartmentState(ApartmentState.STA);
             qlWorker.Start();
 
+            // 大写锁定 / 输入法中英文切换：按键松开后过一会儿读状态，变了才报给灵动岛
+            var keyStateTimer = new System.Windows.Forms.Timer { Interval = 90 };
+            int lastCaps = GetKeyState(0x14) & 1;
+            string lastIme = "";
+            bool checkIme = false;
+            int soloShift = 0; // 只按了 Shift（中间没按别的键）= 微软拼音等切中英文
+            keyStateTimer.Tick += (s2, e2) =>
+            {
+                keyStateTimer.Stop();
+                try
+                {
+                    int caps = GetKeyState(0x14) & 1;
+                    if (caps != lastCaps)
+                    {
+                        lastCaps = caps;
+                        EmitLine(new Dictionary<string, object> { { "event", "caps" }, { "on", caps == 1 } });
+                    }
+                    if (checkIme)
+                    {
+                        checkIme = false;
+                        string ime = ReadImeState();
+                        if (ime != "" && ime != lastIme)
+                        {
+                            lastIme = ime;
+                            EmitLine(new Dictionary<string, object> { { "event", "ime" }, { "mode", ime } });
+                        }
+                    }
+                }
+                catch { }
+            };
             _kbProc = (nCode, wParam, lParam) =>
             {
+                if (nCode >= 0)
+                {
+                    try
+                    {
+                        int vk = Marshal.ReadInt32(lParam);
+                        int m = wParam.ToInt32();
+                        bool down = m == WM_KEYDOWN || m == 0x0104;
+                        bool up = m == 0x0101 || m == 0x0105;
+                        if (down)
+                        {
+                            if (vk == 0xA0 || vk == 0xA1 || vk == VK_SHIFT) { if (soloShift == 0) soloShift = 1; }
+                            else soloShift = 2;
+                        }
+                        if (up)
+                        {
+                            if (vk == 0x14) { keyStateTimer.Stop(); keyStateTimer.Interval = 90; keyStateTimer.Start(); }
+                            else if (vk == 0xA0 || vk == 0xA1 || vk == VK_SHIFT)
+                            {
+                                if (soloShift == 1) { checkIme = true; keyStateTimer.Stop(); keyStateTimer.Interval = 140; keyStateTimer.Start(); }
+                                soloShift = 0;
+                            }
+                            // Ctrl+Space / Win+Space / Ctrl+Shift 也会切输入法
+                            else if (vk == VK_SPACE && ((GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0 || (GetAsyncKeyState(VK_LWIN) & 0x8000) != 0)) { checkIme = true; keyStateTimer.Stop(); keyStateTimer.Interval = 200; keyStateTimer.Start(); }
+                        }
+                    }
+                    catch { }
+                }
                 if (nCode >= 0 && wParam == (IntPtr)WM_KEYDOWN)
                 {
                     int vkCode = Marshal.ReadInt32(lParam);

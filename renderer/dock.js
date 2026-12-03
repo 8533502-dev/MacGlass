@@ -1210,6 +1210,7 @@ function isFgWin(w) {
   return Boolean(w.isForeground);
 }
 
+let recentSeen = false; // 第一次画 Dock 时不播进场动画
 function renderDock(force = false) {
   if (!appState) return;
   const model = computeModel();
@@ -1309,8 +1310,16 @@ function renderDock(force = false) {
   });
 
   // 2. 没固定的运行中应用
+  // 和 macOS 一样：新出现的图标从 0 宽长出来、把两边挤开；退出的图标收起来，不再凭空出现/消失
+  const st0 = (appState && appState.settings) || {};
+  const animOk = recentSeen && st0.reduceMotion !== true;
+  const oldRecent = [...zoneRecent.children].filter((e) => e.dataset && e.dataset.key && !e.classList.contains('dock-leave'));
+  const oldKeys = oldRecent.map((e) => e.dataset.key);
+  const hadRecent = divRecent.style.display === 'block';
   zoneRecent.innerHTML = '';
   divRecent.style.display = model.recentGroups.length > 0 ? 'block' : 'none';
+  divRecent.classList.remove('dock-enter', 'dock-leave');
+  if (animOk && !hadRecent && model.recentGroups.length > 0) divRecent.classList.add('dock-enter');
   model.recentGroups.forEach((grp) => {
     const w = grp.find((x) => x.isForeground) || grp.find((x) => !x.isMinimized) || grp[0];
     const appName = w.appName || w.processName;
@@ -1359,8 +1368,31 @@ function renderDock(force = false) {
         showContextMenu(anchorEl, actions);
       },
     });
+    if (animOk && !oldKeys.includes(item.dataset.key)) {
+      item.classList.add('dock-enter');
+      setTimeout(() => item.classList.remove('dock-enter'), 480);
+    }
     zoneRecent.appendChild(item);
   });
+  if (animOk) {
+    const newKeys = new Set([...zoneRecent.children].map((e) => e.dataset.key));
+    let ghosts = 0;
+    oldRecent.forEach((el, i) => {
+      if (newKeys.has(el.dataset.key)) return;
+      el.classList.remove('bouncing', 'bounce-once', 'dock-enter');
+      el.classList.add('dock-leave');
+      zoneRecent.insertBefore(el, zoneRecent.children[i] || null);
+      ghosts++;
+      setTimeout(() => { if (el.parentNode) el.remove(); }, 400);
+    });
+    if (ghosts && model.recentGroups.length === 0) {
+      // 最后一个也退出了：分隔线跟着收起
+      divRecent.style.display = 'block';
+      divRecent.classList.add('dock-leave');
+      setTimeout(() => { if (divRecent.classList.contains('dock-leave')) { divRecent.classList.remove('dock-leave'); divRecent.style.display = zoneRecent.children.length ? 'block' : 'none'; } }, 400);
+    }
+  }
+  recentSeen = true;
 
   // 3. 最小化的窗口 + 下载 + 废纸篓
   zoneRight.innerHTML = '';

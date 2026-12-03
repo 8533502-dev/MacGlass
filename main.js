@@ -7,6 +7,7 @@ const path = require('path');
 const fs = require('fs');
 const http = require('http');
 const win32 = require('./services/win32-service');
+const clip = require('./services/clip'); // 剪贴板（兼容 Electron 45 的异步接口）
 const diag = require('./services/diagnostics');
 const { LocalStore } = require('./services/store');
 const lyricsService = require('./services/lyrics-service');
@@ -61,7 +62,12 @@ let cachedLocalFiles = [];
 let lastNowPlaying = { hasSession: false };
 let currentLyrics = { title: '', lines: [], startedAt: 0 };
 let lastClipboardText = '';
+let clipPollBusy = false;
 let islandFeeds = null; // 灵动岛的系统事件（services/island-feeds.js）
+let hubSvc = null; // 灵动岛中枢的数据（services/hub-service.js）
+let mailSvc = null; // 灵动岛「邮件」（services/mail-service.js）
+let aiSvc = null; // 灵动岛「AI 额度」（services/ai-quota-service.js）
+let calSvc = null; // 灵动岛日程的日历订阅（services/cal-sync-service.js）
 let lastQuickLookPath = '';
 let isFullscreenHidden = false;
 let cursorWasInDock = false;
@@ -1217,6 +1223,18 @@ function saveTrayWinMetaSoon() {
     } catch { }
   }, 5000);
 }
+// 矩形（DIP）有像样的一块落在某块屏上
+function onSomeDisplay(r) {
+  if (!r) return false;
+  const w = r.right - r.left, h = r.bottom - r.top;
+  if (w < 160 || h < 120) return false;
+  return screen.getAllDisplays().some((d) => {
+    const b = d.bounds;
+    const ix = Math.min(r.right, b.x + b.width) - Math.max(r.left, b.x);
+    const iy = Math.min(r.bottom, b.y + b.height) - Math.max(r.top, b.y);
+    return ix > 120 && iy > 90;
+  });
+}
 function procKey(name) { return String(name || '').toLowerCase().replace(/\.exe$/, ''); }
 // 进程名 -> true/false：左键点它的托盘图标会不会把它的窗口带到前台（第一次点时看一眼记下来）。
 // 左键只弹小面板、什么都不开的应用（Realtek）不能播展开动画，不然动画放完什么都没出来
@@ -1984,12 +2002,13 @@ function openDesktopMenu(px, py) {
   desktopMenuAt = { x: px, y: py };
   deskPin = { x: px, y: py, at: Date.now() };
   // 剪贴板里有没有文件：资源管理器复制文件时会放 FileNameW / Shell IDList Array 这些格式
-  try {
-    const f = clipboard.availableFormats().map((x) => String(x).toLowerCase());
-    deskClipHasFiles = f.some((x) => x.includes('filename') || x.includes('shell idlist') || x === 'text/uri-list');
-  } catch { deskClipHasFiles = false; }
+  const filesReady = clip.types().then((f) => { deskClipHasFiles = clip.hasFilesTypes(f); }, () => { deskClipHasFiles = false; });
   desktopMenuDip = process.platform === 'win32' ? screen.screenToDipPoint({ x: px, y: py }) : { x: px, y: py };
-  const send = () => win.webContents.send('desktop-menu-open', { theme: getResolvedTheme(), items: desktopMenuItems() });
+  // 等一下剪贴板格式（一般几毫秒），最多 150ms，「粘贴」才能按实际情况变灰 / 可点
+  const send = async () => {
+    await Promise.race([filesReady, new Promise((r) => setTimeout(r, 150))]);
+    if (!win.isDestroyed()) win.webContents.send('desktop-menu-open', { theme: getResolvedTheme(), items: desktopMenuItems() });
+  };
   if (win.webContents.isLoading()) win.webContents.once('did-finish-load', send);
   else send();
 }
@@ -2245,6 +2264,68 @@ function registerIpc() {
     installedApps: () => cachedInstalledApps,
   });
   ipcMain.handle('widgets-data', (_, kind, arg) => widgetFeeds.data(kind, arg));
+  // 灵动岛中枢（services/hub-service.js）
+  ipcMain.handle('hub', async (e, op, a, b) => {
+    if (!hubSvc) return null;
+    switch (op) {
+      case 'load': return hubSvc.load();
+      case 'save': return hubSvc.save(a, b);
+      case 'weather': return hubSvc.weather(a);
+      case 'geocode': return hubSvc.geocode(a);
+      case 'locate': return hubSvc.locate();
+      case 'ics': return hubSvc.importIcs(BrowserWindow.fromWebContents(e.sender));
+      case 'perf': return hubSvc.perf();
+      case 'bt': return hubSvc.bt(a);
+      case 'clip-list': return hubSvc.clipList();
+      case 'clip-copy': return hubSvc.clipCopy(a);
+      case 'clip-pin': return hubSvc.clipPin(a, b);
+      case 'clip-remove': return hubSvc.clipRemove(a);
+      case 'clip-clear': return hubSvc.clipClear();
+      case 'mail-list': return mailSvc ? mailSvc.list() : { accounts: [], mails: [] };
+      case 'mail-providers': return mailSvc ? mailSvc.providers() : [];
+      case 'mail-add': return mailSvc ? mailSvc.add(a || {}) : { ok: false, error: '邮件服务没启动' };
+      case 'mail-remove': return mailSvc ? mailSvc.remove(String(a || '')) : false;
+      case 'mail-opt': return mailSvc ? mailSvc.setOpt(String(a || ''), b || {}) : false;
+      case 'mail-body': return mailSvc ? mailSvc.body(String(a || '')) : null;
+      case 'mail-markall': return mailSvc ? mailSvc.markAll() : false;
+      case 'mail-refresh': return mailSvc ? mailSvc.refresh() : false;
+      case 'ai-list': return aiSvc ? aiSvc.list(Boolean(a)) : [];
+      case 'ai-kinds': return aiSvc ? aiSvc.kinds() : [];
+      case 'ai-add': return aiSvc ? aiSvc.add(a || {}) : { ok: false, error: '没有启动' };
+      case 'ai-remove': return aiSvc ? aiSvc.remove(String(a || '')) : false;
+      case 'ai-claude-connect': return aiSvc ? aiSvc.connectClaude() : { ok: false };
+      case 'ai-claude-disconnect': return aiSvc ? aiSvc.disconnectClaude() : { ok: false };
+      case 'cal-state': return calSvc ? calSvc.state() : { sources: [], events: [] };
+      case 'cal-presets': return calSvc ? calSvc.presets() : [];
+      case 'cal-add': return calSvc ? calSvc.add(a || {}) : { ok: false, error: '没有启动' };
+      case 'cal-remove': return calSvc ? calSvc.remove(String(a || '')) : false;
+      case 'cal-toggle': return calSvc ? calSvc.toggleCal(String(a || ''), String(b || '')) : false;
+      case 'cal-refresh': return calSvc ? calSvc.refresh() : false;
+      case 'open-url': {
+        // 邮件正文里的链接交给默认浏览器；只放行 http(s)
+        const u = String(a || '');
+        if (/^https?:\/\//i.test(u)) { shell.openExternal(u); return true; }
+        return false;
+      }
+      case 'file-icon': {
+        let p = String(a || '');
+        // 快捷方式：取它指向的程序 / 文件的图标（.lnk 本身只有一张白纸）
+        if (/\.lnk$/i.test(p)) { try { const t = shell.readShortcutLink(p).target; if (t) p = t; } catch { } }
+        try { const img = await app.getFileIcon(p, { size: 'large' }); return img && !img.isEmpty() ? img.toDataURL() : ''; } catch { return ''; }
+      }
+      default: return null;
+    }
+  });
+  // 从灵动岛把暂存的文件 / 剪贴板图片拖出去
+  ipcMain.on('hub-drag', async (e, p) => {
+    try {
+      const f = String(p || '');
+      if (!f || !fs.existsSync(f)) return;
+      let ic = null;
+      try { ic = await app.getFileIcon(f, { size: 'normal' }); } catch { }
+      e.sender.startDrag({ file: f, icon: ic && !ic.isEmpty() ? ic : nativeImage.createEmpty() });
+    } catch { }
+  });
   ipcMain.handle('widgets-open', (_, kind, arg) => widgetFeeds.open(kind, arg));
 
   ipcMain.on('set-ignore-mouse', (e, name, ignore) => {
@@ -2440,6 +2521,11 @@ function registerIpc() {
       if (proc && trayLeft()[proc] !== true && procKey((lastSysInfoCache || {}).foregroundProcess) !== proc) learnTrayLeft(proc);
       const plan = proc && trayLeft()[proc] === true ? trayExpandPlan(id, clientX, clientLeft, tw) : null;
       if (plan) {
+        // 和 macOS 一样：Dock 里没有它的格子时，窗口从右上角这个图标里拉下来（以前从 Dock 底下的空位凭空出来）
+        try {
+          const tb = tw && !tw.isDestroyed() ? tw.getBounds() : null;
+          if (tb) plan.iconTarget = { x: tb.x + Number(clientX || 0), y: tb.y + 4, w: 22, h: 18 };
+        } catch { }
         const open = plan.restoreHwnd ? () => { win32.focusWindow(plan.restoreHwnd); } : send;
         genie.expandFromTray({ ...plan, open }).catch(() => open());
         return;
@@ -2650,8 +2736,13 @@ function registerIpc() {
     return win32.launchTarget(target);
   });
 
-  ipcMain.handle('add-todo', (_, text, category) => {
-    const item = store.addTodo(text, category);
+  ipcMain.handle('update-todo', (_, id, patch) => {
+    const list = store.updateTodo(id, patch);
+    broadcast('state-update', store.getState());
+    return list;
+  });
+  ipcMain.handle('add-todo', (_, text, category, extra) => {
+    const item = store.addTodo(text, category, extra);
     broadcast('state-update', store.getState());
     return item;
   });
@@ -2689,7 +2780,7 @@ function registerIpc() {
     return { ok: true };
   });
   ipcMain.handle('copy-text', (_, text) => {
-    clipboard.writeText(String(text || ''));
+    clip.writeText(String(text || ''));
     return { ok: true };
   });
 }
@@ -2871,16 +2962,40 @@ function syncTopVisibilityInFullscreen() {
 }
 
 // 1Password、Bitwarden、KeePass 等复制密码时会打上这些标记，Windows 自己的剪贴板历史也会跳过它们
+// 返回 Promise（Electron 45 起剪贴板只能异步读）
 function isSensitiveClipboard() {
-  try {
-    const formats = clipboard.availableFormats().map((x) => String(x).toLowerCase());
-    return formats.some((x) =>
-      x.includes('excludeclipboardcontentfrommonitorprocessing') ||
-      x.includes('canincludeinclipboardhistory') ||
-      x.includes('clipboard viewer ignore'));
-  } catch {
-    return false;
-  }
+  return clip.isSensitive();
+}
+
+// 网络断开 / 连上：每 3 秒看一次（net.isOnline 很便宜），变了才报；连上时顺便读一下 Wi-Fi 名字
+function wifiName() {
+  return new Promise((resolve) => {
+    if (process.platform !== 'win32') { resolve(''); return; }
+    require('child_process').execFile('netsh', ['wlan', 'show', 'interfaces'], { encoding: 'buffer', windowsHide: true, timeout: 4000 }, (err, out) => {
+      if (err || !out) { resolve(''); return; }
+      let text = '';
+      try { text = new TextDecoder('gbk').decode(out); } catch { text = out.toString(); }
+      const m = /^\s*SSID\s*:\s*(.+?)\s*$/m.exec(text);
+      resolve(m ? m[1] : '');
+    });
+  });
+}
+function startNetWatch(onChange) {
+  const { net } = require('electron');
+  let last = null;
+  let lastSsid = '';
+  const tick = async () => {
+    let on = true;
+    try { on = net.isOnline(); } catch { on = true; }
+    if (last === null) { last = on; if (on) lastSsid = await wifiName(); return; }
+    if (on === last) return;
+    last = on;
+    const ssid = on ? await wifiName() : '';
+    onChange({ online: on, ssid, prevSsid: lastSsid });
+    if (on) lastSsid = ssid;
+  };
+  setInterval(() => { tick().catch(() => { }); }, 3000);
+  tick().catch(() => { });
 }
 
 function startBackgroundPollers() {
@@ -2953,7 +3068,7 @@ function startBackgroundPollers() {
       const r = sysInfo.fgRect;
       if ((r.right - r.left) > 120 && (r.bottom - r.top) > 100) {
         liveWindowMeta.set(String(sysInfo.foregroundHwnd), { path: sysInfo.fgSnap, rect: genie.toDip(r), t: Date.now() });
-        if (sysInfo.foregroundProcess && !/^(explorer|mac ?glass shell)$/i.test(sysInfo.foregroundProcess)) {
+        if (sysInfo.foregroundProcess && !/^(explorer|mac ?glass shell)$/i.test(sysInfo.foregroundProcess) && onSomeDisplay(genie.toDip(r))) {
           loadTrayWinMeta();
           const pk = procKey(sysInfo.foregroundProcess);
           const prev = trayWinMeta.get(pk);
@@ -3004,14 +3119,18 @@ function startBackgroundPollers() {
 
   setInterval(() => {
     if (isQuitting) return;
-    if (store.getState().settings.clipboardEnabled && !isSensitiveClipboard()) {
-      const txt = clipboard.readText();
-      if (txt && txt !== lastClipboardText) {
-        lastClipboardText = txt;
-        if (store.pushClipboard(txt)) {
-          broadcast('state-update', store.getState());
+    if (store.getState().settings.clipboardEnabled && !clipPollBusy) {
+      clipPollBusy = true;
+      (async () => {
+        if (await isSensitiveClipboard()) return;
+        const txt = await clip.readText();
+        if (txt && txt !== lastClipboardText) {
+          lastClipboardText = txt;
+          if (store.pushClipboard(txt)) {
+            broadcast('state-update', store.getState());
+          }
         }
-      }
+      })().catch(() => { }).finally(() => { clipPollBusy = false; });
     }
     const imported = store.scanTodoInbox();
     if (imported > 0) {
@@ -3029,12 +3148,42 @@ function startBackgroundPollers() {
   // 灵动岛：下载完成 / 剪贴板图片 / 麦克风摄像头在用（services/island-feeds.js）
   try {
     islandFeeds = require('./services/island-feeds').start({
-      app, clipboard, nativeImage,
+      app, clip, nativeImage,
       isQuitting: () => isQuitting,
-      clipboardAllowed: () => store.getState().settings.clipboardEnabled !== false && !isSensitiveClipboard(),
+      clipboardAllowed: () => store.getState().settings.clipboardEnabled !== false,
+      clipSeq: process.platform === 'win32' ? () => win32.hubClipSeq() : null,
       send: (ch, data) => { if (windows.top && !windows.top.isDestroyed()) windows.top.webContents.send(ch, data); },
     });
   } catch { islandFeeds = null; }
+  try {
+    hubSvc = require('./services/hub-service').create({
+      app, clip, nativeImage, dialog: require('electron').dialog, net: require('electron').net, win32,
+      sensitive: () => isSensitiveClipboard(),
+      send: (ch, data) => { if (windows.top && !windows.top.isDestroyed()) windows.top.webContents.send(ch, data); },
+    });
+    global.__mgHub = hubSvc; // 调试用（主进程里可以直接看中枢的状态）
+    try {
+      mailSvc = require('./services/mail-service').create({
+        app, safeStorage: require('electron').safeStorage,
+        send: (ch, data) => { if (windows.top && !windows.top.isDestroyed()) windows.top.webContents.send(ch, data); },
+      });
+    } catch { mailSvc = null; }
+    try {
+      aiSvc = require('./services/ai-quota-service').create({
+        app, safeStorage: require('electron').safeStorage, net: require('electron').net,
+        bridgeExe: process.platform === 'win32' ? path.join(__dirname, 'services', 'win32-bridge.exe') : '',
+      });
+    } catch { aiSvc = null; }
+    try {
+      calSvc = require('./services/cal-sync-service').create({ app, safeStorage: require('electron').safeStorage, net: require('electron').net });
+      calSvc.start((ch, data) => { if (windows.top && !windows.top.isDestroyed()) windows.top.webContents.send(ch, data); });
+    } catch { calSvc = null; }
+    setTimeout(() => { try { hubSvc.clipStart(); } catch { } }, 3000);
+  } catch { hubSvc = null; }
+  // 灵动岛的小提示：大写锁定、输入法中英文、网络断开 / 连上
+  const sendTop = (ch, data) => { if (windows.top && !windows.top.isDestroyed()) windows.top.webContents.send(ch, data); };
+  if (win32.setKeyStateHandler) win32.setKeyStateHandler((m) => sendTop('hub-key', m));
+  startNetWatch((m) => sendTop('hub-net', m));
 
   win32.listInstalledApps().then((apps) => {
     cachedInstalledApps = apps;
@@ -3500,6 +3649,8 @@ function trayExpandPlan(id, clientX, clientLeft, topWin) {
     loadTrayWinMeta();
     const meta = trayWinMeta.get(procKey(ic.processName));
     if (!meta || !meta.path || !meta.rect || !fs.existsSync(meta.path)) return null;
+    // 托盘程序藏在屏幕外的小窗口（罗技、UU 在 -25600）被记成了「窗口」：不能拿来播展开动画
+    if (!onSomeDisplay(meta.rect)) return null;
     // 窗口现在就开着（没最小化）：应用自己会把它提到前面，不需要展开
     // 句柄可能已经换了主人（应用重启过、存的是上次的）：进程对得上才算
     const live = (mcWindowCache || []).find((w) => w && String(w.hwnd) === meta.hwnd && procKey(w.processName) === procKey(ic.processName));
@@ -3557,6 +3708,11 @@ function forwardTrayMenuEvent(msg) {
   // 每次托盘菜单会话的结果写进诊断日志（弹窗类名、读法、读到几项、选择方式、失败原因）
   if (msg && msg.event === 'diag') {
     try { diag.log(msg.type || 'tray-session', msg); } catch { }
+    return;
+  }
+  // 窗口闪任务栏按钮（微信 / QQ / 飞书等来新消息）：交给灵动岛的消息提醒
+  if (msg && (msg.event === 'flash' || msg.event === 'shellhook')) {
+    if (windows.top && !windows.top.isDestroyed()) windows.top.webContents.send('hub-flash', msg);
     return;
   }
   const tw = trayTopWin();
@@ -3827,6 +3983,7 @@ app.whenReady().then(async () => {
 app.on('will-quit', () => {
   globalShortcut.unregisterAll();
   if (islandFeeds) islandFeeds.stop();
+  if (hubSvc) { try { hubSvc.flush(); } catch { } }
   win32.stopQuickLookDaemon();
   win32.stopDesktopMouse();
   // 推到两边的窗口先还原，不然退出后它们停在屏幕外（这里不能等异步，用同步调用）

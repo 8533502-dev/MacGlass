@@ -12,7 +12,7 @@ const PARTIAL_RE = /\.(crdownload|part|partial|tmp|temp|download|opdownload|aria
 const IMAGE_RE = /\.(png|jpe?g|gif|webp|bmp)$/i;
 
 function start(opts) {
-  const { app, clipboard, nativeImage, send } = opts;
+  const { app, clip, nativeImage, send } = opts;
   const quitting = opts.isQuitting || (() => false);
   const timers = [];
   let watcher = null;
@@ -71,22 +71,32 @@ function start(opts) {
 
   // ───── 剪贴板图片 ─────
   // 只看格式列表（很便宜）：列表变了而且带图片才去读图。连续两次拷图片、中间没别的拷贝时，第二次认不出来
-  const fmtKey = () => { try { return clipboard.availableFormats().join('|'); } catch { return ''; } };
-  let lastFmt = fmtKey();
-  timers.push(setInterval(() => {
-    if (quitting()) return;
-    const key = fmtKey();
-    if (key === lastFmt) return;
-    lastFmt = key;
-    if (!/image\//i.test(key)) return;
-    if (opts.clipboardAllowed && !opts.clipboardAllowed()) return;
+  // 有剪贴板序号（每次拷贝都会变）就带上它，连续拷两张图也能认出来；没有就只看格式列表
+  const fmtKey = async () => {
+    let seq = '';
+    if (opts.clipSeq) { try { const r = await opts.clipSeq(); if (r && typeof r.seq === 'number') seq = String(r.seq); } catch { } }
+    return `${seq}#${(await clip.types()).join('|')}`;
+  };
+  let lastFmt = null;
+  let fmtBusy = false;
+  timers.push(setInterval(async () => {
+    if (quitting() || fmtBusy) return;
+    fmtBusy = true;
     try {
-      const img = clipboard.readImage();
+      const key = await fmtKey();
+      if (lastFmt === null) { lastFmt = key; return; } // 启动时剪贴板里原有的图片不算
+      if (key === lastFmt) return;
+      lastFmt = key;
+      const fmts = key.slice(key.indexOf('#') + 1);
+      if (!/image\//i.test(fmts)) return;
+      if (clip.isSensitiveTypes(fmts.split('|'))) return;
+      if (opts.clipboardAllowed && !opts.clipboardAllowed()) return;
+      const img = await clip.readImage();
       if (img.isEmpty()) return;
       const sz = img.getSize();
       const thumb = img.resize(sz.height > sz.width ? { height: 76, quality: 'good' } : { width: 120, quality: 'good' }).toDataURL();
       send('island-alert', { source: '剪贴板', kind: 'clipboard', title: '已拷贝', body: `图片 ${sz.width} × ${sz.height}`, thumb });
-    } catch { /* 读不了就算了 */ }
+    } catch { /* 读不了就算了 */ } finally { fmtBusy = false; }
   }, 1500));
 
   // ───── 麦克风 / 摄像头在用（隐私指示点） ─────

@@ -120,6 +120,10 @@ class LocalStore {
           schemaVersion: DEFAULT_STATE.schemaVersion,
           settings: mergedSettings,
         };
+        // 1.0.11 及以前：Electron 45 的剪贴板改成异步后，剪贴板历史里会混进一条「[object Promise]」，这里清掉
+        if (Array.isArray(this.state.clipboardHistory)) {
+          this.state.clipboardHistory = this.state.clipboardHistory.filter((c) => c && typeof c.text === 'string' && c.text !== '[object Promise]');
+        }
         this.save();
       }
     } catch {
@@ -191,8 +195,8 @@ class LocalStore {
     return arr;
   }
 
-  addTodo(text, category = 'P1') {
-    const clean = String(text || '').trim().slice(0, 80);
+  addTodo(text, category = 'P1', extra = null) {
+    const clean = String(text || '').trim().slice(0, 120);
     if (!clean) return null;
     const item = {
       id: `t-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -202,6 +206,7 @@ class LocalStore {
       createdAt: Date.now(),
     };
     this.state.todos.unshift(item);
+    if (extra && typeof extra === 'object') this.updateTodo(item.id, extra);
     this.save();
     return item;
   }
@@ -212,6 +217,28 @@ class LocalStore {
       t.done = !t.done;
       this.save();
     }
+    return this.state.todos;
+  }
+
+  // 灵动岛待办（像滴答清单）：截止日期 / 时间 / 重复 / 提醒 / 优先级 / 备注。桌面「提醒事项」小组件只认 text/done/category，照常能用
+  updateTodo(id, patch) {
+    const t = this.state.todos.find((x) => x.id === id);
+    if (!t || !patch || typeof patch !== 'object') return this.state.todos;
+    const str = (v, n) => String(v == null ? '' : v).slice(0, n);
+    if ('text' in patch) { const c = str(patch.text, 120).trim(); if (c) t.text = c; }
+    if ('done' in patch) { t.done = Boolean(patch.done); t.doneAt = t.done ? Date.now() : 0; }
+    if ('due' in patch) t.due = /^\d{4}-\d{2}-\d{2}$/.test(patch.due || '') ? patch.due : '';
+    if ('time' in patch) t.time = /^\d{2}:\d{2}$/.test(patch.time || '') ? patch.time : '';
+    if ('remind' in patch) t.remind = Number.isFinite(Number(patch.remind)) ? Number(patch.remind) : -1;
+    if ('repeat' in patch) {
+      const r = patch.repeat || {};
+      const type = ['none', 'daily', 'weekdays', 'weekly', 'monthly', 'yearly'].includes(r.type) ? r.type : 'none';
+      t.repeat = { type, days: Array.isArray(r.days) ? r.days.filter((d) => d >= 0 && d <= 6).slice(0, 7) : [] };
+    }
+    if ('category' in patch && ['P0', 'P1', 'P2', 'P3'].includes(patch.category)) t.category = patch.category;
+    if ('notes' in patch) t.notes = str(patch.notes, 1000);
+    if ('rolled' in patch) t.rolled = Number(patch.rolled) || 0;
+    this.save();
     return this.state.todos;
   }
 

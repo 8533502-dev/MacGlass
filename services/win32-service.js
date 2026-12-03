@@ -147,6 +147,11 @@ const mcCaptureServer = createBridgeServer('mc-capture');
 const quickServer = createBridgeServer('quick');
 const wakeServer = createBridgeServer('wake');
 const revealServer = createBridgeServer('reveal');
+// 灵动岛中枢：系统性能 / 蓝牙电量 / 剪贴板序号（CPU、网速要靠前后两次的差值，必须是同一个常驻进程）
+const hubServer = createBridgeServer('hub');
+// 大写锁定 / 输入法中英文切换（快速查看那个常驻进程的键盘钩子报上来）
+let keyStateHandler = null;
+function setKeyStateHandler(fn) { keyStateHandler = typeof fn === 'function' ? fn : null; }
 async function viaServer(server, args, timeoutMs = 4000) {
   const r = await server.request(args, timeoutMs).catch(() => null);
   if (r && !r.error) return r;
@@ -427,6 +432,8 @@ function startQuickLookDaemon(onTrigger, onMinimizeStart, onForeground) {
             onMinimizeStart(String(msg.hwnd));
           } else if (msg && msg.event === 'foreground' && onForeground) {
             onForeground(String(msg.hwnd || ''), Boolean(msg.overlay));
+          } else if (msg && (msg.event === 'caps' || msg.event === 'ime') && keyStateHandler) {
+            try { keyStateHandler(msg); } catch { }
           }
         } catch {
           // ignore
@@ -926,6 +933,10 @@ async function tileWindow(hwnd, mode) {
   return viaServer(quickServer, ['tile-window', String(hwnd), String(mode || 'fill')]);
 }
 
+async function hubPerf() { return hubServer.request(['hub-perf'], 4000).catch(() => null); }
+async function hubBt(fresh) { return hubServer.request(['hub-bt', fresh ? 'fresh' : ''], 6000).catch(() => null); }
+async function hubClipSeq() { return hubServer.request(['hub-clipseq'], 1500).catch(() => null); }
+
 async function captureWindow(hwnd) {
   const res = await bridgeAction(['capture-window', String(hwnd)], 4000);
   return res && res.ok ? res : null;
@@ -946,6 +957,7 @@ function stopBridgeServers() {
   mcCaptureServer.stop();
   quickServer.stop();
   wakeServer.stop();
+  hubServer.stop();
   revealServer.stop();
   stopLiveThumbHost();
 }
@@ -970,6 +982,9 @@ async function windowRects(hwnds) {
 }
 
 module.exports = {
+  hubPerf,
+  hubBt,
+  hubClipSeq,
   setReserveTop,
   stopSmtcReader,
   startDesktopMouse,
@@ -1017,6 +1032,7 @@ module.exports = {
   getSystemInfo,
   focusWindow,
   minimizeWindow,
+  setKeyStateHandler,
   toggleMaximizeWindow,
   tileWindow,
   captureWindow,

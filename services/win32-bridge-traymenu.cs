@@ -43,7 +43,23 @@ namespace MacGlassBridge
             [DllImport("user32.dll")] static extern bool EnumWindows(EnumWndFn fn, IntPtr lParam);
             [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr hWnd, StringBuilder sb, int max);
             [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hWnd);
-            [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hWnd, out RECTI r);
+            [DllImport("user32.dll", EntryPoint = "GetWindowRect")] static extern bool GetWindowRectRaw(IntPtr hWnd, out RECTI r);
+            // 钩子已经替应用把菜单挪到屏幕外、MacGlass 还没接手时：按应用原本要放的位置算（判断像不像菜单、记原位都用这个）
+            static bool GetWindowRect(IntPtr w, out RECTI r)
+            {
+                if (!GetWindowRectRaw(w, out r)) return false;
+                if (r.Left <= -20000)
+                {
+                    var s = session;
+                    int x, y;
+                    if (s != null && !s.Info.ContainsKey(w) && Guard.TryOrig(w, out x, out y))
+                    {
+                        int wd = r.Right - r.Left, ht = r.Bottom - r.Top;
+                        r.Left = x; r.Top = y; r.Right = x + wd; r.Bottom = y + ht;
+                    }
+                }
+                return true;
+            }
             [DllImport("user32.dll")] static extern int GetWindowLongW(IntPtr hWnd, int index);
             [DllImport("user32.dll")] static extern int SetWindowLongW(IntPtr hWnd, int index, int value);
             [DllImport("user32.dll")] static extern int GetMenuItemCount(IntPtr hMenu);
@@ -253,6 +269,7 @@ namespace MacGlassBridge
                 }
                 catch { }
                 if (winEventFn == null) winEventFn = OnWinEvent;
+                if (button == "right" && ic.Pid != 0) { try { Guard.Arm(ic.Pid, 3000); } catch { } }
                 if (ic.Pid != 0)
                 {
                     winHookMenu = SetWinEventHook(EVENT_SYSTEM_MENUPOPUPSTART, EVENT_SYSTEM_MENUPOPUPSTART, IntPtr.Zero, winEventFn, ic.Pid, 0, 0);
@@ -309,6 +326,8 @@ namespace MacGlassBridge
                 var s = session;
                 session = null;
                 KillTimer(hwnd, new IntPtr(TIMER_SESSION));
+                Guard.Disarm();
+                if (s != null) { try { var adopted = new HashSet<IntPtr>(s.Hidden); var keep = s.Info.Keys; foreach (var k in keep) adopted.Add(k); if (s.Popup != IntPtr.Zero) adopted.Add(s.Popup); Guard.RestoreStray(adopted); } catch { } }
                 RemoveHooks();
                 RestoreMenuAnim();
                 Cover.Drop();
@@ -444,11 +463,12 @@ namespace MacGlassBridge
                 long t1 = hideClock.ElapsedTicks;
                 SetWindowPos(w, IntPtr.Zero, -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | (IsWinUI(ClassOf(w)) ? 0x0400u : 0u));
                 long t2 = hideClock.ElapsedTicks;
+                int gx, gy;
                 if (!s.Hidden.Contains(w))
                 {
                     s.Hidden.Add(w);
                     double f = 1000.0 / System.Diagnostics.Stopwatch.Frequency;
-                    s.HideTiming += string.Format("{0}:ev@{4:0}/done@{5:0}/move{3:0} ", ClassOf(w), (t0 - lastEventTick) * f, (t1 - t0) * f, (t2 - t1) * f, (lastEventTick - clickTick) * f, (t2 - clickTick) * f);
+                    s.HideTiming += (Guard.TryOrig(w, out gx, out gy) ? "G:" : "") + string.Format("{0}:ev@{4:0}/done@{5:0}/move{3:0} ", ClassOf(w), (t0 - lastEventTick) * f, (t1 - t0) * f, (t2 - t1) * f, (lastEventTick - clickTick) * f, (t2 - clickTick) * f);
                 }
             }
 
@@ -476,6 +496,7 @@ namespace MacGlassBridge
 
             static void UnhideWnd(Session s, IntPtr w, int dx, int dy, bool topmost)
             {
+                Guard.Disarm();
                 HiddenInfo info;
                 s.Hidden.Remove(w);
                 if (!s.Info.TryGetValue(w, out info)) return;
@@ -517,6 +538,7 @@ namespace MacGlassBridge
             // 应用自己的菜单原样留着：把之前顺手藏起的阴影放回来，告诉菜单栏「显示的是应用自己的菜单」（图标保持高亮，不出兜底菜单）
             static void UseNativeAsIs(Session s, IntPtr w, string cls, string method)
             {
+                Guard.Disarm();
                 foreach (var h in new List<IntPtr>(s.Hidden)) UnhideWnd(s, h, 0, 0, false);
                 s.Popup = w;
                 s.PopupClass = cls;
@@ -534,8 +556,9 @@ namespace MacGlassBridge
             // 和 macOS 一样摆到图标正下方，左边对齐图标，右边不出屏幕
             static bool PlaceUnderIcon(Session s, IntPtr w)
             {
+                Guard.Disarm();
                 RECTI r;
-                if (!GetWindowRect(w, out r)) return false;
+                if (!GetWindowRectRaw(w, out r)) return false;
                 int width = r.Right - r.Left;
                 int left = GetSystemMetrics(76), right = left + GetSystemMetrics(78);
                 int x = Math.Max(left, Math.Min(s.AnchorX, right - width - 4));
@@ -1625,6 +1648,7 @@ namespace MacGlassBridge
                 ScreenToClient(popup, ref p); // 先算好在菜单里的相对位置
                 // 菜单藏在屏幕外时 Qt 会把点击当成「点在菜单外」直接关掉：先放回原位再点（点完菜单就关了，最多闪一两帧）
                 HiddenInfo info;
+                Guard.Disarm();
                 if (s != null && s.Info.TryGetValue(popup, out info))
                     SetWindowPos(popup, IntPtr.Zero, info.Rect.Left, info.Rect.Top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
                 Thread.Sleep(16);

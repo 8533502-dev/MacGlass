@@ -2363,68 +2363,11 @@ function renderTodoWidget() {
 
 function renderState() {
   if (!state) return;
-  const todos = state.todos || [];
-  const pending = todos.filter((t) => !t.done).length;
-  document.getElementById('todo-count-label').textContent = `${pending} 项未完成`;
   // 设置 → 外观 →「灵动岛」关掉时整个藏起来
   document.body.classList.toggle('island-off', Boolean(state.settings && state.settings.islandEnabled === false));
   islandOnState();
-
-  const todoList = document.getElementById('todo-list');
-  todoList.innerHTML = '';
-  if (todos.length === 0) todoList.innerHTML = '<div class="isl-empty">没有待办</div>';
-  todos.forEach((t) => {
-    const row = document.createElement('div');
-    row.className = 'todo-item' + (t.done ? ' done' : '');
-    row.innerHTML = `
-      <input type="checkbox" ${t.done ? 'checked' : ''} />
-      <span class="todo-cat ${escapeHtml(t.category)}">${escapeHtml(t.category)}</span>
-      <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></span>
-      <button class="todo-del" title="删除">${icon('close', 9, 2.6)}</button>
-    `;
-    row.querySelector('span:nth-of-type(2)').textContent = t.text;
-    row.querySelector('input').addEventListener('change', () => window.macShell.toggleTodo(t.id));
-    row.querySelector('.todo-del').addEventListener('click', () => window.macShell.deleteTodo(t.id));
-    todoList.appendChild(row);
-  });
-
-  const noteArea = document.getElementById('note-area');
-  if (document.activeElement !== noteArea) noteArea.value = state.quickNote || '';
-
-  const shelfList = document.getElementById('shelf-list');
-  const files = state.shelfFiles || [];
-  if (files.length === 0) {
-    shelfList.innerHTML = '<div class="isl-empty">把文件拖到灵动岛<br>就会暂存在这里</div>';
-  } else {
-    shelfList.innerHTML = '';
-    files.forEach((f) => {
-      const row = document.createElement('div');
-      row.className = 'shelf-item';
-      row.title = '点按快速查看 · 右键用默认应用打开';
-      row.innerHTML = `<span class="nm">${icon('doc', 14, 1.7)}<span></span></span><button class="todo-del" title="移除">${icon('close', 9, 2.6)}</button>`;
-      row.querySelector('.nm span').textContent = f.name;
-      row.addEventListener('click', (ev) => {
-        if (ev.target.closest('button')) return;
-        window.macShell.openQuickLook(f.path);
-      });
-      row.addEventListener('contextmenu', (ev) => {
-        ev.preventDefault();
-        window.macShell.openPath(f.path);
-      });
-      row.querySelector('button').addEventListener('click', () => window.macShell.removeShelfFile(f.path));
-      shelfList.appendChild(row);
-    });
-  }
-
-  // 灵动岛「提醒」页
-  const alerts = state.recentAlerts || [];
-  const alertsList = document.getElementById('alerts-list');
-  if (alerts.length === 0) {
-    alertsList.innerHTML = '<div class="nc-empty">还没有提醒。可以用 scripts/ai-notify-demo.ps1 测试推送。</div>';
-  } else {
-    alertsList.innerHTML = '';
-    alerts.slice(0, 8).forEach((a) => alertsList.appendChild(ncCard(a, false)));
-  }
+  // 灵动岛中枢（待办 / 日程 / 暂存架）跟着刷新
+  if (window.Hub) Hub.onState();
 
   renderTodoWidget();
   if (notifOpen) renderNotifCenter();
@@ -2434,44 +2377,8 @@ function renderState() {
   }
 }
 
-function renderWindows() {
-  const fp = JSON.stringify(openWindows.slice(0, 8).map((w) => [w.hwnd, w.title, w.iconPath]));
-  if (fp === lastWinFingerprint) return;
-  lastWinFingerprint = fp;
-
-  const listEl = document.getElementById('win-mini-list');
-  document.getElementById('win-count-label').textContent = String(openWindows.length);
-  listEl.innerHTML = '';
-  openWindows.slice(0, 8).forEach((w) => {
-    const row = document.createElement('div');
-    row.className = 'win-mini-item';
-    row.innerHTML = `${w.iconPath ? `<img src="${escapeHtml(window.macShell.fileUrl(w.iconPath))}" alt="" />` : icon('window', 15, 1.7)}<span></span>`;
-    row.querySelector('span').textContent = w.title || w.appName || w.processName;
-    row.addEventListener('click', () => {
-      window.macShell.focusWindow(w.hwnd);
-      setExpanded(false);
-    });
-    listEl.appendChild(row);
-  });
-}
-
-async function submitTodo() {
-  const inp = document.getElementById('todo-input');
-  const text = inp.value.trim();
-  if (!text) return;
-  inp.value = '';
-  await window.macShell.addTodo(text, 'P1');
-}
-document.getElementById('todo-add-btn').addEventListener('click', submitTodo);
-document.getElementById('todo-input').addEventListener('keydown', (e) => {
-  if (e.key === 'Enter') submitTodo();
-});
-
-let noteTimer = null;
-document.getElementById('note-area').addEventListener('input', (e) => {
-  clearTimeout(noteTimer);
-  noteTimer = setTimeout(() => window.macShell.setQuickNote(e.target.value), 400);
-});
+// 灵动岛里原来的「当前窗口」列表已经去掉了；窗口列表变化不用再画东西
+function renderWindows() {}
 
 
 // ───────────── 菜单栏状态项：电池 / 内存 ─────────────
@@ -2652,6 +2559,7 @@ async function init() {
     window.macShell.onTrayIcons((icons) => {
       trayIcons = Array.isArray(icons) ? icons : null;
       renderTrayApps();
+      if (window.Hub && Hub.onTrayIcons) Hub.onTrayIcons(trayIcons);
     });
   }
   window.macShell.onThemeUpdate((t) => applyTheme(t));

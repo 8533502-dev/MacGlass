@@ -1086,10 +1086,6 @@
     .it-time.paused { opacity: 0.55; }
 
     /* 展开：主页（没有活动时点开；也能从别的展开页进来） */
-    .isl-home {
-      width: 660px; height: 300px; padding: 10px 18px 18px;
-      display: flex; flex-direction: column; gap: 12px; font-size: 12.5px;
-    }
     .island-topbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding-left: 4px; flex-shrink: 0; }
     .island-tabs { display: flex; gap: 2px; background: rgba(255, 255, 255, 0.08); padding: 2px; border-radius: 9px; }
     .island-tab {
@@ -1222,6 +1218,7 @@
     #alerts-list .nc-icon { width: 30px; height: 30px; border-radius: 7px; }
     #alerts-list .nc-empty { background: rgba(255, 255, 255, 0.05); color: rgba(255, 255, 255, 0.45); }
   </style>
+  <link rel="stylesheet" href="./island-hub.css" />
 </head>
 <body class="booting">
   <div id="hotcorner-tl" title="触发角：调度中心"></div>
@@ -1410,112 +1407,13 @@
         </div>
       </div>
 
-      <!-- 展开：主页 + 工作台 -->
+      <!-- 展开：中枢（日程 · 待办 · 专注 · 天气 · 系统 · 文件），内容由 island-hub.js 生成 -->
       <div id="isl-home" class="isl-view isl-home">
-        <div class="island-topbar">
-          <div class="island-tabs">
-            <div class="island-tab active" data-tab="home">首页</div>
-            <div class="island-tab" data-tab="bento">工作台</div>
-            <div class="island-tab" data-tab="tools">暂存与工具</div>
-            <div class="island-tab" data-tab="notes">随笔记</div>
-            <div class="island-tab" data-tab="alerts">提醒</div>
-          </div>
-          <button id="btn-collapse-island" class="isl-btn" title="收起"></button>
+        <div class="hub-top">
+          <div class="hub-tabs" id="hub-tabs"></div>
+          <div class="hub-top-right"><span id="hub-msg" class="hub-msg"></span><span id="hub-np" class="hub-np"></span><button id="btn-collapse-island" class="hub-x" title="收起"></button></div>
         </div>
-
-        <div id="tab-home" class="tab-panel active">
-          <div class="home-grid">
-            <div id="home-np" class="bento-card home-np">
-              <div class="im-top">
-                <div class="im-art" data-art title="展开正在播放"></div>
-                <div class="im-meta">
-                  <div class="im-src" data-np-src></div>
-                  <div class="im-title" data-np-title></div>
-                  <div class="im-artist" data-np-artist></div>
-                </div>
-                <span class="isl-wave"><i></i><i></i><i></i><i></i><i></i></span>
-              </div>
-              <div class="im-scrub" data-np-scrub><span data-np-el>0:00</span><div class="im-track"><div class="im-fill" data-np-fill></div></div><span data-np-rem>-0:00</span></div>
-              <div class="im-ctrls">
-                <button class="im-btn" data-np-key="prev" title="上一首"></button>
-                <button class="im-btn big" data-np-key="playpause" title="播放 / 暂停"></button>
-                <button class="im-btn" data-np-key="next" title="下一首"></button>
-              </div>
-            </div>
-            <div class="bento-card home-shelf">
-              <div class="hs-zone">
-                <span class="drop-orb" data-drop-orb></span>
-                <div><div class="t">把文件拖到这里暂存</div><div id="hs-count" class="s">暂存架是空的</div></div>
-              </div>
-              <div id="hs-files" class="hs-files"></div>
-            </div>
-          </div>
-        </div>
-
-        <div id="tab-bento" class="tab-panel">
-          <div class="bento-grid">
-            <div class="bento-card">
-              <div class="bento-card-title">
-                <span>待办</span>
-                <span id="todo-count-label" class="sub">0</span>
-              </div>
-              <div class="todo-input-row">
-                <input id="todo-input" class="glass-input" placeholder="新建待办，按回车添加" />
-                <button id="todo-add-btn" class="isl-btn primary icon" title="添加"></button>
-              </div>
-              <div id="todo-list" class="todo-list"></div>
-            </div>
-
-            <div class="bento-card">
-              <div class="bento-card-title">
-                <span>专注计时</span>
-                <span id="pomo-status" class="sub">就绪</span>
-              </div>
-              <div id="pomo-display" class="pomo-time">25:00</div>
-              <div class="pomo-actions">
-                <button id="pomo-toggle" class="isl-btn primary" style="min-width:64px;">开始</button>
-                <button id="pomo-reset" class="isl-btn" style="min-width:56px;">重置</button>
-              </div>
-              <div class="pomo-media-bar">
-                <span>媒体</span>
-                <div style="display:flex;gap:2px;">
-                  <button class="isl-btn icon" data-media="prev" title="上一首"></button>
-                  <button class="isl-btn icon" data-media="playpause" title="播放/暂停"></button>
-                  <button class="isl-btn icon" data-media="next" title="下一首"></button>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <div id="tab-tools" class="tab-panel">
-          <div class="bento-grid-2">
-            <div class="bento-card">
-              <div class="bento-card-title">
-                <span>文件暂存架</span>
-                <span class="sub">拖入文件 · 点按预览</span>
-              </div>
-              <div id="shelf-list" class="shelf-list"></div>
-            </div>
-            <div class="bento-card">
-              <div class="bento-card-title">
-                <span>当前窗口（<span id="win-count-label">0</span>）</span>
-                <button id="mirror-toggle" class="isl-btn" style="height:22px;font-size:11.5px;">镜子</button>
-              </div>
-              <div id="win-mini-list" class="win-mini-list"></div>
-              <video id="mirror-video" autoplay playsinline muted style="display:none;max-height:100px;"></video>
-            </div>
-          </div>
-        </div>
-
-        <div id="tab-notes" class="tab-panel" style="height:100%;">
-          <textarea id="note-area" placeholder="随手记点什么，自动保存"></textarea>
-        </div>
-
-        <div id="tab-alerts" class="tab-panel">
-          <div class="alerts-api">本地提醒接口：<code>POST http://127.0.0.1:43821/notify/codex</code></div>
-          <div id="alerts-list"></div>
-        </div>
+        <div id="hub-pages" class="hub-pages"></div>
       </div>
     </div>
     <!-- 最小：第二个活动 -->
@@ -1551,7 +1449,9 @@
     <div class="osd-track"><div id="osd-fill"></div><span id="osd-icon"></span></div>
     <div id="osd-bars"></div>
   </div>
+  <script src="./lunar.js"></script>
   <script src="./island.js"></script>
+  <script src="./island-hub.js"></script>
   <script src="./menubar.js"></script>
 </body>
 </html>

@@ -107,6 +107,11 @@ namespace MacGlassBridge
             static IntPtr hwnd = IntPtr.Zero;
             static WndProcFn wndProc; // 留住委托，防止被回收
             static uint msgTaskbarCreated;
+            // 外壳钩子：程序调 FlashWindowEx（微信 / QQ / 飞书来新消息时闪任务栏按钮）会收到 HSHELL_FLASH
+            static uint msgShellHook;
+            static int shellCodes;
+            [DllImport("user32.dll", SetLastError = true)] static extern bool RegisterShellHookWindow(IntPtr h);
+            [DllImport("user32.dll")] static extern bool DeregisterShellHookWindow(IntPtr h);
             static int macGlassPid;
             static int selfPid;
             static long seqCounter;
@@ -122,6 +127,7 @@ namespace MacGlassBridge
             {
                 macGlassPid = parentPid;
                 selfPid = Process.GetCurrentProcess().Id;
+                try { Guard.Init(); } catch { }
                 msgTaskbarCreated = RegisterWindowMessageW("TaskbarCreated");
 
                 IntPtr inst = GetModuleHandleW(IntPtr.Zero);
@@ -155,6 +161,13 @@ namespace MacGlassBridge
                 }
                 catch { }
                 lastExplorerTray = FindExplorerTray(hwnd);
+                try
+                {
+                    msgShellHook = RegisterWindowMessageW("SHELLHOOK");
+                    bool ok = RegisterShellHookWindow(hwnd);
+                    Emit("{\"event\":\"shellhook\",\"ok\":" + (ok ? "true" : "false") + ",\"err\":" + Marshal.GetLastWin32Error() + ",\"msg\":" + msgShellHook + "}");
+                }
+                catch (Exception ex) { msgShellHook = 0; Emit("{\"event\":\"shellhook\",\"ok\":false,\"ex\":\"" + ex.GetType().Name + "\"}"); }
                 MakeTopmost();
                 SetTimer(hwnd, new IntPtr(TIMER_TOPMOST), 2000, IntPtr.Zero);
                 SetTimer(hwnd, new IntPtr(TIMER_HOUSEKEEP), 3000, IntPtr.Zero);
@@ -215,6 +228,24 @@ namespace MacGlassBridge
                     catch { }
                     PostMessageW(hwnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
                 }) { IsBackground = true }.Start();
+            }
+
+            // 同一个窗口闪动时会连着来很多次 HSHELL_FLASH：1.5 秒内只报一次
+            static readonly Dictionary<long, DateTime> lastFlash = new Dictionary<long, DateTime>();
+            static void EmitFlash(IntPtr w)
+            {
+                if (w == IntPtr.Zero) return;
+                long key = w.ToInt64();
+                DateTime now = DateTime.UtcNow, prev;
+                if (lastFlash.TryGetValue(key, out prev) && (now - prev).TotalMilliseconds < 1500) return;
+                lastFlash[key] = now;
+                if (lastFlash.Count > 200) lastFlash.Clear();
+                uint pid;
+                GetWindowThreadProcessId(w, out pid);
+                if (pid == (uint)selfPid || (macGlassPid > 0 && pid == (uint)macGlassPid)) return;
+                string name = "";
+                try { name = GetProcInfo(pid).Name ?? ""; } catch { }
+                Emit(Json.Serialize(new Dictionary<string, object> { { "event", "flash" }, { "hwnd", ((long)(int)w).ToString() }, { "pid", (long)pid }, { "processName", name } }));
             }
 
             static void Emit(string line)
@@ -307,6 +338,13 @@ namespace MacGlassBridge
                         case WM_DESTROY:
                             PostQuitMessage(0);
                             return IntPtr.Zero;
+                    }
+                    if (msg == msgShellHook && msgShellHook != 0)
+                    {
+                        int code = wParam.ToInt32();
+                        shellCodes++;
+                        if (code == 0x8006 /* HSHELL_FLASH */) EmitFlash(lParam);
+                        return IntPtr.Zero;
                     }
                     if (msg == msgTaskbarCreated && msgTaskbarCreated != 0)
                     {
@@ -585,6 +623,7 @@ namespace MacGlassBridge
                 string line = Json.Serialize(new Dictionary<string, object> { { "event", "icons" }, { "icons", outList } });
                 if (line == lastOutput) return;
                 lastOutput = line;
+                try { var pids = new HashSet<uint>(); foreach (var ic2 in icons.Values) if (ic2.Pid != 0 && ic2.Pid != (uint)macGlassPid) pids.Add(ic2.Pid); Guard.Prehook(pids); } catch { }
                 Emit(line);
             }
 
@@ -698,7 +737,9 @@ namespace MacGlassBridge
                 }
                 // 菜单换皮只在新版菜单栏发过 menu-skin 之后才开（旧界面不会画我们的菜单，开了反而看不见原生菜单）
                 if (menuSkinEnabled) BeginSession(ic, button, anchorLeft, y);
-                if (menuSkinEnabled && button == "right" && session != null)
+                // 钩子已经布防（应用的菜单会在显示的同一刻被挪走）：不用再先截屏做遮罩，省下 10~20ms
+                if (menuSkinEnabled && button == "right" && session != null && Guard.Armed) session.HideTiming = "guard ";
+                else if (menuSkinEnabled && button == "right" && session != null)
                 {
                     Cover.Capture(anchorLeft);
                     session.HideTiming = string.Format("cap{0:0.0} ", Cover.LastCaptureMs);

@@ -309,6 +309,22 @@
     .dock-item.genie-hidden .dock-min-tile,
     .dock-item.genie-leaving .dock-min-tile { visibility: hidden; }
 
+    /* 运行中的应用图标进出 Dock（macOS：格子从 0 宽长出来、图标放大淡入；退出时缩小淡出、格子收拢） */
+    @keyframes dockSlotIn { from { width: 0; } to { width: var(--t); } }
+    @keyframes dockSlotOut { from { width: var(--t); } to { width: 0; } }
+    @keyframes dockIconIn { from { transform: scale(0.2); opacity: 0; } 60% { opacity: 1; } to { transform: scale(1); opacity: 1; } }
+    @keyframes dockIconOut { from { transform: scale(1); opacity: 1; } to { transform: scale(0.2); opacity: 0; } }
+    @keyframes dockDivIn { from { width: 0; opacity: 0; } to { width: calc(var(--t) * 0.46); opacity: 1; } }
+    @keyframes dockDivOut { from { width: calc(var(--t) * 0.46); opacity: 1; } to { width: 0; opacity: 0; } }
+    .dock-item.dock-enter { animation: dockSlotIn 0.42s cubic-bezier(0.22, 0.9, 0.3, 1) both; }
+    .dock-item.dock-enter .dock-scale { animation: dockIconIn 0.42s cubic-bezier(0.2, 0.9, 0.3, 1.12) both; transform-origin: 50% 70%; }
+    .dock-item.dock-enter .dock-dot { opacity: 0; transition: none; }
+    .dock-item.dock-leave { animation: dockSlotOut 0.36s cubic-bezier(0.4, 0, 0.3, 1) both; pointer-events: none; }
+    .dock-item.dock-leave .dock-scale { animation: dockIconOut 0.28s cubic-bezier(0.4, 0, 1, 1) both; transform-origin: 50% 70%; }
+    .dock-item.dock-leave .dock-dot { opacity: 0; }
+    .dock-divider.dock-enter { animation: dockDivIn 0.42s cubic-bezier(0.22, 0.9, 0.3, 1) both; }
+    .dock-divider.dock-leave { animation: dockDivOut 0.36s cubic-bezier(0.4, 0, 0.3, 1) both; }
+
     /* 打开应用时的弹跳（macOS：落地快、上升减速，跳两下） */
     @keyframes dockLaunchBounce {
       0% { transform: translate3d(0, 0, 0); animation-timing-function: cubic-bezier(0.2, 0.6, 0.35, 1); }

@@ -149,7 +149,18 @@ contextBridge.exposeInMainWorld('macShell', {
   closeQuickLook: () => ipcRenderer.send('close-quicklook'),
 
   // Bento Workspace (Todos, Notes, Shelf, Clipboard)
-  addTodo: (text, category) => ipcRenderer.invoke('add-todo', text, category),
+  addTodo: (text, category, extra) => ipcRenderer.invoke('add-todo', text, category, extra),
+  updateTodo: (id, patch) => ipcRenderer.invoke('update-todo', id, patch),
+  // 灵动岛中枢：hub(op, a, b)，op 见 main.js 'hub'；剪贴板历史变化推送；拖出文件
+  hub: (op, a, b) => ipcRenderer.invoke('hub', op, a, b),
+  onHubKey: (cb) => ipcRenderer.on('hub-key', (_, m) => cb(m)),
+  onHubNet: (cb) => ipcRenderer.on('hub-net', (_, m) => cb(m)),
+  onHubCalsync: (cb) => ipcRenderer.on('hub-calsync', (_, m) => cb(m)),
+  onHubMail: (cb) => ipcRenderer.on('hub-mail', (_, m) => cb(m)),
+  onHubMailNew: (cb) => ipcRenderer.on('hub-mail-new', (_, m) => cb(m)),
+  onHubFlash: (cb) => ipcRenderer.on('hub-flash', (_, m) => cb(m)),
+  onHubClip: (cb) => ipcRenderer.on('hub-clip', (_, list) => cb(list)),
+  hubDrag: (p) => ipcRenderer.send('hub-drag', p),
   toggleTodo: (id) => ipcRenderer.invoke('toggle-todo', id),
   deleteTodo: (id) => ipcRenderer.invoke('delete-todo', id),
   setQuickNote: (text) => ipcRenderer.invoke('set-quick-note', text),

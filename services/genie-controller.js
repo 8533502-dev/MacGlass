@@ -391,7 +391,7 @@ function createGenieController({ getWindows, screen, win32, store, getScale, ref
   // 快速查看：窗口截图从 from（图标位置）放大到 to（窗口位置），或者反过来。rect/target 坐标同上（主屏 DIP）
   // 菜单栏右上角点应用图标、窗口原来收在托盘 / 最小化：窗口从图标里展开（和从 Dock 还原一样的效果，只是朝上）。
   // 快到最后一帧时才把点击转给应用（open），应用把窗口显示在原位，正好接上动画最后一帧
-  async function expandFromTray({ imgPath, rect, key, open }) {
+  async function expandFromTray({ imgPath, rect, key, open, iconTarget }) {
     let opened = false;
     const fire = () => { if (opened) return; opened = true; try { open(); } catch { } };
     const fx = effect();
@@ -399,8 +399,10 @@ function createGenieController({ getWindows, screen, win32, store, getScale, ref
     const dur = fx === 'scale' ? 300 : 470;
     // 和从 Dock 还原一样从底下往上：最小化着的从它在 Dock 里的格子出来（格子跟着收起），收进托盘的从 Dock 下一个空位出来
     const k = String(key || '');
-    const target = targetFor(k);
-    if (k && dockMetrics && dockMetrics.tiles && dockMetrics.tiles[k]) sendDock('genie-dock', { hwnd: k, phase: 'outgoing' });
+    const hasTile = Boolean(k && dockMetrics && dockMetrics.tiles && dockMetrics.tiles[k]);
+    // Dock 里有它最小化的格子：从格子里出来；没有：从菜单栏右上角点的那个图标里拉下来
+    const target = hasTile || !iconTarget ? targetFor(k) : iconTarget;
+    if (hasTile) sendDock('genie-dock', { hwnd: k, phase: 'outgoing' });
     if (k) { handledAt.set(k, Date.now()); snapshots.delete(k); }
     pauseSys();
     let t = null;

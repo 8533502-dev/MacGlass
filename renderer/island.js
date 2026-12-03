@@ -6,11 +6,10 @@
 // 用到 menubar.js 的全局：island、islandAnchor、expanded、state、lastNowPlaying、currentLyrics、icon、escapeHtml、ICON_PATHS、
 // alertLook、pushTopRightToast、updatePointerPassThrough、showOsdFromMediaKey、IS_SECONDARY 以及各弹窗的开关函数。
 
-const POMO_FULL = 25 * 60;
+let POMO_FULL = 25 * 60; // 专注 / 休息的总时长，由 island-hub.js 的专注页设置
 let pomoSeconds = POMO_FULL;
 let pomoRunning = false;
 let pomoInterval = null;
-let mirrorStream = null;
 
 const ISL = {
   ready: false,
@@ -122,6 +121,9 @@ function islComputeActs() {
   const playing = music && lastNowPlaying.isPlaying;
   if (playing) acts.push({ kind: 'music', view: 'music' });
   if (islPomoActive()) acts.push({ kind: 'timer', view: 'timer' });
+  // 微信 / QQ 等有新消息（island-hub.js 判断）：排在暂停的音乐前面
+  const unread = window.Hub && Hub.unread ? Hub.unread() : [];
+  if (unread.length) acts.push({ kind: 'msg', view: 'home', n: unread.length, first: unread[unread.length - 1] });
   if (music && !playing) acts.push({ kind: 'music', view: 'music' });
   if (islShelfCount() > 0) acts.push({ kind: 'shelf', view: 'home' });
   return acts;
@@ -141,8 +143,8 @@ function islTarget(mode) {
   let g;
   switch (mode) {
     case 'expanded': {
-      const w = { music: 440, timer: 400, home: 660 }[ISL.view] || 440;
-      const r = { music: 38, timer: 34, home: 38 }[ISL.view] || 36;
+      const w = { music: 440, timer: 400, home: 780 }[ISL.view] || 440;
+      const r = { music: 38, timer: 34, home: 40 }[ISL.view] || 36;
       return { w, h: ISL.viewH[ISL.view] || 180, r };
     }
     case 'alert': return { w: 380, h: 64, r: 24 };
@@ -176,7 +178,7 @@ function islRender(reason) {
     const el = $isl(ISL.view === 'timer' ? 'isl-timer' : 'isl-music');
     ISL.viewH[ISL.view] = Math.ceil(el.offsetHeight);
   } else if (mode === 'expanded') {
-    ISL.viewH.home = $isl('isl-home').offsetHeight || 300;
+    ISL.viewH.home = $isl('isl-home').offsetHeight || 470;
   }
 
   const g = islTarget(mode);
@@ -245,7 +247,7 @@ const WAVE_HTML = '<span class="isl-wave"><i></i><i></i><i></i><i></i><i></i></s
 function islRenderCompact() {
   const a = ISL.acts[0];
   const np = lastNowPlaying || {};
-  const key = a ? `${a.kind}|${a.kind === 'music' ? np.thumbnailPath : ''}|${a.kind === 'shelf' ? islShelfCount() : ''}` : '';
+  const key = a ? `${a.kind}|${a.kind === 'music' ? np.thumbnailPath : ''}|${a.kind === 'shelf' ? islShelfCount() : ''}|${a.kind === 'msg' ? `${a.n}:${a.first.key}` : ''}` : '';
   if (key !== ISL.compactKey) {
     ISL.compactKey = key;
     const lead = $isl('ic-lead');
@@ -257,6 +259,9 @@ function islRenderCompact() {
     } else if (a.kind === 'timer') {
       lead.innerHTML = `<span class="ic-glyph orange">${icon('timer', 15, 2.1)}</span>`;
       trail.innerHTML = '<span class="ic-time" id="ic-time"></span>';
+    } else if (a.kind === 'msg') {
+      lead.innerHTML = `<span class="ic-glyph ic-msg">${Hub.msgIcon(a.first, 16)}</span>`;
+      trail.innerHTML = `<span class="ic-msgtxt">${escapeHtml(Hub.msgLabel(a.first))}<i>${a.n > 1 ? a.n : ''}</i></span>`;
     } else {
       lead.innerHTML = `<span class="ic-glyph">${icon('tray', 15, 1.9)}</span>`;
       trail.innerHTML = `<span class="ic-badge">${islShelfCount()}</span>`;
@@ -277,12 +282,13 @@ function islRenderMinimal(a) {
   el.style.setProperty('--isl-min-ease', m.ease);
   el.style.setProperty('--isl-min-dur', `${m.dur}ms`);
   const np = lastNowPlaying || {};
-  const key = a ? `${a.kind}|${np.thumbnailPath || ''}|${islShelfCount()}` : '';
+  const key = a ? `${a.kind}|${np.thumbnailPath || ''}|${islShelfCount()}|${a.kind === 'msg' ? a.first.key : ''}` : '';
   if (key !== ISL.minimalKey) {
     ISL.minimalKey = key;
     if (!a) el.innerHTML = '';
     else if (a.kind === 'music') el.innerHTML = np.thumbnailPath ? islArtHtml('', 11) : `<span style="color:rgb(var(--art-rgb))">${icon('music', 12, 2.1)}</span>`;
     else if (a.kind === 'timer') el.innerHTML = `<svg class="ring" viewBox="0 0 20 20"><circle cx="10" cy="10" r="8.4" fill="none" stroke="rgba(255,159,10,0.28)" stroke-width="2.2"/><circle id="min-ring" cx="10" cy="10" r="8.4" fill="none" stroke="#ff9f0a" stroke-width="2.2" stroke-linecap="round" stroke-dasharray="52.8" stroke-dashoffset="0"/></svg><span style="color:#ff9f0a;display:grid">${icon('timer', 10, 2.4)}</span>`;
+    else if (a.kind === 'msg') el.innerHTML = `<span class="min-msg">${Hub.msgIcon(a.first, 14)}<i></i></span>`;
     else el.innerHTML = `<span class="min-badge">${islShelfCount()}</span>`;
   }
   const ring = $isl('min-ring');
@@ -319,7 +325,7 @@ function islRenderNowPlaying() {
   document.querySelectorAll('#island [data-np-artist]').forEach((e) => { e.textContent = has ? [np.artist, np.album].filter(Boolean).join(' — ') : '在音乐软件里播放歌曲，这里就能控制'; });
   document.querySelectorAll('#island [data-np-src]').forEach((e) => { e.textContent = has && appName ? appName : (has ? '正在播放' : ''); });
   document.querySelectorAll('#island [data-np-key="playpause"]').forEach((b) => { b.innerHTML = icon(np.isPlaying ? 'pause' : 'play', 24); });
-  $isl('home-np').classList.toggle('empty', !has);
+  if (window.Hub) Hub.onMedia();
   islTickNowPlaying();
   islArtColor();
 }
@@ -448,7 +454,6 @@ function setExpanded(next, view) {
   clearTimeout(ISL.leaveTimer);
   if (expanded && !was) window.macShell.setTopFocusable(true);
   if (!expanded) {
-    stopMirror();
     islStopTick();
     if (was) {
       islRefocus();
@@ -457,6 +462,7 @@ function setExpanded(next, view) {
   }
   islRender();
   if (expanded) islStartTick();
+  if (window.Hub) { if (expanded && ISL.view === 'home') Hub.onOpen(); else Hub.onClose(); }
   updatePointerPassThrough();
 }
 // 收起后把焦点还给原来的前台窗口（不然鼠标移开自动收起后，打字会打到菜单栏窗口里）。
@@ -472,10 +478,9 @@ function islRefocus() {
     if (w && !w.isMinimized) window.macShell.focusWindow(h);
   }, 90);
 }
+// 展开页的标签（日程 / 待办 / 专注 / 天气 / 系统 / 文件）交给 island-hub.js；'home' = 停在上次那一页
 function islSelectTab(name) {
-  document.querySelectorAll('.island-tab').forEach((t) => t.classList.toggle('active', t.getAttribute('data-tab') === name));
-  document.querySelectorAll('#isl-home .tab-panel').forEach((p) => p.classList.toggle('active', p.id === `tab-${name}`));
-  if (name !== 'tools') stopMirror();
+  if (window.Hub) Hub.select(name);
 }
 
 // ───── 提示 / HUD ─────
@@ -566,14 +571,22 @@ function islAlertClick() {
   const a = ISL.alert;
   if (!a) return;
   if (a.kind === 'track') { ISL.alert = null; clearTimeout(ISL.alertTimer); setExpanded(true, 'music'); return; }
+  if (typeof a.onClick === 'function') {
+    // 中枢的提醒（日程 / 待办 / 喝水 / 专注）：各自处理点击
+    ISL.alert = null;
+    clearTimeout(ISL.alertTimer);
+    islRender();
+    try { a.onClick(); } catch { }
+    setTimeout(islNextAlert, 480);
+    return;
+  }
   if (a.action === 'open-update') window.macShell.openSettings('update');
   else if (a.kind === 'download' && a.path) window.macShell.revealInExplorer(a.path);
-  else if (!a.hud && a.kind !== 'clipboard' && a.source !== '文件架') {
-    // AI / 普通通知：点开「提醒」页
+  else if (a.source === '文件架') {
     ISL.alert = null;
     clearTimeout(ISL.alertTimer);
     setExpanded(true, 'home');
-    islSelectTab('alerts');
+    islSelectTab('files');
     return;
   }
   ISL.alert = null;
@@ -727,57 +740,16 @@ function islRenderTimer() {
   $isl('it-toggle').innerHTML = icon(pomoRunning ? 'pause' : 'play', 20);
 }
 function renderPomo() {
-  const m = String(Math.floor(pomoSeconds / 60)).padStart(2, '0');
-  const s = String(pomoSeconds % 60).padStart(2, '0');
-  $isl('pomo-display').textContent = `${m}:${s}`;
-  $isl('pomo-toggle').textContent = pomoRunning ? '暂停' : (islPomoActive() ? '继续' : '开始');
-  $isl('pomo-status').textContent = pomoRunning ? '专注中' : (islPomoActive() ? '已暂停' : '就绪');
   islRenderTimer();
   updateIslandLive();
 }
+// 专注计时的开始 / 暂停 / 重置都由中枢的专注页管（它会回写 pomoSeconds / pomoRunning / POMO_FULL）
 function pomoToggle() {
-  if (pomoRunning) {
-    pomoRunning = false;
-    clearInterval(pomoInterval);
-  } else {
-    if (pomoSeconds <= 0) pomoSeconds = POMO_FULL;
-    pomoRunning = true;
-    pomoInterval = setInterval(() => {
-      if (pomoSeconds > 0) {
-        pomoSeconds--;
-        renderPomo();
-        return;
-      }
-      pomoRunning = false;
-      clearInterval(pomoInterval);
-      pomoSeconds = POMO_FULL;
-      renderPomo();
-      if (expanded && ISL.view === 'timer') setExpanded(true, 'home');
-      showIslandAlert({ source: '番茄钟', title: '专注时间结束', body: '休息 5 分钟吧' });
-    }, 1000);
-  }
-  renderPomo();
+  if (window.Hub) Hub.focusToggle();
 }
 function pomoReset() {
-  pomoRunning = false;
-  clearInterval(pomoInterval);
-  pomoSeconds = POMO_FULL;
-  renderPomo();
+  if (window.Hub) Hub.focusReset();
   if (expanded && ISL.view === 'timer') setExpanded(true, 'home');
-}
-
-// ───── 镜子 ─────
-function stopMirror() {
-  if (mirrorStream) {
-    mirrorStream.getTracks().forEach((t) => t.stop());
-    mirrorStream = null;
-  }
-  const v = $isl('mirror-video');
-  if (!v) return;
-  v.srcObject = null;
-  v.style.display = 'none';
-  $isl('win-mini-list').style.display = '';
-  $isl('mirror-toggle').textContent = '镜子';
 }
 
 // ───── 活动有变化时调（播放状态、计时、暂存架、待办） ─────
@@ -797,23 +769,6 @@ function islandOnMedia(np) {
 }
 function islandOnState() {
   if (!ISL.ready) return;
-  const files = (state && state.shelfFiles) || [];
-  $isl('hs-count').textContent = files.length ? `已暂存 ${files.length} 个文件 · 点按预览` : '暂存架是空的';
-  const box = $isl('hs-files');
-  const fp = files.slice(0, 3).map((f) => f.path).join('|');
-  if (box.dataset.fp !== fp) {
-    box.dataset.fp = fp;
-    box.innerHTML = '';
-    files.slice(0, 3).forEach((f) => {
-      const chip = document.createElement('div');
-      chip.className = 'hs-chip';
-      chip.innerHTML = `${icon('doc', 13, 1.8)}<span></span>`;
-      chip.querySelector('span').textContent = f.name;
-      chip.title = f.name;
-      chip.addEventListener('click', () => window.macShell.openQuickLook(f.path));
-      box.appendChild(chip);
-    });
-  }
   islRender();
 }
 
@@ -839,7 +794,6 @@ function islandSetup() {
 
   // 静态图标
   $isl('btn-collapse-island').innerHTML = icon('chevronUp', 13, 2.4);
-  $isl('todo-add-btn').innerHTML = icon('plus', 13, 2.4);
   $isl('drag-icon').innerHTML = icon('airdrop', 22, 1.9);
   document.querySelectorAll('#island [data-drop-orb]').forEach((e) => { e.innerHTML = icon('airdrop', 20, 1.9); });
   document.querySelectorAll('#island [data-isl-home]').forEach((b) => { b.innerHTML = icon('grid', b.closest('.it-label') ? 13 : 16, 1.8); });
@@ -867,24 +821,24 @@ function islandSetup() {
     }
     if (!expanded) {
       e.stopPropagation();
+      // 紧凑态是「有新消息」：直接打开那个应用（和 iPhone 点灵动岛回到 App 一样）
+      const a = ISL.acts[0];
+      if (ISL.mode === 'compact' && a && a.kind === 'msg' && window.Hub) { Hub.openMsg(a.first); return; }
       setExpanded(true);
     }
   });
   $isl('island-minimal').addEventListener('click', (e) => {
     e.stopPropagation();
     const a = ISL.acts[1];
-    if (a) setExpanded(true, a.view);
+    if (a && a.kind === 'msg' && window.Hub) Hub.openMsg(a.first);
+    else if (a) setExpanded(true, a.view);
   });
   $isl('btn-collapse-island').addEventListener('click', (e) => {
     e.stopPropagation();
     setExpanded(false);
   });
   document.querySelectorAll('#island [data-isl-close]').forEach((b) => b.addEventListener('click', (e) => { e.stopPropagation(); setExpanded(false); }));
-  document.querySelectorAll('#island [data-isl-home]').forEach((b) => b.addEventListener('click', (e) => { e.stopPropagation(); setExpanded(true, 'home'); islSelectTab('home'); }));
-  // 主页卡片上点封面：换到「正在播放」
-  $isl('home-np').addEventListener('click', (e) => {
-    if (e.target.closest('[data-art]') && islHasMusic()) setExpanded(true, 'music');
-  });
+  document.querySelectorAll('#island [data-isl-home]').forEach((b) => b.addEventListener('click', (e) => { e.stopPropagation(); setExpanded(true, 'home'); }));
   document.querySelectorAll('#island [data-np-key]').forEach((b) => {
     b.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -902,30 +856,7 @@ function islandSetup() {
   });
   $isl('it-toggle').addEventListener('click', (e) => { e.stopPropagation(); pomoToggle(); });
   $isl('it-stop').addEventListener('click', (e) => { e.stopPropagation(); pomoReset(); });
-  $isl('pomo-toggle').addEventListener('click', pomoToggle);
-  $isl('pomo-reset').addEventListener('click', pomoReset);
-
-  document.querySelectorAll('.island-tab').forEach((tab) => {
-    tab.addEventListener('click', () => islSelectTab(tab.getAttribute('data-tab')));
-  });
-  $isl('hs-count').addEventListener('click', () => islSelectTab('tools'));
-
-  $isl('mirror-toggle').addEventListener('click', async () => {
-    if (mirrorStream) {
-      stopMirror();
-      return;
-    }
-    try {
-      mirrorStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
-      const v = $isl('mirror-video');
-      v.srcObject = mirrorStream;
-      v.style.display = 'block';
-      $isl('win-mini-list').style.display = 'none';
-      $isl('mirror-toggle').textContent = '关闭镜子';
-    } catch {
-      showIslandAlert({ source: '镜子', title: '无法使用摄像头', body: '请检查 Windows 的相机权限' });
-    }
-  });
+  if (window.Hub) Hub.init();
 
   islWheelSetup();
   islBatterySetup();
@@ -968,7 +899,7 @@ function islandSetup() {
       $isl('dz-sub').textContent = n ? `暂存架里已有 ${n} 个文件` : '之后点灵动岛就能找到';
       islandAnchor.classList.add('drop-hot');
       if (expanded && ISL.view !== 'home') setExpanded(true, 'home');
-      if (expanded) islSelectTab('home');
+      if (expanded) islSelectTab('files');
       islRender();
     }
   });
