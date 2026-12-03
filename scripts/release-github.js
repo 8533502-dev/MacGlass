@@ -184,6 +184,16 @@ async function main() {
   console.log(`\n已发布：https://github.com/${REPO}/releases/tag/${tag}`);
   console.log(`下载地址：https://github.com/${REPO}/releases/latest/download/MacGlass-Setup.exe`);
   console.log(`国内加速：https://ghfast.top/https://github.com/${REPO}/releases/latest/download/MacGlass-Setup.exe`);
+
+  // 6. 123 云盘由用户手动上传：把安装包复制到「MacGlass/安装包/<版本号>」，打开文件夹和网盘页面，拖进分享文件夹 MacGlass 就行
+  const handoff = path.resolve(ROOT, '..', '安装包', version);
+  fs.mkdirSync(handoff, { recursive: true });
+  for (const st of setups) fs.copyFileSync(st.path, path.join(handoff, path.basename(st.path)));
+  console.log(`\n123 云盘：请把「${handoff}」里的两个安装包拖进网盘的 MacGlass 文件夹（建议新建子文件夹 ${version}）`);
+  console.log(`分享链接不变：${PAN123}`);
+  if (process.platform === 'darwin' && !process.env.MACGLASS_NO_OPEN) {
+    try { run('open', [handoff]); run('open', ['https://www.123pan.com']); } catch {}
+  }
 }
 
 main().catch((e) => die((e && (e.stderr || e.message)) || String(e)));
