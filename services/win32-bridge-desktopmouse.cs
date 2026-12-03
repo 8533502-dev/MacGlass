@@ -72,8 +72,12 @@ namespace MacGlassBridge
             [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RC r);
             [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
 
+            [DllImport("user32.dll")] static extern IntPtr MonitorFromWindow(IntPtr h, uint flags);
+            [DllImport("shcore.dll")] static extern int GetDpiForMonitor(IntPtr hMon, int type, out uint dx, out uint dy);
+            // 按钮在屏幕上实际多大由窗口所在那块屏的缩放决定（没适配高分屏的软件也被系统放大了），所以按屏幕算，不按软件自己报的
             static double ScaleOf(IntPtr h)
             {
+                try { uint dx, dy; if (GetDpiForMonitor(MonitorFromWindow(h, 2), 0, out dx, out dy) == 0 && dx >= 48) return dx / 96.0; } catch { }
                 try { uint d = GetDpiForWindow(h); if (d >= 48) return d / 96.0; } catch { }
                 return 1.0;
             }
@@ -81,7 +85,7 @@ namespace MacGlassBridge
             // 光标下是不是某个窗口的最小化按钮；是就返回那个按钮所在的窗口（hit）和它的顶层窗口（top）
             // 三个按钮一定不能认错（1.0.5）：
             //  · 只问窗口顶上那一条（标题栏高度以内），点在内容区不去打扰软件
-            //  · 坐标先换成这个窗口自己用的坐标：没适配高分屏的软件在 125%/150% 缩放下拿到物理像素，会把「关闭」「最大化」答成「最小化」
+            //  · 坐标直接给物理像素（系统会替没适配高分屏的软件换算）
             //  · 再按位置核对一次：最右边一格永远是关闭，有最大化按钮时右数第二格是最大化，落在这里就算软件答「最小化」也不接管
             static bool OnMinButton(PT p, out IntPtr hit, out IntPtr top)
             {
@@ -101,8 +105,8 @@ namespace MacGlassBridge
                 if (p.Y - wr.T > (int)(72 * sc)) return false;
                 bool hasMax = (style & 0x00010000 /* WS_MAXIMIZEBOX */) != 0;
                 if (p.X > wr.R - (int)((hasMax ? 78 : 38) * sc)) return false;
+                // 直接给物理坐标：系统会替没适配高分屏的软件换算（125% 屏上实测过；自己再换一次反而全认不出，1.0.5 的错）
                 PT q = p;
-                try { PhysicalToLogicalPointForPerMonitorDPI(top, ref q); } catch { q = p; }
                 IntPtr res;
                 long lp = (long)((((uint)q.Y & 0xFFFFu) << 16) | ((uint)q.X & 0xFFFFu));
                 // 最多等 40ms：应用卡住就不管，照常把点击交给它
@@ -183,6 +187,7 @@ namespace MacGlassBridge
                 }
                 catch { }
             }
+            static PT? deskDragFrom;
             static PT lDownPt;
             static uint lDownTime;
             static uint lastClickTime;
@@ -372,6 +377,8 @@ namespace MacGlassBridge
                             }
                             MaybePreSnap(m.pt);
                         }
+                        WinFix.OnLeftDown(m.pt.X, m.pt.Y);
+                        deskDragFrom = DesktopListAt(m.pt) != IntPtr.Zero ? (PT?)m.pt : null;
                         IntPtr lv = DesktopListAt(m.pt);
                         if (lv != IntPtr.Zero && IsEmptySpot(lv, m.pt))
                         {
@@ -380,7 +387,17 @@ namespace MacGlassBridge
                             lDownTime = m.time;
                         }
                     }
-                    if (msg == WM_LBUTTONUP) WinFix.OnMouseUp();
+                    if (msg == WM_LBUTTONUP)
+                    {
+                        WinFix.OnMouseUp();
+                        // 在桌面上拖了图标（或框选）：松手后马上检查有没有图标被放到菜单栏下面
+                        if (deskDragFrom.HasValue)
+                        {
+                            int ddx = m.pt.X - deskDragFrom.Value.X, ddy = m.pt.Y - deskDragFrom.Value.Y;
+                            deskDragFrom = null;
+                            if (ddx * ddx + ddy * ddy > 36) Emit("{\"event\":\"desktop-drop\"}");
+                        }
+                    }
                     if (msg == WM_LBUTTONUP && lArmed)
                     {
                         lArmed = false;

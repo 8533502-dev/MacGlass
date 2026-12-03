@@ -158,6 +158,24 @@ namespace MacGlassBridge
                 return r.R - r.L > 40 && r.B - r.T > 40;
             }
 
+            // ---------- 截图的缩放 ----------
+            // 没适配高分屏（或只认主屏缩放）的软件放在 125%/150% 的屏上时，系统把它按 96dpi 画好再整体放大显示。
+            // PrintWindow 拿到的是放大前那张：只占左上角一块，剩下全黑（别人电脑上微信缩略图「截错」就是这个）。
+            // 返回 屏幕缩放 / 窗口自己的缩放，不是 1 就要把左上角那块放大回窗口大小
+            [DllImport("user32.dll")] static extern uint GetDpiForWindow(IntPtr h);
+            public static double VirtualScale(IntPtr h)
+            {
+                try
+                {
+                    uint wd = GetDpiForWindow(h);
+                    uint md, dy;
+                    if (wd < 48 || GetDpiForMonitor(MonitorFromWindow(h, 2), 0, out md, out dy) != 0 || md < 48) return 1.0;
+                    double k = (double)md / wd;
+                    return Math.Abs(k - 1.0) < 0.02 ? 1.0 : k;
+                }
+                catch { return 1.0; }
+            }
+
             // ---------- 截图是不是一片黑 ----------
             public static bool LooksBlank(Bitmap bmp)
             {
@@ -287,10 +305,70 @@ namespace MacGlassBridge
                 catch { }
             }
 
+            // 自己挪窗口的软件（不走系统的拖动，按住标题栏时自己跟着鼠标 SetWindowPos）：系统不发「拖动开始」，
+            // 所以在窗口顶上那一条按下时先记下来，只盯这个进程的「窗口位置变了」，一动就和系统拖动一样限制鼠标
+            static IntPtr armedHwnd = IntPtr.Zero, locHook = IntPtr.Zero;
+            static int armedGrab;
+            static bool customMoving;
+            static WinEventProc locProc;
+            [DllImport("user32.dll")] static extern bool UnhookWinEvent(IntPtr h);
+            [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(PT p);
+            public static void OnLeftDown(int x, int y)
+            {
+                if (barDip <= 0) return;
+                Disarm();
+                try
+                {
+                    var p = new PT { X = x, Y = y };
+                    IntPtr w = WindowFromPoint(p);
+                    if (w == IntPtr.Zero) return;
+                    IntPtr h = GetAncestor(w, 2);
+                    if (!Eligible(h)) return;
+                    RC v = Visible(h);
+                    IntPtr hMon = MonitorFromRect(ref v, 2);
+                    int band = BarPx(hMon) * 4; // 标题栏一带（菜单栏高度的 4 倍，约 96 逻辑像素）
+                    if (y < v.T || y - v.T > band) return;
+                    uint pid;
+                    GetWindowThreadProcessId(h, out pid);
+                    if (locProc == null) locProc = OnLocation;
+                    locHook = SetWinEventHook(0x800B, 0x800B, IntPtr.Zero, locProc, pid, 0, 0x0000);
+                    armedHwnd = h;
+                    armedGrab = y - v.T;
+                }
+                catch { }
+            }
+            static void Disarm()
+            {
+                if (locHook != IntPtr.Zero) { try { UnhookWinEvent(locHook); } catch { } locHook = IntPtr.Zero; }
+                armedHwnd = IntPtr.Zero;
+            }
+            static void OnLocation(IntPtr hook, uint ev, IntPtr hwnd, int idObject, int idChild, uint thread, uint time)
+            {
+                if (hwnd != armedHwnd || idObject != 0 || armedHwnd == IntPtr.Zero) return;
+                if (movingHwnd != IntPtr.Zero) return; // 系统拖动已经在管
+                if ((GetAsyncKeyState(0x01) & 0x8000) == 0) { Disarm(); return; }
+                movingHwnd = armedHwnd;
+                grabFromTop = armedGrab;
+                customMoving = true;
+                clipTimer.Start();
+                UpdateClip();
+            }
+
             // 鼠标松开（低级钩子里调）：自己画标题栏、自己挪窗口的软件不会发「拖动开始/结束」，松手后看一眼前台窗口
             public static void OnMouseUp()
             {
                 if (barDip <= 0) return;
+                IntPtr armed = armedHwnd;
+                Disarm();
+                if (customMoving)
+                {
+                    customMoving = false;
+                    movingHwnd = IntPtr.Zero;
+                    grabFromTop = -1;
+                    if (clipTimer != null) clipTimer.Stop();
+                    ReleaseClip();
+                    if (armed != IntPtr.Zero) { IntPtr a = armed; var t2 = new System.Windows.Forms.Timer(); t2.Interval = 60; t2.Tick += delegate { t2.Stop(); t2.Dispose(); try { CheckWindow(a, true); } catch { } }; t2.Start(); }
+                }
                 var t = new System.Windows.Forms.Timer();
                 t.Interval = 60;
                 t.Tick += delegate { t.Stop(); t.Dispose(); try { CheckWindow(GetForegroundWindow(), false); } catch { } };
@@ -364,7 +442,6 @@ namespace MacGlassBridge
                 try
                 {
                     PT q = p;
-                    try { PhysicalToLogicalPointForPerMonitorDPI(h, ref q); } catch { }
                     IntPtr res;
                     long lp = (long)((((uint)q.Y & 0xFFFFu) << 16) | ((uint)q.X & 0xFFFFu));
                     if (SendMessageTimeoutW(h, 0x0084, IntPtr.Zero, new IntPtr(lp), 0x0002, 30, out res) != IntPtr.Zero) ht = (int)res.ToInt64();

@@ -1558,7 +1558,9 @@ function syncQuickLookDaemon() {
       (hwnd) => {
         if (genie) {
           const info = Array.isArray(mcWindowCache) ? mcWindowCache.find((w) => w && String(w.hwnd) === String(hwnd)) : null;
-          genie.onNativeMinimize(hwnd, liveWindowMeta.get(String(hwnd)), info);
+          const meta = liveWindowMeta.get(String(hwnd));
+          diag.log('min-native', { snap: Boolean(meta && meta.path), age: meta ? Date.now() - (meta.t || 0) : -1, p: info && info.processName });
+          genie.onNativeMinimize(hwnd, meta, info);
         }
       },
       (hwnd, overlay) => { noteForegroundForDesktop(hwnd); setScreenshotOverlay(overlay); }
@@ -1607,6 +1609,11 @@ function onDesktopMouseEvent(msg) {
     }
     const run = genie ? genie.minimize(hwnd, fresh) : win32.minimizeWindow(hwnd);
     Promise.resolve(run).catch(() => win32.minimizeWindow(hwnd).catch(() => { }));
+    return;
+  }
+  if (msg && msg.event === 'desktop-drop') {
+    // 桌面上拖完图标：压到菜单栏下面的马上挪开（以前要等定时检查，最多 4 秒）
+    setTimeout(() => tidyDesktopIcons(false), 250);
     return;
   }
   if (msg && msg.event === 'window-hide') {
@@ -2363,6 +2370,16 @@ function registerIpc() {
     return { dock: dockDisplay().id, displays: all.map((d) => ({ id: d.id, bounds: d.bounds, workArea: d.workArea, scale: d.scaleFactor })) };
   });
   ipcMain.handle('send-diagnostics', () => diag.send({ ...diagCtx(), captureStrips }, { icons: true, screens: true }));
+  ipcMain.handle('export-diagnostics', async () => {
+    try {
+      const d = new Date(); const z = (n) => String(n).padStart(2, '0');
+      const stamp = `${d.getFullYear()}${z(d.getMonth() + 1)}${z(d.getDate())}-${z(d.getHours())}${z(d.getMinutes())}`;
+      const file = path.join(app.getPath('desktop'), `MacGlass诊断-${stamp}.json`);
+      const r = await diag.exportTo({ ...diagCtx(), captureStrips }, file, { icons: true, screens: true });
+      try { shell.showItemInFolder(file); } catch { }
+      return r;
+    } catch (e) { return { ok: false, error: e && e.message }; }
+  });
   ipcMain.handle('system-power', (_, action) => runSystemPower(action));
   ipcMain.handle('launch-target', async (_, target) => {
     if (target === '__spotlight__') {

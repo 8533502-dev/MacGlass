@@ -61,22 +61,30 @@ navItems.forEach((n) => n.addEventListener('click', () => {
 
 // 通用 →「退出 MacGlass…」（苹果菜单里已经去掉了，放在这里）
 document.getElementById('btn-quit').addEventListener('click', () => window.macShell.quitApp());
-// 公开发布的版本不带上传账号：这一行藏起来
+// 公开发布的版本不带上传账号：按钮改成「导出诊断信息」，存到桌面，发给开发者
+let diagUpload = true;
 if (window.macShell.diagEnabled) {
   window.macShell.diagEnabled().then((on) => {
-    if (!on) { const row = document.getElementById('btn-diag').closest('.st-row'); if (row) row.style.display = 'none'; }
+    diagUpload = Boolean(on);
+    if (!on) {
+      document.getElementById('btn-diag').textContent = '导出诊断信息';
+      document.getElementById('diag-desc').textContent = '遇到问题时导出一个文件（放在桌面），发给开发者：程序坞、菜单栏、窗口的事件记录和显示器设置，以及屏幕最上面和最下面那一条（菜单栏和程序坞）的截图。不含文件内容，也不截屏幕中间。';
+    }
   }).catch(() => { });
 }
 document.getElementById('btn-diag').addEventListener('click', async () => {
   const btn = document.getElementById('btn-diag');
   const desc = document.getElementById('diag-desc');
-  if (!window.macShell.sendDiagnostics) return;
+  const label = diagUpload ? '发送诊断信息' : '导出诊断信息';
+  const fn = diagUpload ? window.macShell.sendDiagnostics : window.macShell.exportDiagnostics;
+  if (!fn) return;
   btn.disabled = true;
-  btn.textContent = '正在发送…';
-  const r = await window.macShell.sendDiagnostics().catch(() => null);
+  btn.textContent = diagUpload ? '正在发送…' : '正在导出…';
+  const r = await fn().catch(() => null);
   btn.disabled = false;
-  btn.textContent = '发送诊断信息';
-  desc.textContent = r && r.ok ? `已发送（${new Date().toLocaleTimeString()}）` : '发送失败，请检查网络后再试';
+  btn.textContent = label;
+  if (diagUpload) desc.textContent = r && r.ok ? `已发送（${new Date().toLocaleTimeString()}）` : '发送失败，请检查网络后再试';
+  else desc.textContent = r && r.ok ? `已保存到桌面：${r.path.split(/[\\/]/).pop()}，把这个文件发给开发者` : '导出失败';
 });
 document.querySelectorAll('[data-goto]').forEach((r) => r.addEventListener('click', () => switchPane(r.getAttribute('data-goto'))));
 

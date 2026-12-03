@@ -86,6 +86,7 @@ contextBridge.exposeInMainWorld('macShell', {
   onDockPointerAt: (cb) => ipcRenderer.on('dock-pointer-at', (_, p) => cb(p)),
   diagLog: (type, data) => ipcRenderer.send('diag-log', type, data),
   sendDiagnostics: () => ipcRenderer.invoke('send-diagnostics'),
+  exportDiagnostics: () => ipcRenderer.invoke('export-diagnostics'),
   diagEnabled: () => ipcRenderer.invoke('diag-enabled'),
   onOpenPowerDialog: (cb) => ipcRenderer.on('open-power-dialog', (_, action) => cb(action)),
   sendMediaKey: (action) => ipcRenderer.invoke('send-media-key', action),

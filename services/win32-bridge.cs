@@ -2231,6 +2231,20 @@ namespace MacGlassBridge
                         }
                     }
                     if (!ok) return false;
+                    // 被系统放大显示的窗口：PrintWindow 只画在左上角，放大回整个窗口
+                    double vk = WinFix.VirtualScale(hWnd);
+                    if (vk != 1.0)
+                    {
+                        int lw = Math.Max(1, Math.Min(ww, (int)Math.Round(ww / vk))), lh = Math.Max(1, Math.Min(wh, (int)Math.Round(wh / vk)));
+                        using (var small = full.Clone(new Rectangle(0, 0, lw, lh), full.PixelFormat))
+                        using (var g4 = Graphics.FromImage(full))
+                        {
+                            g4.Clear(Color.Transparent);
+                            g4.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                            g4.PixelOffsetMode = PixelOffsetMode.Half;
+                            g4.DrawImage(small, new Rectangle(0, 0, ww, wh), new Rectangle(0, 0, lw, lh), GraphicsUnit.Pixel);
+                        }
+                    }
                     // 有的软件（微信、部分 Qt/Chromium/游戏引擎做的）PrintWindow 截出来一片黑：窗口在屏幕上看得见时，直接从屏幕上取这块
                     if (WinFix.LooksBlank(full) && WindowShowsAt(hWnd, vis))
                     {

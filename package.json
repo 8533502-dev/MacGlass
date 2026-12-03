@@ -2,7 +2,7 @@
   "name": "mac-glass-shell",
   "license": "GPL-3.0-or-later",
   "author": "阿宁Neo (https://github.com/8533502-dev)",
-  "version": "1.0.6",
+  "version": "1.0.7",
   "description": "Windows macOS 26 Tahoe Liquid Glass Desktop Shell — Dock, Menu Bar, Dynamic Island, Bento Workspace, Control Center & Spotlight",
   "main": "main.js",
   "scripts": {

@@ -130,6 +130,18 @@ function start(ctx) {
   }, 20 * 60 * 1000).unref();
 }
 
+// 公开版没有上传账号：存成一个文件放到桌面，用户发给开发者（内容和上传的一样，不含文件内容和屏幕中间的截图）
+async function exportTo(ctx, filePath, opts = {}) {
+  const r = await buildReport(ctx, opts);
+  r.machine = machineId();
+  try {
+    if (liveFile && fs.existsSync(liveFile)) r.liveLog = fs.readFileSync(liveFile, 'utf8').slice(-600000);
+  } catch { }
+  fs.writeFileSync(filePath, JSON.stringify(r));
+  log('diag-export', { size: fs.statSync(filePath).size });
+  return { ok: true, path: filePath };
+}
+
 function enabled() { return Boolean(UPLOAD); }
 
-module.exports = { log, count, send, start, machineId, setLiveFile, enabled };
+module.exports = { log, count, send, exportTo, start, machineId, setLiveFile, enabled };
