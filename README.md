@@ -10,6 +10,7 @@
 
 [![下载](https://img.shields.io/badge/下载-MacGlass--Setup.exe-0a84ff?style=for-the-badge&logo=windows)](https://github.com/8533502-dev/MacGlass/releases/latest/download/MacGlass-Setup.exe)
 [![国内下载](https://img.shields.io/badge/国内加速下载-MacGlass--Setup.exe-ff9f0a?style=for-the-badge&logo=windows)](https://ghfast.top/https://github.com/8533502-dev/MacGlass/releases/latest/download/MacGlass-Setup.exe)
+[![123云盘](https://img.shields.io/badge/123云盘-64%20位%20%2F%2032%20位-3478f6?style=for-the-badge)](https://1822978768.share.123pan.cn/123pan/M3dwjv-EcrU)
 [![版本](https://img.shields.io/github/v/release/8533502-dev/MacGlass?style=for-the-badge&label=最新版本&color=34c759)](https://github.com/8533502-dev/MacGlass/releases/latest)
 ![系统](https://img.shields.io/badge/Windows-10%20%7C%2011-555?style=for-the-badge)
 [![许可证](https://img.shields.io/badge/许可证-GPL--3.0-orange?style=for-the-badge)](LICENSE)
@@ -32,8 +33,9 @@ MacGlass 不是一套主题皮肤：它接管了 Windows 的整个桌面外壳�
    |---|---|---|
    | GitHub | [MacGlass-Setup.exe](https://github.com/8533502-dev/MacGlass/releases/latest/download/MacGlass-Setup.exe) | [MacGlass-Setup-32bit.exe](https://github.com/8533502-dev/MacGlass/releases/latest/download/MacGlass-Setup-32bit.exe) |
    | 国内加速 | [MacGlass-Setup.exe](https://ghfast.top/https://github.com/8533502-dev/MacGlass/releases/latest/download/MacGlass-Setup.exe) | [MacGlass-Setup-32bit.exe](https://ghfast.top/https://github.com/8533502-dev/MacGlass/releases/latest/download/MacGlass-Setup-32bit.exe) |
+   | 123 云盘 | [MacGlass 文件夹](https://1822978768.share.123pan.cn/123pan/M3dwjv-EcrU) | 同一个文件夹 |
 
-   不知道是几位：设置 → 系统 → 系统信息 →「系统类型」。国内加速链接由第三方（ghfast.top）提供，打不开时用 GitHub 链接；每个安装包的 SHA-256 写在 [发布页](https://github.com/8533502-dev/MacGlass/releases/latest) 上，可以核对。
+   不知道是几位：设置 → 系统 → 系统信息 →「系统类型」。国内加速链接由第三方（ghfast.top）提供，打不开时用 123 云盘或 GitHub 链接；123 云盘点「浏览器下载」不用登录；每个安装包的 SHA-256 写在 [发布页](https://github.com/8533502-dev/MacGlass/releases/latest) 上，可以核对。
 2. 装好后自动启动：任务栏收起，Mac 的菜单栏和程序坞出现。
 3. 以后在 **菜单栏 → 设置 → 软件更新** 里检查更新、一键安装，不用重新下载安装包。国内网络不用开代理，会自动走镜像。
 

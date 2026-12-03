@@ -24,6 +24,8 @@ const { execFileSync } = require('child_process');
 const { makeZip, collect, PACK, ROOT, signManifest } = require('./publish-update');
 
 const REPO = process.env.MACGLASS_GITHUB_REPO || '8533502-dev/MacGlass';
+// 123 云盘分享文件夹（每次发版要把新安装包传进这个文件夹，链接不变）
+const PAN123 = 'https://1822978768.share.123pan.cn/123pan/M3dwjv-EcrU';
 const PUBLIC_DIR = process.env.MACGLASS_PUBLIC_DIR || path.resolve(ROOT, '..', 'GitHub公开仓库');
 const OUT = path.join(ROOT, 'dist-github');
 // 只在开发者自己的版本里有、不能公开的文件
@@ -140,12 +142,13 @@ async function main() {
     '|---|---|---|',
     `| 直接下载 | [MacGlass-Setup.exe](${dl('MacGlass-Setup.exe')}) | [MacGlass-Setup-32bit.exe](${dl('MacGlass-Setup-32bit.exe')}) |`,
     `| 国内加速 | [MacGlass-Setup.exe](https://ghfast.top/${dl('MacGlass-Setup.exe')}) | [MacGlass-Setup-32bit.exe](https://ghfast.top/${dl('MacGlass-Setup-32bit.exe')}) |`,
+    `| 123 云盘 | [MacGlass 文件夹](${PAN123}) | 同一个文件夹 |`,
     '',
     '双击安装（Windows 10 / 11）。以后在 MacGlass 的「设置 → 软件更新」里就能直接更新，不用再下安装包；国内网络会自动走镜像，不用开代理。',
     '',
     '> 第一次运行时 Windows SmartScreen 可能提示「已保护你的电脑」：点「更多信息 → 仍要运行」。',
     '',
-    '国内加速链接由第三方提供。下载后可以核对 SHA-256（PowerShell：`Get-FileHash 文件名`）：',
+    '国内加速链接由第三方提供，打不开时用 123 云盘（点「浏览器下载」不用登录）。下载后可以核对 SHA-256（PowerShell：`Get-FileHash 文件名`）：',
     '',
     ...setups.map((st) => `- \`${path.basename(st.path)}\`：\`${st.sha256}\``),
     '',
