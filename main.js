@@ -2392,8 +2392,24 @@ let desktopMenuAt = null; // 物理像素，「更多选项…」在这里重新
 let desktopMenuDip = null;
 let desktopMenuOwner = null; // 小组件借用这个菜单窗口时，选中结果发回给它（小组件窗口在最底层，菜单会被别的窗口挡住）
 
+// 显卡不可用（虚拟机、远程桌面、显卡驱动坏了，Chromium 退回软件渲染）：神奇效果 / 缩放效果是 WebGL 画的，
+// 软件渲染下要么画不出来、要么一卡一卡，还会拖慢最小化（等 350ms 超时才真的最小化）。这时改用 Windows 自己的最小化动画
+global.__mgNoGpu = false;
+function checkGpu() {
+  let st = {};
+  try { st = app.getGPUFeatureStatus() || {}; } catch { }
+  const ok = (k) => /^enabled/.test(String(st[k] || ''));
+  const noGpu = !(ok('gpu_compositing') && ok('webgl'));
+  if (noGpu === global.__mgNoGpu) return;
+  global.__mgNoGpu = noGpu;
+  diag.log('gpu-status', { noGpu, compositing: st.gpu_compositing, webgl: st.webgl });
+  try { syncDesktopMouse(); } catch { }
+  try { if (genie && genie.syncSystemAnimation) genie.syncSystemAnimation(); } catch { }
+}
+
 function syncDesktopMouse() {
-  const s = store && store.getState().settings;
+  const s0 = store && store.getState().settings;
+  const s = s0 && global.__mgNoGpu ? { ...s0, minimizeEffect: 'none' } : s0;
   // 标题栏「—」的神奇效果也靠这个钩子接管点击
   // 同一个进程还管「普通窗口不能拖进 / 跑到菜单栏下面」。最大化、全屏的窗口不管（菜单栏照样自动收起）
   const barDip = MENUBAR_H;
@@ -2673,6 +2689,8 @@ function desktopMenuItems() {
       ],
     },
     { sep: true },
+    // macOS 没有「刷新」，但 Windows 用户习惯右键刷新（文件改了图标没变、网盘同步完）：放在「更多选项」上面
+    { id: 'refresh', label: '刷新' },
     { id: 'native', label: '更多选项…' },
   );
   return items;
@@ -4856,10 +4874,85 @@ async function measureBarLuma() {
 
 // ---------- 壁纸：启动台用它做模糊背景，菜单栏按它顶部的明暗决定白字还是黑字（和 macOS 一样） ----------
 let wallpaperState = null; // { key, dataUrl, topLuma, luma }
+
+// ---------- 动态壁纸（Wallpaper Engine、Lively…）：Windows 设置里的壁纸文件还是以前那张，
+// 启动台、小组件库、调度中心的背景要跟着现在真正显示的壁纸走。它们的画面截不下来（DirectX 画的），
+// 所以在桌面露出来的时候（前台是桌面、主屏上没有窗口挡着）截一张屏幕：截的那一下 MacGlass 自己的窗口不进截图。
+// 换了壁纸（标识变了）就重新截；同一张壁纸 20 分钟有机会就更新一次（有的壁纸跟着时间变）。
+const liveWallFile = () => path.join(app.getPath('userData'), 'live-wallpaper.jpg');
+const liveWallMetaFile = () => path.join(app.getPath('userData'), 'live-wallpaper.json');
+let liveWallId = '';
+let liveSnapBusy = false;
+let liveSnapLastTry = 0;
+function liveWallMeta() {
+  try { return JSON.parse(fs.readFileSync(liveWallMetaFile(), 'utf8')); } catch { return null; }
+}
+async function snapLiveWallpaper() {
+  if (liveSnapBusy || !liveWallId || overlayActive) return false;
+  const now = Date.now();
+  if (now - liveSnapLastTry < 3000) return false;
+  liveSnapLastTry = now;
+  const si = lastSysInfoCache;
+  if (!si || !/^(Progman|WorkerW)$/.test(si.fgClass || '')) return false;
+  const d = screen.getPrimaryDisplay();
+  const sf = d.scaleFactor || 1;
+  const pb = { l: Math.round(d.bounds.x * sf), t: Math.round(d.bounds.y * sf), r: Math.round((d.bounds.x + d.bounds.width) * sf), b: Math.round((d.bounds.y + d.bounds.height) * sf) };
+  // 主屏上有没最小化的窗口挡着就不截（挡住一小块也不行，不然背景里会糊着一块窗口）
+  const wins = await win32.listWindows().catch(() => null);
+  if (!Array.isArray(wins)) return false;
+  const open = wins.filter((w) => w && !w.isMinimized && w.hwnd);
+  if (open.length) {
+    const rects = await win32.windowRects(open.map((w) => w.hwnd)).catch(() => null);
+    if (!Array.isArray(rects)) return false;
+    const hit = rects.some((r) => {
+      const q = (r && r.rect) || r || {};
+      const l = Number(q.left), t = Number(q.top), rr = Number(q.right), bb = Number(q.bottom);
+      if (![l, t, rr, bb].every(Number.isFinite) || rr - l < 8 || bb - t < 8) return false;
+      return l < pb.r && rr > pb.l && t < pb.b && bb > pb.t;
+    });
+    if (hit) return false;
+  }
+  liveSnapBusy = true;
+  const ours = BrowserWindow.getAllWindows().filter((w) => !w.isDestroyed() && w.isVisible());
+  let img = null;
+  try {
+    ours.forEach((w) => { try { w.setContentProtection(true); } catch { } });
+    await new Promise((r) => setTimeout(r, 180));
+    const W = Math.min(2560, Math.round(d.bounds.width * sf));
+    const H = Math.round(W * d.bounds.height / d.bounds.width);
+    const srcs = await desktopCapturer.getSources({ types: ['screen'], thumbnailSize: { width: W, height: H } });
+    const src = srcs.find((x) => String(x.display_id) === String(d.id)) || srcs[0];
+    img = src ? src.thumbnail : null;
+  } catch { img = null; } finally {
+    ours.forEach((w) => { try { if (!w.isDestroyed()) w.setContentProtection(false); } catch { } });
+    liveSnapBusy = false;
+  }
+  if (!img || img.isEmpty()) return false;
+  // 全黑 / 全白（截图被拦了）不用
+  const t = img.resize({ width: 32, quality: 'good' }).toBitmap();
+  let lo = 255, hi = 0;
+  for (let i = 0; i < t.length; i += 4) { const v = (t[i] + t[i + 1] + t[i + 2]) / 3; if (v < lo) lo = v; if (v > hi) hi = v; }
+  if (hi - lo < 6) return false;
+  try {
+    fs.writeFileSync(liveWallFile(), img.toJPEG(90));
+    fs.writeFileSync(liveWallMetaFile(), JSON.stringify({ id: liveWallId, at: Date.now() }));
+  } catch { return false; }
+  diag.log('live-wallpaper-snap', { id: liveWallId.slice(-80) });
+  refreshWallpaper(true);
+  return true;
+}
+
 async function refreshWallpaper(force = false) {
   try {
-    const info = await win32.getWallpaperInfo();
+    let info = await win32.getWallpaperInfo();
     if (!info || !(info.path || info.solid)) return;
+    liveWallId = info.live || '';
+    if (liveWallId) {
+      const m = liveWallMeta();
+      const have = m && m.id === liveWallId && fs.existsSync(liveWallFile());
+      if (!have || Date.now() - (m.at || 0) > 20 * 60 * 1000) snapLiveWallpaper();
+      if (have) info = { path: liveWallFile(), mtime: String(m.at || 0) };
+    }
     const key = info.solid ? `solid|${info.solid}` : `${info.path}|${info.mtime}`;
     if (!force && wallpaperState && wallpaperState.key === key) return;
     let img;
@@ -5239,7 +5332,10 @@ function startStallWatch() {
   app.on('child-process-gone', (_, d) => diag.log('child-gone', { type: d && d.type, reason: d && d.reason }));
 }
 
+app.on('child-process-gone', (_, d) => { if (d && d.type === 'GPU') setTimeout(checkGpu, 1500); });
+
 app.whenReady().then(async () => {
+  setTimeout(checkGpu, 4000);
   setTimeout(refreshShortcutIcons, 15000);
   startStallWatch();
   store = new LocalStore();

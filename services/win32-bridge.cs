@@ -672,6 +672,7 @@ namespace MacGlassBridge
                         {
                             string m = args.Length > 1 ? args[1].ToLowerInvariant() : "toggle";
                             int n;
+                            if (m == "dry") { Console.WriteLine(RevealDesktop.DryRun()); break; }
                             if (m == "on") n = RevealDesktop.On();
                             else if (m == "off") n = RevealDesktop.Off();
                             else n = RevealDesktop.IsOn() ? -RevealDesktop.Off() : RevealDesktop.On();
@@ -917,6 +918,36 @@ namespace MacGlassBridge
         }
 
         // Dock 缩略图：窗口看得见的部分、保持比例。最小化的窗口用最小化前那一刻的截图（神奇效果用的同一张），动画落地时不会跳图
+        static readonly Queue<IntPtr> thumbQ = new Queue<IntPtr>();
+        static readonly HashSet<long> thumbQueued = new HashSet<long>();
+        static readonly Dictionary<long, uint> thumbInput = new Dictionary<long, uint>();
+        static bool thumbWorker;
+        static void ThumbWork()
+        {
+            while (true)
+            {
+                IntPtr h;
+                lock (thumbQ)
+                {
+                    if (thumbQ.Count == 0) { thumbWorker = false; return; }
+                    h = thumbQ.Dequeue();
+                    thumbQueued.Remove(h.ToInt64());
+                }
+                try
+                {
+                    if (!IsWindow(h) || IsIconic(h) || IsHungAppWindow(h)) continue;
+                    string outFile = Path.Combine(ThumbCacheDir, "win-" + h.ToInt64().ToString() + ".jpg");
+                    string tmp = outFile + ".tmp";
+                    RECT vis;
+                    if (CaptureVisibleToFile(h, tmp, 240, out vis))
+                    {
+                        try { if (File.Exists(outFile)) File.Delete(outFile); File.Move(tmp, outFile); } catch { }
+                    }
+                }
+                catch { }
+            }
+        }
+
         static string CaptureWindowThumb(IntPtr hWnd, bool isMinimized)
         {
             try
@@ -940,10 +971,21 @@ namespace MacGlassBridge
                     if (newest != null) MakeThumbFromFile(newest, outFile, 240);
                     return File.Exists(outFile) ? outFile : "";
                 }
-                // 每个窗口最多 8 秒截一次，省 CPU
-                if (outTime != DateTime.MinValue && (DateTime.UtcNow - outTime).TotalSeconds < 8) return outFile;
-                RECT vis;
-                if (CaptureVisibleToFile(hWnd, outFile, 240, out vis)) return outFile;
+                // 每个窗口最多 15 秒截一次；截完以后没碰过键盘鼠标就 60 秒内不重截（画面多半没变）。
+                // 截图放到后台一个个截，列表直接用上次那张：PrintWindow 要等软件配合，窗口多、有软件忙的时候不拖慢整个列表（程序坞跟着慢）
+                double ageS = outTime == DateTime.MinValue ? 1e9 : (DateTime.UtcNow - outTime).TotalSeconds;
+                uint inputAt = SiLastInput();
+                long key = hWnd.ToInt64();
+                uint seenInput;
+                bool idle;
+                lock (thumbQ) idle = thumbInput.TryGetValue(key, out seenInput) && seenInput == inputAt;
+                if (ageS < 15 || (idle && ageS < 60)) return outFile;
+                lock (thumbQ)
+                {
+                    thumbInput[key] = inputAt;
+                    if (thumbQueued.Add(key)) thumbQ.Enqueue(hWnd);
+                    if (!thumbWorker) { thumbWorker = true; System.Threading.ThreadPool.QueueUserWorkItem(delegate { ThumbWork(); }); }
+                }
                 return File.Exists(outFile) ? outFile : "";
             }
             catch
@@ -1584,7 +1626,77 @@ namespace MacGlassBridge
             }
             long mtime = 0;
             try { if (File.Exists(p)) mtime = File.GetLastWriteTimeUtc(p).Ticks; } catch { }
-            Console.WriteLine(Json.Serialize(new Dictionary<string, object> { { "path", p ?? "" }, { "mtime", mtime.ToString() } }));
+            Console.WriteLine(Json.Serialize(new Dictionary<string, object> { { "path", p ?? "" }, { "mtime", mtime.ToString() }, { "live", LiveWallpaperId() } }));
+        }
+
+        // 动态壁纸（Wallpaper Engine、Lively…）：它们把自己的窗口塞到桌面层（Progman / WorkerW 下面），
+        // Windows 设置里的壁纸文件还是以前那张。认出来以后返回一个标识（程序 + 当前选的壁纸），没有就返回空。
+        [DllImport("user32.dll", EntryPoint = "FindWindowExW", CharSet = CharSet.Unicode)] static extern IntPtr LwFindEx(IntPtr parent, IntPtr after, string cls, string title);
+        [DllImport("user32.dll", EntryPoint = "GetWindow")] static extern IntPtr LwGetWindow(IntPtr h, uint cmd);
+        [DllImport("user32.dll", EntryPoint = "IsWindowVisible")] static extern bool LwVisible(IntPtr h);
+        [DllImport("user32.dll", EntryPoint = "GetWindowThreadProcessId")] static extern uint LwPid(IntPtr h, out uint pid);
+        [DllImport("user32.dll", EntryPoint = "GetWindowRect")] static extern bool LwRect(IntPtr h, out RECT r);
+        [DllImport("user32.dll", EntryPoint = "GetShellWindow")] static extern IntPtr LwShell();
+
+        static string LiveWallpaperId()
+        {
+            try
+            {
+                IntPtr shell = LwShell();
+                uint shellPid = 0;
+                if (shell != IntPtr.Zero) LwPid(shell, out shellPid);
+                var parents = new List<IntPtr>();
+                if (shell != IntPtr.Zero) parents.Add(shell);
+                IntPtr w = IntPtr.Zero;
+                while ((w = LwFindEx(IntPtr.Zero, w, "WorkerW", null)) != IntPtr.Zero) parents.Add(w);
+                // Windows 11 24H2 起：Progman 下面还套一层 WorkerW，动态壁纸窗口在那里面
+                if (shell != IntPtr.Zero)
+                {
+                    IntPtr ww = IntPtr.Zero;
+                    while ((ww = LwFindEx(shell, ww, "WorkerW", null)) != IntPtr.Zero) parents.Add(ww);
+                }
+                for (int pi = 0; pi < parents.Count; pi++)
+                {
+                    IntPtr par = parents[pi];
+                    IntPtr c = LwGetWindow(par, 5 /* GW_CHILD */);
+                    int guard = 0;
+                    while (c != IntPtr.Zero && guard++ < 200)
+                    {
+                        uint pid;
+                        LwPid(c, out pid);
+                        RECT r;
+                        if (pid != 0 && pid != shellPid && LwVisible(c) && LwRect(c, out r) && r.Right - r.Left >= 400 && r.Bottom - r.Top >= 300)
+                        {
+                            string exe = GetProcInfo(pid).Path ?? "";
+                            return exe + "|" + WallpaperEngineSelection(exe);
+                        }
+                        c = LwGetWindow(c, 2 /* GW_HWNDNEXT */);
+                    }
+                }
+            }
+            catch { }
+            return "";
+        }
+
+        // Wallpaper Engine：config.json 里记着每块屏选的是哪张壁纸（换壁纸时这串会变）
+        static string WallpaperEngineSelection(string exe)
+        {
+            try
+            {
+                if (exe.Length == 0) return "";
+                string cfg = Path.Combine(Path.GetDirectoryName(exe), "config.json");
+                if (!File.Exists(cfg)) return "";
+                string txt;
+                using (var fs = new FileStream(cfg, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (var sr = new StreamReader(fs)) txt = sr.ReadToEnd();
+                int i = txt.IndexOf("\"selectedwallpapers\"", StringComparison.Ordinal);
+                if (i < 0) return "";
+                var sb = new StringBuilder();
+                foreach (System.Text.RegularExpressions.Match m in System.Text.RegularExpressions.Regex.Matches(txt.Substring(i, Math.Min(4000, txt.Length - i)), "\"file\"\\s*:\\s*\"([^\"]+)\""))
+                    sb.Append(m.Groups[1].Value).Append(';');
+                return sb.ToString();
+            }
+            catch { return ""; }
         }
 
         [DllImport("powrprof.dll", SetLastError = true)]
@@ -1922,7 +2034,7 @@ namespace MacGlassBridge
 
                 int exStyle = GetWindowLong(hWnd, GWL_EXSTYLE);
                 if ((exStyle & WS_EX_TOOLWINDOW) != 0) return true;
-                if (GetWindow(hWnd, GW_OWNER) != IntPtr.Zero && (exStyle & WS_EX_APPWINDOW) == 0) return true;
+                if (GetWindow(hWnd, GW_OWNER) != IntPtr.Zero && (exStyle & WS_EX_APPWINDOW) == 0 && !OwnedButMain(hWnd)) return true;
 
                 int cloaked = 0;
                 DwmGetWindowAttribute(hWnd, DWMWA_CLOAKED, out cloaked, Marshal.SizeOf(typeof(int)));
@@ -2353,6 +2465,16 @@ namespace MacGlassBridge
             Console.WriteLine(Json.Serialize(results));
         }
 
+        // 有「主人」窗口、但主人是隐藏的（新版抖音的主窗口挂在 douyin_widget 的隐藏窗口下面；Delphi 程序的主窗口挂在隐藏的 TApplication 下）：
+        // 这其实就是应用的主窗口（Alt+Tab 里也有它），不是对话框。要求带最小化 / 最大化按钮，免得把隐藏主人下面的小弹窗也算进来。
+        static bool OwnedButMain(IntPtr h)
+        {
+            IntPtr o = GetWindow(h, GW_OWNER);
+            if (o == IntPtr.Zero || IsWindowVisible(o)) return false;
+            int st = GetWindowLong(h, -16 /* GWL_STYLE */);
+            return (st & 0x00030000 /* WS_MINIMIZEBOX | WS_MAXIMIZEBOX */) != 0;
+        }
+
         static IntPtr FindBestMainWindowForPid(int targetPid)
         {
             if (targetPid <= 0) return IntPtr.Zero;
@@ -2373,7 +2495,7 @@ namespace MacGlassBridge
                     cls.IndexOf("Shadow", StringComparison.OrdinalIgnoreCase) >= 0)
                     return true;
 
-                if (GetWindow(hWnd, GW_OWNER) != IntPtr.Zero) return true;
+                if (GetWindow(hWnd, GW_OWNER) != IntPtr.Zero && !OwnedButMain(hWnd)) return true;
 
                 RECT r;
                 long area = 0;
@@ -2725,7 +2847,7 @@ namespace MacGlassBridge
                 y = wy + (wh - h) / 2;
             }
 
-            SetWindowPos(hWnd, IntPtr.Zero, x, y, w, h, SWP_NOZORDER);
+            SetWindowPos(hWnd, IntPtr.Zero, x, y, w, h, SWP_NOZORDER | 0x4000 /* ASYNC：软件卡住也不等它 */);
             SetForegroundWindow(hWnd);
         }
 
@@ -3008,7 +3130,7 @@ namespace MacGlassBridge
                 int w = r.Right - r.Left;
                 int h = r.Bottom - r.Top;
                 int maxH = Math.Max(200, bounds.Bottom - workTop);
-                SetWindowPos(hWnd, IntPtr.Zero, r.Left, workTop, w, Math.Min(h, maxH), SWP_NOZORDER | SWP_NOACTIVATE);
+                SetWindowPos(hWnd, IntPtr.Zero, r.Left, workTop, w, Math.Min(h, maxH), SWP_NOZORDER | SWP_NOACTIVATE | 0x4000 /* ASYNC */);
             }
         }
 
@@ -3192,7 +3314,7 @@ namespace MacGlassBridge
                             {
                                 int w = r.Right - r.Left;
                                 int h = r.Bottom - r.Top;
-                                SetWindowPos(hwnd, IntPtr.Zero, r.Left, b.Top + _topPx, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+                                SetWindowPos(hwnd, IntPtr.Zero, r.Left, b.Top + _topPx, w, h, SWP_NOZORDER | SWP_NOACTIVATE | 0x4000 /* ASYNC */);
                             }
                         }
                     }
@@ -3379,6 +3501,42 @@ namespace MacGlassBridge
             netHasBt = hasBt; netBtOn = btOn;
         }
 
+        [StructLayout(LayoutKind.Sequential)] struct SiLii { public uint cbSize; public uint dwTime; }
+        [DllImport("user32.dll", EntryPoint = "GetLastInputInfo")] static extern bool SiGetLastInputInfo(ref SiLii p);
+        static long siSnapHwnd;
+        static long siRecycle = -1;
+        static DateTime siRecycleAt = DateTime.MinValue;
+        static uint siSnapInput;
+        static uint SiLastInput()
+        {
+            var l = new SiLii(); l.cbSize = 8;
+            return SiGetLastInputInfo(ref l) ? l.dwTime : 0;
+        }
+
+        static int siSnapBusy;
+        static volatile int siSnapW, siSnapH;
+        static long siSnapSizeHwnd;
+        static void SiSnapAsync(IntPtr h, string path)
+        {
+            if (System.Threading.Interlocked.CompareExchange(ref siSnapBusy, 1, 0) != 0) return;
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    // 先截到临时文件再换上去：主进程不会读到写了一半的图
+                    string tmp = path + ".tmp";
+                    RECT r;
+                    if (CaptureVisibleToFile(h, tmp, 1920, out r))
+                    {
+                        try { if (File.Exists(path)) File.Delete(path); File.Move(tmp, path); } catch { }
+                        siSnapW = r.Right - r.Left; siSnapH = r.Bottom - r.Top; siSnapSizeHwnd = h.ToInt64();
+                    }
+                }
+                catch { }
+                finally { System.Threading.Interlocked.Exchange(ref siSnapBusy, 0); }
+            });
+        }
+
         static void GetSystemInfo(int excludePid)
         {
             var power = SystemInformation.PowerStatus;
@@ -3390,7 +3548,9 @@ namespace MacGlassBridge
             var mem = new MEMORYSTATUSEX();
             GlobalMemoryStatusEx(mem);
 
-            long recycleItems = RecycleBinCount();
+            // 回收站要把每个盘的回收站都翻一遍（盘多、有移动硬盘 / 网络盘的电脑上很慢），只用来决定废纸篓空 / 满：3 秒查一次
+            if ((DateTime.UtcNow - siRecycleAt).TotalSeconds >= 3 || siRecycle < 0) { siRecycle = RecycleBinCount(); siRecycleAt = DateTime.UtcNow; }
+            long recycleItems = siRecycle;
 
             try { RefreshNetState(); } catch { }
             string fgApp = "访达";
@@ -3465,10 +3625,21 @@ namespace MacGlassBridge
                             if ((!isFullscreen || IsZoomed(fg)) && !IsIconic(fg))
                             {
                                 string snap = Path.Combine(ThumbCacheDir, "genie-fg-" + fg.ToInt64().ToString() + ".jpg");
-                                // 前台窗口最多 2.5 秒截一次：点标题栏右上角时鼠标钩子还会马上补截一张最新的
-                                bool fresh = File.Exists(snap) && (DateTime.UtcNow - File.GetLastWriteTimeUtc(snap)).TotalMilliseconds < 2500;
-                                RECT snapRect;
-                                if (fresh || CaptureVisibleToFile(fg, snap, 1920, out snapRect)) fgSnap = snap;
+                                // 前台窗口最多 5 秒截一次：点标题栏右上角时鼠标钩子还会马上补截一张最新的
+                                double age = File.Exists(snap) ? (DateTime.UtcNow - File.GetLastWriteTimeUtc(snap)).TotalMilliseconds : 1e9;
+                                // 上次截完以后没碰过键盘鼠标：画面多半没变，15 秒内不重截（每 2.5 秒截一张整窗 + 压 JPEG，配置低的电脑、4K 屏上一直占着 CPU）
+                                uint inputAt = SiLastInput();
+                                long fgKey = fg.ToInt64();
+                                bool idleSame = fgKey == siSnapHwnd && inputAt == siSnapInput && age < 15000;
+                                // 截完以后窗口改过大小：那张图对不上了（神奇效果会拉伸），不用它，马上重截
+                                RECT nowVis, nowWin;
+                                bool sizeOk = GetVisibleRect(fg, out nowVis, out nowWin) && siSnapSizeHwnd == fgKey
+                                    && Math.Abs((nowVis.Right - nowVis.Left) - siSnapW) <= 4 && Math.Abs((nowVis.Bottom - nowVis.Top) - siSnapH) <= 4;
+                                bool fresh = sizeOk && (age < 5000 || idleSame); // 5 秒一张就够：按「—」时钩子会马上补截最新的，这张只是兜底
+                                // 截图放到后台线程：PrintWindow 要等那个软件配合画一帧，软件一忙 / 卡住，这次查询就被拖住，
+                                // 菜单栏、程序坞跟着顿（和是哪个软件无关）。这里只用已经截好的那张（20 秒内、大小对得上的）
+                                if (!fresh && !IsHungAppWindow(fg)) { siSnapHwnd = fgKey; siSnapInput = inputAt; SiSnapAsync(fg, snap); }
+                                if (age < 20000 && sizeOk) fgSnap = snap;
                             }
                         }
                     }

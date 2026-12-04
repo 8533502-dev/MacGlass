@@ -20,8 +20,12 @@ const DEFAULT_MANIFEST_URL = `${GH_LATEST}manifest.json`;
 const UPDATE_PUBLIC_KEY = 'MCowBQYDK2VwAyEAG7oVGvrWM2c9hj4olVyfX5xgJbdll130Ae0HPSYrBqQ=';
 const JSD = [`https://gcore.jsdelivr.net/gh/${REPO}@updates/`, `https://testingcf.jsdelivr.net/gh/${REPO}@updates/`];
 const GH_PROXIES = ['https://ghfast.top/', 'https://gh-proxy.com/'];
+// 开发者自己的国内服务器（正式版发布时同步一份过去）：国内不开代理也能稳定更新。
+// 换服务器时改这里；旧版本的软件照样能从 GitHub / 镜像拿到带新地址的版本
+const CN_MIRROR = 'http://8.136.240.91/macglass/stable/';
 const MANIFEST_SOURCES = [
   { name: 'GitHub', url: DEFAULT_MANIFEST_URL, trusted: true },
+  { name: '国内服务器', url: `${CN_MIRROR}manifest.json` },
   ...JSD.map((b, i) => ({ name: `jsDelivr${i + 1}`, url: `${b}manifest.json` })),
   ...GH_PROXIES.map((p) => ({ name: new URL(p).host, url: p + DEFAULT_MANIFEST_URL })),
 ];
@@ -42,7 +46,7 @@ function verifyManifestSignature(m) {
 function downloadCandidates(m, primaryUrl) {
   const name = `macglass-${m.version}.zip`;
   const gh = `https://github.com/${REPO}/releases/download/v${m.version}/${name}`;
-  const list = [primaryUrl, gh, GH_PROXIES[0] + gh, ...JSD.map((b) => b + name), ...GH_PROXIES.slice(1).map((p) => p + gh)];
+  const list = [primaryUrl, CN_MIRROR + name, gh, ...GH_PROXIES.map((p) => p + gh), ...JSD.map((b) => b + name)];
   return [...new Set(list.filter(Boolean))];
 }
 

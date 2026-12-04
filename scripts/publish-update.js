@@ -328,4 +328,4 @@ function signManifest(manifest, { optional = false } = {}) {
   return signature;
 }
 
-module.exports = { makeZip, collect, PACK, ROOT, signManifest };
+module.exports = { makeZip, collect, PACK, ROOT, signManifest, loadCreds, request, TEST_HOST };

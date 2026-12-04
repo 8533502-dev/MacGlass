@@ -21,7 +21,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { execFileSync } = require('child_process');
-const { makeZip, collect, PACK, ROOT, signManifest } = require('./publish-update');
+const { makeZip, collect, PACK, ROOT, signManifest, loadCreds, request, TEST_HOST } = require('./publish-update');
 
 const REPO = process.env.MACGLASS_GITHUB_REPO || '8533502-dev/MacGlass';
 // 123 云盘分享文件夹（每次发版要把新安装包传进这个文件夹，链接不变）
@@ -181,6 +181,9 @@ async function main() {
   }
   console.log('镜像：updates 分支已更新，jsDelivr 已刷新');
 
+  // 6. 国内服务器的正式版目录 stable/（软件里排在镜像前面；国内不开代理也能更新）。先传 zip 再传清单
+  await syncCnMirror(path.join(OUT, zipName), path.join(OUT, 'manifest.json'));
+
   console.log(`\n已发布：https://github.com/${REPO}/releases/tag/${tag}`);
   console.log(`下载地址：https://github.com/${REPO}/releases/latest/download/MacGlass-Setup.exe`);
   console.log(`国内加速：https://ghfast.top/https://github.com/${REPO}/releases/latest/download/MacGlass-Setup.exe`);
@@ -196,4 +199,21 @@ async function main() {
   }
 }
 
-main().catch((e) => die((e && (e.stderr || e.message)) || String(e)));
+async function syncCnMirror(zipPath, manifestPath) {
+  const creds = loadCreds();
+  if (!TEST_HOST || !creds) { console.log('（没配服务器账号，国内服务器没同步：npm run release:github -- --cn-only 可以补传）'); return; }
+  const files = [[path.basename(zipPath), fs.readFileSync(zipPath)], ['manifest.json', fs.readFileSync(manifestPath)]];
+  for (const [name, body] of files) {
+    const r = await request('PUT', `http://${TEST_HOST}/macglass-pub/stable/${name}`, { body, auth: creds });
+    if (r.status !== 201 && r.status !== 204) { console.log(`国内服务器上传 ${name} 失败：HTTP ${r.status}`); return; }
+  }
+  const back = await request('GET', `http://${TEST_HOST}/macglass/stable/${path.basename(zipPath)}`);
+  const ok = back.status === 200 && crypto.createHash('sha256').update(back.body).digest('hex') === JSON.parse(files[1][1].toString('utf8')).sha256;
+  console.log(ok ? '国内服务器：stable/ 已同步' : '国内服务器：回读校验不一致，请重试');
+}
+
+// 只把 dist-github 里现成的正式版补传到国内服务器（不重新打包、不发 GitHub）
+if (process.argv.includes('--cn-only')) {
+  const m = JSON.parse(fs.readFileSync(path.join(OUT, 'manifest.json'), 'utf8'));
+  syncCnMirror(path.join(OUT, `macglass-${m.version}.zip`), path.join(OUT, 'manifest.json')).then(() => process.exit(0), (e) => die(e.message));
+} else main().catch((e) => die((e && (e.stderr || e.message)) || String(e)));

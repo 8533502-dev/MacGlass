@@ -991,6 +991,22 @@ function computeModel() {
     if (!groupedRecent.has(p)) groupedRecent.set(p, []);
     groupedRecent.get(p).push(w);
   }
+  // 应用自带的辅助程序（装在应用目录的子文件夹里，比如抖音的 tray\douyin_widget.exe）开了窗口：
+  // 算到主应用名下，不在程序坞上多出一个同名图标（点它启动的是辅助程序，一闪就退）
+  const pinnedDirs = pinned.map((a) => appDirOf(a.path)).filter(Boolean);
+  const runDirs = new Map();
+  for (const [p, ws] of groupedRecent) { const d = appDirOf((ws.find((w) => isPathLike(w.exePath)) || {}).exePath); if (d) runDirs.set(p, d); }
+  for (const [p, ws] of [...groupedRecent]) {
+    const d = runDirs.get(p);
+    if (!d) continue;
+    if (pinnedDirs.some((pd) => pd !== d && d.startsWith(pd))) { groupedRecent.delete(p); continue; }
+    for (const [q, dq] of runDirs) {
+      if (q === p || dq === d || !d.startsWith(dq) || !groupedRecent.has(q)) continue;
+      groupedRecent.get(q).push(...ws);
+      groupedRecent.delete(p);
+      break;
+    }
+  }
   // 顺序按第一次出现的先后固定（和 macOS 一样），不跟着窗口前后层次变——不然每切一次应用 Dock 就重排、重画
   for (const k of groupedRecent.keys()) if (!recentOrder.has(k)) recentOrder.set(k, recentSeq++);
   const recentGroups = Array.from(groupedRecent.entries())
@@ -1346,6 +1362,13 @@ function isFgWin(w) {
 // 窗口全都最小化了就还原最近最小化的那个
 function dockClickApp(wins, mainWin, anchorX) {
   hideWinPopover();
+  // 图标还在（鼠标停在 Dock 上没重排）但窗口全没了：应用已经退出，重新打开它
+  const alive = new Set(openWindows.map((w) => String(w.hwnd)));
+  if (wins.length && !wins.some((w) => alive.has(String(w.hwnd)))) {
+    const exe = (wins.find((w) => isPathLike(w.exePath)) || {}).exePath;
+    if (exe) window.macShell.launchTarget(exe);
+    return;
+  }
   const visible = wins.filter((w) => !w.isMinimized);
   if (visible.length) {
     if (visible.some(isFgWin)) return;
@@ -1362,6 +1385,20 @@ const RECENT_QUIT_KEY = 'mg.dock.recentQuit';
 let recentQuit = [];
 try { recentQuit = (JSON.parse(localStorage.getItem(RECENT_QUIT_KEY) || '[]') || []).filter((e) => e && e.proc && e.exe).slice(0, 3); } catch { recentQuit = []; }
 const recentInfo = new Map(); // 正在运行、没固定的应用：proc → { proc, name, exe, iconPath }
+// 应用的安装目录（exe 所在文件夹，小写、带结尾的 \）。系统目录、Program Files 根这种公共目录不算（不然系统里的程序全被认成一家）
+function appDirOf(p) {
+  const s = String(p || '').replace(/\//g, '\\');
+  const i = s.lastIndexOf('\\');
+  if (i <= 0) return '';
+  const d = s.slice(0, i + 1).toLowerCase();
+  const parts = d.split('\\').filter(Boolean);
+  if (parts.length < 3) return '';
+  if (/^[a-z]:\\windows\\/.test(d)) return '';
+  if (/^[a-z]:\\program files( \(x86\))?\\(common files\\|windowsapps\\)?$/.test(d)) return '';
+  return d;
+}
+// 一看就是辅助程序的进程名（xxx_widget、xxx_tray、xxx-helper、updater…）
+const HELPER_PROC_RE = /[_\-.](widget|helper|tray|update|updater|crashpad|crashreport|crash|service|svc|daemon|agent|launcher|host|renderer|gpu|utility)$/i;
 let quitCheckTimer = 0;
 function scheduleQuitCheck() {
   if (quitCheckTimer) return;
@@ -1481,7 +1518,7 @@ function renderDock(force = false) {
     if (!info.goneAt) info.goneAt = nowMs;
     if (nowMs - info.goneAt < 4000) { scheduleQuitCheck(); continue; }
     recentInfo.delete(proc);
-    if (pinnedProcs.has(proc) || trayProcs.has(proc) || !info.exe) continue;
+    if (pinnedProcs.has(proc) || trayProcs.has(proc) || !info.exe || HELPER_PROC_RE.test(proc)) continue;
     recentQuit = [info, ...recentQuit.filter((e) => e.proc !== proc)].slice(0, 3);
     rqChanged = true;
   }
@@ -1493,7 +1530,18 @@ function renderDock(force = false) {
   const rqBefore = recentQuit.length;
   recentQuit = recentQuit.filter((e) => !runningProcs.has(e.proc) && !pinnedProcs.has(e.proc));
   if (rqChanged || recentQuit.length !== rqBefore) saveRecentQuit();
-  const rqShown = recentQuit.filter((e) => !trayProcs.has(e.proc)).slice(0, 3);
+  // 辅助程序、装在别的应用（运行中 / 固定的）目录里的程序不显示；同名的只留一个
+  const knownDirs = [...model.recentGroups.map((g) => appDirOf((g.find((w) => isPathLike(w.exePath)) || {}).exePath)), ...((appState && appState.pinnedApps) || []).map((a) => appDirOf(a.path))].filter(Boolean);
+  const seenNames = new Set(model.recentGroups.map((g) => String(g[0].appName || g[0].processName || '').toLowerCase()));
+  const rqShown = recentQuit.filter((e) => {
+    if (trayProcs.has(e.proc) || HELPER_PROC_RE.test(e.proc)) return false;
+    const d = appDirOf(e.exe);
+    if (d && knownDirs.some((k) => k !== d && d.startsWith(k))) return false;
+    const n = String(e.name || '').toLowerCase();
+    if (n && seenNames.has(n)) return false;
+    seenNames.add(n);
+    return true;
+  }).slice(0, 3);
   divRecent.style.display = model.recentGroups.length + rqShown.length > 0 ? 'block' : 'none';
   divRecent.classList.remove('dock-enter', 'dock-leave');
   if (animOk && !hadRecent && model.recentGroups.length + rqShown.length > 0) divRecent.classList.add('dock-enter');
@@ -1655,6 +1703,12 @@ function renderDock(force = false) {
     el.addEventListener('click', (ev) => {
       ev.stopPropagation();
       hideContextMenu();
+      // 窗口已经没了（应用退出了，鼠标还停在 Dock 上所以缩略图没来得及撤）：重新打开这个应用，不去还原一个不存在的窗口（以前一闪就没）
+      if (!openWindows.some((x) => String(x.hwnd) === key)) {
+        if (isPathLike(w.exePath)) window.macShell.launchTarget(w.exePath);
+        el.classList.add('min-gone');
+        return;
+      }
       window.macShell.focusWindow(w.hwnd);
     });
     onRightPress(el, () => {
@@ -2073,6 +2127,9 @@ async function init() {
     const minimized = new Set(openWindows.filter((w) => w.isMinimized).map((w) => String(w.hwnd)));
     for (const k of [...genieLeaving.keys()]) if (!minimized.has(k)) genieLeaving.delete(k);
     for (const k of [...minimizedSince.keys()]) if (!minimized.has(k)) minimizedSince.delete(k);
+    // 鼠标停在 Dock 上时不重排，应用退出后它的缩略图会先留着：先淡掉，鼠标离开再撤
+    const alive = new Set(openWindows.map((w) => String(w.hwnd)));
+    zoneRight.querySelectorAll('.dock-min-item[data-hwnd]').forEach((el) => el.classList.toggle('min-gone', !alive.has(el.dataset.hwnd)));
     renderDock(genieRevealPending.size > 0 || genieIncoming.size > 0);
   });
   window.macShell.onGenieDock(onGenieDock);

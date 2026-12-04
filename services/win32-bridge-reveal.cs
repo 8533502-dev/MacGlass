@@ -91,28 +91,53 @@ namespace MacGlassBridge
 
             const uint SWP_NOSIZE = 0x1, SWP_NOZORDER = 0x4, SWP_NOACTIVATE = 0x10, SWP_ASYNC = 0x4000, SWP_NOOWNERZORDER = 0x200;
 
-            class Item { public IntPtr H; public int X, Y, ToX, ToY; public int UX, UY, UToX, UToY; public bool Zoomed; public R Normal; public int W, Hh; public int LastX, LastY; public bool Sent; public int UW, UH; }
+            class Item { public IntPtr H; public int X, Y, ToX, ToY; public int UX, UY, UToX, UToY; public bool Zoomed; public R Normal; public int W, Hh; public int LastX, LastY; public bool Sent; public int UW, UH; public bool Mined; }
 
             static string StateFile() { return Path.Combine(Path.GetTempPath(), "macglass-reveal.txt"); }
 
             public static bool IsOn() { return File.Exists(StateFile()); }
 
-            static bool Eligible(IntPtr h, HashSet<uint> skipPids)
+            [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr h, uint flags);
+            [DllImport("user32.dll")] static extern bool ShowWindowAsync(IntPtr h, int cmd);
+
+            static string Line(Item it)
             {
-                if (!IsWindowVisible(h) || IsIconic(h)) return false;
-                if (GetWindow(h, 4 /* GW_OWNER */) != IntPtr.Zero) return false;
+                return it.H.ToInt64() + " " + it.X + " " + it.Y + " " + it.ToX + " " + it.ToY + (it.Zoomed ? " 1 " + it.Normal.L + " " + it.Normal.T + " " + it.Normal.Rt + " " + it.Normal.B : "") + " s " + it.W + " " + it.Hh + (it.Mined ? " m" : "");
+            }
+
+            // 0 不动；1 应用窗口（自己往外推）；2 跟着主人走的对话框（另存为、设置…：主人推到哪它平移到哪，不留在屏幕中间）
+            // 以前只认带系统标题栏（WS_CAPTION）的窗口：抖音、Clash Verge、网易云这类自己画标题栏的应用推不动，留在原地
+            static int Kind(IntPtr h, HashSet<uint> skipPids)
+            {
+                if (!IsWindowVisible(h) || IsIconic(h)) return 0;
                 int ex = GetWindowLongW(h, -20), st = GetWindowLongW(h, -16);
-                if ((ex & 0x80 /* WS_EX_TOOLWINDOW */) != 0 && (ex & 0x40000 /* WS_EX_APPWINDOW */) == 0) return false;
-                if ((st & 0x00C00000 /* WS_CAPTION */) == 0 && (ex & 0x40000) == 0) return false;
+                bool appWin = (ex & 0x40000 /* WS_EX_APPWINDOW */) != 0;
+                if ((ex & 0x80 /* WS_EX_TOOLWINDOW */) != 0 && !appWin) return 0;
+                // 点不到的浮层（鼠标穿透的歌词、监控浮窗）、不抢焦点的浮窗不算
+                if ((ex & 0x20 /* WS_EX_TRANSPARENT */) != 0 && (ex & 0x80000 /* WS_EX_LAYERED */) != 0) return 0;
+                if ((ex & 0x08000000 /* WS_EX_NOACTIVATE */) != 0 && !appWin) return 0;
                 int cloaked;
-                if (DwmGetWindowAttribute(h, 14 /* DWMWA_CLOAKED */, out cloaked, 4) == 0 && cloaked != 0) return false;
+                if (DwmGetWindowAttribute(h, 14 /* DWMWA_CLOAKED */, out cloaked, 4) == 0 && cloaked != 0) return 0;
                 uint pid; GetWindowThreadProcessId(h, out pid);
-                if (skipPids.Contains(pid)) return false;
+                if (skipPids.Contains(pid)) return 0;
                 var sb = new StringBuilder(64); GetClassNameW(h, sb, 64);
                 string c = sb.ToString();
-                if (c == "Progman" || c == "WorkerW" || c == "Shell_TrayWnd" || c == "Shell_SecondaryTrayWnd") return false;
-                R r; if (!GetWindowRect(h, out r)) return false;
-                return r.Rt - r.L > 40 && r.B - r.T > 40;
+                if (c == "Progman" || c == "WorkerW" || c == "Shell_TrayWnd" || c == "Shell_SecondaryTrayWnd" || c == "#32768") return 0;
+                R r; if (!GetWindowRect(h, out r)) return 0;
+                if (r.Rt - r.L <= 40 || r.B - r.T <= 40) return 0;
+                bool caption = (st & 0x00C00000) == 0x00C00000;
+                bool appish = caption || appWin || (st & 0x00030000 /* 最小化 / 最大化按钮 */) != 0 || (st & 0x00040000 /* WS_THICKFRAME */) != 0;
+                IntPtr owner = GetWindow(h, 4 /* GW_OWNER */);
+                if (owner != IntPtr.Zero && IsWindowVisible(owner) && !appWin) return 2;
+                // 主人是隐藏窗口（新版抖音、Delphi 程序）：其实就是应用主窗口
+                if (!appish) return 0;
+                // 没标题栏、铺满整块屏的（视频全屏、无边框全屏游戏）不动
+                if (!caption)
+                {
+                    var mi = new MI(); mi.cbSize = Marshal.SizeOf(typeof(MI));
+                    if (GetMonitorInfoW(MonitorFromWindow(h, 2), ref mi) && r.L <= mi.rcMonitor.L && r.T <= mi.rcMonitor.T && r.Rt >= mi.rcMonitor.Rt && r.B >= mi.rcMonitor.B) return 0;
+                }
+                return 1;
             }
 
             // MacGlass 自己的进程（菜单栏、程序坞……）不动
@@ -169,17 +194,30 @@ namespace MacGlassBridge
                 return false;
             }
 
+            // 只算不挪（排查用）：哪些窗口会被推开、推到哪
+            static bool dry;
+            static List<string> dryOut;
+            public static string DryRun()
+            {
+                dry = true; dryOut = new List<string>();
+                try { On(); } finally { dry = false; }
+                return string.Join("\n", dryOut.ToArray());
+            }
+
             public static int On()
             {
-                if (IsOn()) return 0;
+                if (IsOn() && !dry) return 0;
                 var skip = OwnPids();
                 var mons = AllMonitors();
                 var items = new List<Item>();
                 // 每块屏上已经往左 / 往右推了几个：正好在中间的窗口（最大化、居中的）左右轮流分开，不会全挤到一边
                 var balance = new Dictionary<string, int[]>();
+                var followers = new List<IntPtr>();
                 EnumWindows(delegate (IntPtr h, IntPtr l)
                 {
-                    if (!Eligible(h, skip)) return true;
+                    int kind = Kind(h, skip);
+                    if (kind == 2) { followers.Add(h); return true; }
+                    if (kind != 1) return true;
                     R r; GetWindowRect(h, out r);
                     var mi = new MI(); mi.cbSize = Marshal.SizeOf(typeof(MI));
                     if (!GetMonitorInfoW(MonitorFromWindow(h, 2 /* NEAREST */), ref mi)) return true;
@@ -234,11 +272,60 @@ namespace MacGlassBridge
                     items.Add(item);
                     return true;
                 }, IntPtr.Zero);
+                // 对话框跟着主人平移（主人没推开的，对话框也不动）
+                var byH = new Dictionary<long, Item>();
+                foreach (var it in items) byH[it.H.ToInt64()] = it;
+                foreach (IntPtr f in followers)
+                {
+                    Item main = null;
+                    IntPtr o = GetWindow(f, 4);
+                    for (int i = 0; i < 8 && o != IntPtr.Zero && main == null; i++)
+                    {
+                        byH.TryGetValue(o.ToInt64(), out main);
+                        o = GetWindow(o, 4);
+                    }
+                    if (main == null) byH.TryGetValue(GetAncestor(f, 3 /* GA_ROOTOWNER */).ToInt64(), out main);
+                    if (main == null) continue;
+                    R fr; if (!GetWindowRect(f, out fr)) continue;
+                    var fi = new Item { H = f, X = fr.L, Y = fr.T, ToX = fr.L + (main.ToX - main.X), ToY = fr.T + (main.ToY - main.Y), W = fr.Rt - fr.L, Hh = fr.B - fr.T };
+                    items.Add(fi);
+                    byH[f.ToInt64()] = fi;
+                }
+                if (dry)
+                {
+                    foreach (var it in items)
+                    {
+                        uint dp; GetWindowThreadProcessId(it.H, out dp);
+                        string pn = ""; try { pn = Process.GetProcessById((int)dp).ProcessName; } catch { }
+                        dryOut.Add("D " + pn + " " + it.H.ToInt64() + " kind=" + (followers.Contains(it.H) ? 2 : 1) + " " + it.X + "," + it.Y + " -> " + it.ToX + "," + it.ToY + " size " + it.W + "x" + it.Hh);
+                    }
+                    return items.Count;
+                }
                 if (items.Count == 0) return 0;
                 var lines = new List<string>();
-                foreach (var it in items) lines.Add(it.H.ToInt64() + " " + it.X + " " + it.Y + " " + it.ToX + " " + it.ToY + (it.Zoomed ? " 1 " + it.Normal.L + " " + it.Normal.T + " " + it.Normal.Rt + " " + it.Normal.B : "") + " s " + it.W + " " + it.Hh);
+                foreach (var it in items) lines.Add(Line(it));
                 try { File.WriteAllLines(StateFile(), lines.ToArray()); } catch { return 0; }
                 Animate(items, true);
+                // 有的软件不让挪出屏幕（ToDesk 这类，自己把窗口拽回来）：推不走的改成最小化，再点桌面时原样还原，
+                // 不然它一直挡在屏幕中间，桌面露不出来
+                Thread.Sleep(150);
+                bool anyMin = false;
+                foreach (var it in items)
+                {
+                    if (!IsWindow(it.H) || IsIconic(it.H) || IsHungAppWindow(it.H)) continue;
+                    R r; if (!GetWindowRect(it.H, out r)) continue;
+                    int need = Math.Abs(it.ToX - it.X) + Math.Abs(it.ToY - it.Y);
+                    int got = Math.Abs(r.L - it.X) + Math.Abs(r.T - it.Y);
+                    if (need < 40 || got * 2 >= need) continue;
+                    it.Mined = true; anyMin = true;
+                    ShowWindowAsync(it.H, 7 /* SW_SHOWMINNOACTIVE */);
+                }
+                if (anyMin)
+                {
+                    lines.Clear();
+                    foreach (var it in items) lines.Add(Line(it));
+                    try { File.WriteAllLines(StateFile(), lines.ToArray()); } catch { }
+                }
                 return items.Count;
             }
 
@@ -252,6 +339,9 @@ namespace MacGlassBridge
                     foreach (var line in File.ReadAllLines(f))
                     {
                         var p = line.Trim().Split(' ');
+                        // 最后的「m」：推不走、改成最小化的窗口
+                        bool mined = p.Length > 0 && p[p.Length - 1] == "m";
+                        if (mined) Array.Resize(ref p, p.Length - 1);
                         // 尾巴「s 宽 高」：推开前的窗口大小
                         int sw = 0, sh = 0;
                         if (p.Length >= 8 && p[p.Length - 3] == "s")
@@ -265,6 +355,12 @@ namespace MacGlassBridge
                         bool zoomed = p.Length == 10 && p[5] == "1";
                         R normal = new R();
                         if (zoomed) { normal.L = int.Parse(p[6]); normal.T = int.Parse(p[7]); normal.Rt = int.Parse(p[8]); normal.B = int.Parse(p[9]); }
+                        if (mined)
+                        {
+                            // 原样还原（最大化的还是最大化），不抢前台
+                            if (IsIconic(h) || !IsWindowVisible(h)) ShowWindowAsync(h, 4 /* SW_SHOWNOACTIVATE */); // 最小化时缩回托盘的也拿回来
+                            continue;
+                        }
                         if (IsIconic(h) && zoomed)
                         {
                             // 原来是最大化的：还原尺寸照旧，从程序坞点开时仍是最大化

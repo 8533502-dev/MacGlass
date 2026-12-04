@@ -25,6 +25,7 @@ function createGenieController({ getWindows, screen, win32, store, getScale, ref
   function effect() {
     const s = (store.getState().settings) || {};
     if (s.reduceMotion === true) return 'none'; // 减弱动态效果：最小化 / 还原也不播动画
+    if (global.__mgNoGpu) return 'none'; // 没有显卡加速：用 Windows 自己的最小化动画（见 main.js checkGpu）
     return ['genie', 'scale', 'none'].includes(s.minimizeEffect) ? s.minimizeEffect : 'genie';
   }
 
