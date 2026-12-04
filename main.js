@@ -370,6 +370,8 @@ async function checkConflicts() {
 }
 
 const deskFight = { hits: [], pauseUntil: 0 };
+// 每个桌面图标的位置记在这里（和 macOS 一样，下次打开放回原处）
+function deskPosFile() { return path.join(app.getPath('userData'), 'desk-icons.txt'); }
 async function tidyDesktopIcons(force) {
   if (desktopTidyBusy || !store) return;
   const s = store.getState().settings || {};
@@ -405,12 +407,13 @@ async function tidyDesktopIcons(force) {
     lastAvoidSig = avoid;
     // 一分钟内在桌面右键过：新出现的图标（粘贴、新建）放到右键的位置
     const pin = deskPin && Date.now() - deskPin.at < 60000 ? deskPin : null;
-    const r = await win32.desktopMacLayout(MENUBAR_H * sf, 96 * sf, force || avoidChanged ? -1 : desktopIconCount, '', avoid, pin);
+    const keep = s.deskSortBy || '';
+    const r = await win32.desktopMacLayout(MENUBAR_H * sf, 96 * sf, force || avoidChanged ? -1 : desktopIconCount, keep ? `keep-${keep}` : '', avoid, pin, deskPosFile());
     const prevCount = desktopIconCount;
     if (r && typeof r.count === 'number') desktopIconCount = r.count;
     if (r && (r.moved || r.relayout)) diag.log('desktop-layout', r);
     // 图标数没变、也不是强制整理，却又要整排：说明图标被别人挪了。90 秒里第 3 次就先停手
-    if (r && r.relayout && r.moved > 0 && !force && !avoidChanged && prevCount === r.count) {
+    if (r && r.relayout && r.moved > 0 && !force && !avoidChanged && prevCount === r.count && !keep) {
       const now = Date.now();
       deskFight.hits = deskFight.hits.filter((t) => now - t < 90000);
       deskFight.hits.push(now);
@@ -549,11 +552,12 @@ function repositionAllWindows() {
     windows.controlCenter.setBounds({ x: x + width - ccWidth - 12, y: y + MENUBAR_H + 6, width: ccWidth, height: ccHeight });
   }
   if (windows.spotlight && !windows.spotlight.isDestroyed()) {
-    const spWidth = 680;
-    const spHeight = 476;
+    // 面板四周留了阴影的位置（spotlight.html 的 body padding 36 48 64）：窗口比面板大，往上挪 26 让搜索框还在原来的位置
+    const spWidth = 748;
+    const spHeight = 566;
     windows.spotlight.setBounds({
       x: Math.round(x + (width - spWidth) / 2),
-      y: Math.round(y + Math.max(96, height * 0.16)),
+      y: Math.round(y + Math.max(96, height * 0.16)) - 26,
       width: spWidth,
       height: spHeight,
     });
@@ -915,12 +919,12 @@ function createControlCenterWindow() {
 function createSpotlightWindow() {
   const display = screen.getPrimaryDisplay();
   const { x, y, width, height } = display.bounds;
-  const spWidth = 680;
-  const spHeight = 476;
+  const spWidth = 748; // 面板四周留了阴影的位置，见 spotlight.html 的 body padding
+  const spHeight = 566;
 
   const win = new BrowserWindow({
     x: Math.round(x + (width - spWidth) / 2),
-    y: Math.round(y + Math.max(96, height * 0.16)),
+    y: Math.round(y + Math.max(96, height * 0.16)) - 26,
     width: spWidth,
     height: spHeight,
     title: '',
@@ -1189,7 +1193,7 @@ function toggleSpotlight() {
       const d = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
       const { x, y, width, height } = d.bounds;
       const sb = windows.spotlight.getBounds();
-      windows.spotlight.setBounds({ x: Math.round(x + (width - sb.width) / 2), y: Math.round(y + Math.max(96, height * 0.16)), width: sb.width, height: sb.height });
+      windows.spotlight.setBounds({ x: Math.round(x + (width - sb.width) / 2), y: Math.round(y + Math.max(96, height * 0.16)) - 26, width: sb.width, height: sb.height });
     } catch { }
     windows.spotlight.show();
     windows.spotlight.focus();
@@ -1282,8 +1286,8 @@ function createTrafficLightsWindow() {
   const win = new BrowserWindow({
     x: -500,
     y: -500,
-    width: 72,
-    height: 26,
+    width: 92,
+    height: 32,
     title: '',
     frame: false,
     thickFrame: false,
@@ -1630,12 +1634,13 @@ function createGenieWindow(display = screen.getPrimaryDisplay(), key = 'genie') 
 function createSwitcherWindow() {
   const display = screen.getPrimaryDisplay();
   const { x, y, width, height } = display.bounds;
-  const swW = Math.min(width - 80, 1600);
-  const swH = 240;
+  // 四周留阴影的位置（switcher.html body padding 4 26 36）：HUD 还在原来的地方
+  const swW = Math.min(width - 80, 1600) + 52;
+  const swH = 240 + 40;
 
   const win = new BrowserWindow({
     x: x + Math.round((width - swW) / 2),
-    y: y + Math.round((height - swH) / 2),
+    y: y + Math.round((height - 240) / 2) - 4,
     width: swW,
     height: swH,
     frame: false,
@@ -2632,17 +2637,33 @@ function createDesktopMenuWindow() {
 
 function desktopMenuItems() {
   const s = store.getState().settings;
-  return [
-    { id: 'new-folder', label: '新建文件夹' },
-    { id: 'paste', label: '粘贴', disabled: !deskClipHasFiles },
-    { id: 'refresh', label: '刷新' },
+  // 照 macOS 访达的桌面右键菜单：新建文件夹 / 更改墙纸 / 编辑小组件 / 排序方式 / 整理 / 整理方式；Windows 自己的菜单收在最后的「更多选项」里
+  const keep = s.deskSortBy || '';
+  const sorted = ['name', 'kind', 'modified', 'created', 'size'].includes(keep); // 一直按名称…排着：「整理」「整理方式」和 macOS 一样变灰
+  const items = [{ id: 'new-folder', label: '新建文件夹' }];
+  if (deskClipHasFiles) items.push({ id: 'paste', label: '粘贴项目' });
+  items.push(
     { sep: true },
     { id: 'wallpaper', label: '更改墙纸…' },
     { id: 'widgets', label: '编辑小组件…' },
     { sep: true },
-    { id: 'tidy', label: '整理' },
+    {
+      label: '排序方式',
+      submenu: [
+        { id: 'keep:', label: '无', checked: keep === '' },
+        { id: 'keep:grid', label: '对齐网格', checked: keep === 'grid' },
+        { sep: true },
+        { id: 'keep:name', label: '名称', checked: keep === 'name' },
+        { id: 'keep:kind', label: '种类', checked: keep === 'kind' },
+        { id: 'keep:modified', label: '修改日期', checked: keep === 'modified' },
+        { id: 'keep:created', label: '创建日期', checked: keep === 'created' },
+        { id: 'keep:size', label: '大小', checked: keep === 'size' },
+      ],
+    },
+    { id: 'tidy', label: '整理', disabled: sorted },
     {
       label: '整理方式',
+      disabled: sorted,
       submenu: [
         { id: 'sort:name', label: '名称' },
         { id: 'sort:kind', label: '种类' },
@@ -2651,17 +2672,10 @@ function desktopMenuItems() {
         { id: 'sort:size', label: '大小' },
       ],
     },
-    {
-      label: '图标位置',
-      submenu: [
-        { id: 'pos:mac', label: '右上角（和 Mac 一样）', checked: s.macDesktopIcons !== false },
-        { id: 'pos:win', label: '左上角（Windows 方式）', checked: s.macDesktopIcons === false },
-      ],
-    },
-    { id: 'display', label: '显示设置…' },
     { sep: true },
     { id: 'native', label: '更多选项…' },
-  ];
+  );
+  return items;
 }
 
 function openDesktopMenu(px, py) {
@@ -2752,16 +2766,25 @@ ipcMain.on('desktop-menu-choose', async (_, id) => {
       openWidgetsEditor();
     } else if (id === 'display') {
       shell.openExternal('ms-settings:display');
-    } else if (id === 'tidy' || id.startsWith('sort:') || id.startsWith('pos:')) {
-      const mode = id === 'tidy' ? 'mac' : id.startsWith('pos:') ? id.slice(4) : id;
+    } else if (id.startsWith('pos:')) {
+      const mode = id.slice(4);
       store.updateSettings({ macDesktopIcons: mode !== 'win' });
       if (mode === 'win') await win32.arrangeDesktop('win');
+      else setTimeout(() => tidyDesktopIcons(true), 100);
+      broadcast('state-update', store.getState());
+    } else if (id.startsWith('keep:')) {
+      // 排序方式：一直保持（新建、删除、拖动后都按它排回去）；「无」= 图标放哪就在哪
+      store.updateSettings({ deskSortBy: id.slice(5) });
+      broadcast('state-update', store.getState());
+      setTimeout(() => tidyDesktopIcons(true), 100);
+    } else if (id === 'tidy' || id.startsWith('sort:')) {
+      // 整理：每个图标吸到最近的格子（相对位置不变）；整理方式：按名称 / 种类…从右上角重新排一次
+      if (store.getState().settings.macDesktopIcons === false) await win32.arrangeDesktop('win');
       else {
         const sf = getPrimaryScale();
-        const r = await win32.desktopMacLayout(MENUBAR_H * sf, 96 * sf, -1, mode.startsWith('sort:') ? mode.slice(5) : '', widgetAvoid());
+        const r = await win32.desktopMacLayout(MENUBAR_H * sf, 96 * sf, -1, id === 'tidy' ? 'cleanup' : id.slice(5), widgetAvoid(), null, deskPosFile());
         if (r && typeof r.count === 'number') desktopIconCount = r.count;
       }
-      broadcast('state-update', store.getState());
     } else if (id === 'native' && desktopMenuAt) {
       setTimeout(() => win32.desktopNativeMenu(desktopMenuAt.x, desktopMenuAt.y), 60);
     }
@@ -3332,7 +3355,10 @@ function registerIpc() {
   }));
   ipcMain.on('menu-esc', (e, on) => {
     if (!on) { menuEscOff(); return; }
-    menuEscWin = senderTop(e);
+    // 谁注册的就回给谁（程序坞的右键菜单也用它；以前一律回给菜单栏，程序坞收不到）
+    let from = null;
+    try { from = BrowserWindow.fromWebContents(e.sender); } catch { }
+    menuEscWin = from || senderTop(e);
     clearTimeout(menuEscTimer);
     menuEscTimer = setTimeout(menuEscOff, 60000);
     menuEscReg = true;
@@ -3386,7 +3412,15 @@ function registerIpc() {
   ipcMain.handle('kill-pid', (_, pid) => win32.killPid(pid));
   ipcMain.handle('arrange-desktop', async (_, mode) => {
     // macOS 方式 = 以后一直按 macOS 排；Windows 方式 = 不再自动排
-    // 'mac' = 整理（保持现有顺序重新对齐）；'sort:name|kind|modified|created|size' = 整理方式
+    // 'mac' = 改回右上角排法（放回记下的位置）；'cleanup' = 整理（吸到最近的格子）；'sort:…' = 整理方式；'keep:…' = 排序方式
+    mode = String(mode || '');
+    if (mode.startsWith('keep:')) {
+      store.updateSettings({ deskSortBy: mode.slice(5) });
+      broadcast('state-update', store.getState());
+      setTimeout(() => tidyDesktopIcons(true), 100);
+      return { ok: true };
+    }
+    if (mode === 'mac' && store.getState().settings.macDesktopIcons !== false) mode = 'cleanup';
     store.updateSettings({ macDesktopIcons: mode !== 'win' });
     let res;
     if (mode === 'win') {
@@ -3396,8 +3430,8 @@ function registerIpc() {
     }
     else {
       const sf = getPrimaryScale();
-      const sortBy = String(mode || '').startsWith('sort:') ? String(mode).slice(5) : '';
-      const r = await win32.desktopMacLayout(MENUBAR_H * sf, 96 * sf, -1, sortBy, widgetAvoid());
+      const sortBy = mode.startsWith('sort:') ? mode.slice(5) : mode === 'cleanup' ? 'cleanup' : '';
+      const r = await win32.desktopMacLayout(MENUBAR_H * sf, 96 * sf, -1, sortBy, widgetAvoid(), null, deskPosFile());
       if (r && typeof r.count === 'number') desktopIconCount = r.count;
       res = { count: r && r.count };
     }
@@ -3453,8 +3487,9 @@ function registerIpc() {
 
   ipcMain.handle('focus-window', async (_, hwnd) => {
     const key = String(hwnd);
-    const minimized = windowMinimized.has(key) ? windowMinimized.get(key) : true;
     const info = Array.isArray(mcWindowCache) ? mcWindowCache.find((w) => w && String(w.hwnd) === key) : null;
+    // 窗口列表里没有的（软件自己藏到托盘的，比如灵动岛记下的微信窗口）不是最小化：不播从程序坞飞出来的动画
+    const minimized = windowMinimized.has(key) ? windowMinimized.get(key) : Boolean(info ? info.isMinimized !== false : false);
     if (genie) return genie.restore(hwnd, minimized, info);
     return win32.focusWindow(hwnd);
   });
@@ -3470,7 +3505,7 @@ function registerIpc() {
     trafficLightsExpanded = Boolean(exp);
     if (windows.trafficLights && !windows.trafficLights.isDestroyed() && windows.trafficLights.isVisible()) {
       const b = windows.trafficLights.getBounds();
-      windows.trafficLights.setBounds({ x: b.x, y: b.y, width: trafficLightsExpanded ? 190 : 72, height: trafficLightsExpanded ? 196 : 26 });
+      windows.trafficLights.setBounds({ x: b.x, y: b.y, width: trafficLightsExpanded ? 216 : 92, height: trafficLightsExpanded ? 212 : 32 });
     }
   });
   ipcMain.on('toggle-switcher', () => toggleSwitcher());
@@ -3973,6 +4008,12 @@ function startBackgroundPollers() {
     try { stageOnForeground(sysInfo); stageCoverCheck(sysInfo); } catch { } // 要在 fgRectDip 算好之后
     broadcast('system-info', sysInfo);
     try { syncWidgetsDesktop(sysInfo); } catch { }
+    // 小组件永远在应用窗口后面：后台启动、没抢到前台的新窗口会被系统排到小组件下面，隔一会儿查一次，有就压回去
+    if (pollTick % 3 === 0 && !widgetsEditing) {
+      const ww = widgetsWin();
+      const wh = ww && ww.isVisible() ? getWinHwnd(ww) : 0;
+      if (wh && typeof win32.zBottom === 'function') win32.zBottom(wh, true).catch(() => { });
+    }
 
     // 鼠标离开 Dock 但 Dock 没收到 mouseleave（被启动台等全屏窗口盖住时）：告诉它复原放大和名字标签
     if (windows.dock && !windows.dock.isDestroyed()) {
@@ -4035,13 +4076,13 @@ function startBackgroundPollers() {
         // 按窗口所在的屏换算（副屏缩放和主屏不一样）
         let tl;
         try { tl = screen.screenToDipPoint({ x: r.left, y: r.top }); } catch { const sf = getPrimaryScale(); tl = { x: r.left / sf, y: r.top / sf }; }
-        const lx = Math.round(tl.x) + 12;
-        const ly = Math.round(tl.y) + 8;
+        const lx = Math.round(tl.x) + 12 - 16; // 页面左边 / 上边留了阴影的位置
+        const ly = Math.round(tl.y) + 8 - 3;
         windows.trafficLights.setBounds({
           x: lx,
           y: ly,
-          width: trafficLightsExpanded ? 190 : 72,
-          height: trafficLightsExpanded ? 196 : 26,
+          width: trafficLightsExpanded ? 216 : 92,
+          height: trafficLightsExpanded ? 212 : 32,
         });
         if (!windows.trafficLights.isVisible()) windows.trafficLights.showInactive();
       } else if (windows.trafficLights.isVisible()) {

@@ -302,7 +302,7 @@ function iconFor(item) {
 // ---------- 渲染 ----------
 function fitPanel() {
   const top = barEl.getBoundingClientRect().bottom + 8;
-  panelEl.style.maxHeight = `${Math.max(120, window.innerHeight - top - 26)}px`;
+  panelEl.style.maxHeight = `${Math.max(120, window.innerHeight - top - 64)}px`; // 下面留 64 给阴影
 }
 
 function renderResults() {

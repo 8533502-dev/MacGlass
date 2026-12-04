@@ -590,8 +590,30 @@ async function listTrayApps() {
   return Array.isArray(res) ? res : [];
 }
 
+// 这个应用在 MacGlass 托盘里的图标（按进程号，再按 exe / 进程名）
+function trayIconFor(pid, exePath) {
+  const icons = trayHostIcons || [];
+  const exe = String(exePath || '').toLowerCase();
+  const proc = exe ? exe.split(/[\\/]/).pop().replace(/\.exe$/, '') : '';
+  return icons.find((i) => pid && Number(i.pid) === Number(pid))
+    || (exe && icons.find((i) => String(i.exePath || '').toLowerCase() === exe))
+    || (proc && icons.find((i) => String(i.processName || '').toLowerCase() === proc))
+    || null;
+}
+// 像用户自己左键点托盘图标那样让软件把窗口拿出来（软件自己显示，窗口状态是对的）
+function wakeViaTray(ic) {
+  const r = trayHostLastRects && trayHostLastRects[ic.id];
+  const x = r ? Math.round((r[0] + r[2]) / 2) : 0;
+  const y = r ? Math.round(r[3]) : 0;
+  trayClick(ic.id, 'left', x, y, r ? Math.round(r[0]) : x);
+  return { ok: true, how: 'tray' };
+}
+
 async function wakeApp(pid, name, exePath, hwnd = 0) {
-  return viaServer(wakeServer, ['wake-app', String(pid || 0), String(name || ''), String(exePath || ''), String(hwnd || 0)], 8000);
+  const ic = trayHostReady ? trayIconFor(pid, exePath) : null;
+  const res = await viaServer(wakeServer, ['wake-app', String(pid || 0), String(name || ''), String(exePath || ''), String(hwnd || 0)].concat(ic ? ['tray-first'] : []), 8000);
+  if (ic && res && res.how === 'need-tray') return wakeViaTray(ic);
+  return res;
 }
 
 async function extractIcon(filePath) {
@@ -622,7 +644,10 @@ async function getSystemInfo() {
 }
 
 async function focusWindow(hwnd) {
-  return bridgeAction(['focus', String(hwnd)]);
+  const r = await bridgeAction(['focus', String(hwnd)]);
+  // 软件自己藏起来的窗口（微信缩到托盘）：不能硬显示，改成正常唤醒（点它的托盘图标）
+  if (r && r.hidden) return wakeApp(r.pid, r.name, r.exePath, 0);
+  return r;
 }
 
 async function minimizeWindow(hwnd) {
@@ -816,9 +841,9 @@ async function getWallpaperInfo() {
 // 桌面图标按 macOS 排（右上角、菜单栏正下方开始，从右往左一列列排）。lastCount=-1 强制重排
 // avoid：桌面小组件占的位置（物理像素 "l,t,r,b;l,t,r,b"），图标排的时候跳过
 // pin：最近在桌面右键的位置（物理像素 {x, y}），新出现的图标放它附近；没有就放右上角往下第一个空位
-async function desktopMacLayout(topPx, bottomPx, lastCount = -1, sortBy = '', avoid = '', pin = null) {
+async function desktopMacLayout(topPx, bottomPx, lastCount = -1, sortBy = '', avoid = '', pin = null, posFile = '') {
   const args = ['desktop-mac-layout', String(Math.round(topPx)), String(Math.round(bottomPx)), String(lastCount),
-    String(sortBy || '-'), String(avoid || '-'), pin ? `${Math.round(pin.x)},${Math.round(pin.y)}` : '-'];
+    String(sortBy || '-'), String(avoid || '-'), pin ? `${Math.round(pin.x)},${Math.round(pin.y)}` : '-', posFile || '-'];
   // 常驻进程里跑（每次新开进程要 0.1 秒多，新图标会先在左上角闪一下）
   return viaServer(quickServer, args, 10000);
 }
@@ -1126,9 +1151,9 @@ module.exports = {
 };
 
 // 桌面小组件窗口压回最底层（在所有应用窗口后面，桌面之上）。hwnd 是十进制字符串
-async function zBottom(hwnd) {
+async function zBottom(hwnd, onlyIfNeeded) {
   if (!hwnd || hwnd === '0') return { ok: false };
-  return viaServer(quickServer, ['z-bottom', String(hwnd)], 3000);
+  return viaServer(quickServer, onlyIfNeeded ? ['z-bottom', String(hwnd), 'check'] : ['z-bottom', String(hwnd)], 3000);
 }
 module.exports.zBottom = zBottom;
 

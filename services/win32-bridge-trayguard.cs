@@ -203,7 +203,7 @@ namespace MacGlassBridge
                         if (adopted != null && adopted.Contains(w)) continue;
                         RECTI r;
                         if (!IsWindow(w) || !IsWindowVisible(w) || !GetWindowRect(w, out r) || r.Left > -20000) continue;
-                        SetWindowPos(w, IntPtr.Zero, R(o + 4), R(o + 8), 0, 0, 0x0001 | 0x0004 | 0x0010);
+                        SetWindowPos(w, IntPtr.Zero, R(o + 4), R(o + 8), r.Right - r.Left, r.Bottom - r.Top, 0x0001 | 0x0004 | 0x0010);
                     }
                 }
             }

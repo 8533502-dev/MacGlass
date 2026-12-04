@@ -12,7 +12,7 @@
       --sp-glass-sheen: linear-gradient(180deg, rgba(255, 255, 255, 0.085) 0%, rgba(255, 255, 255, 0.02) 42%, rgba(255, 255, 255, 0) 100%);
       --sp-hair: rgba(255, 255, 255, 0.15);
       --sp-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.2), inset 0 -1px 0 rgba(255, 255, 255, 0.04);
-      --sp-shadow: 0 16px 44px rgba(0, 0, 0, 0.42), 0 2px 8px rgba(0, 0, 0, 0.28);
+      --sp-shadow: 0 16px 44px rgba(0, 0, 0, 0.3), 0 2px 8px rgba(0, 0, 0, 0.16);
       --sp-text: rgba(255, 255, 255, 0.94);
       --sp-text-2: rgba(235, 235, 245, 0.6);
       --sp-text-3: rgba(235, 235, 245, 0.42);
@@ -23,7 +23,8 @@
       --sp-btn-hover: rgba(255, 255, 255, 0.14);
       --sp-tile: linear-gradient(180deg, #6b6b72 0%, #4a4a50 100%);
       --sp-token: rgba(255, 255, 255, 0.13);
-      padding: 10px 14px 0;
+      /* 四周留够阴影的位置（0 16px 44px：上约 30、左右约 46、下约 62），阴影不会被窗口边切成方块 */
+      padding: 36px 48px 64px;
       display: flex;
       flex-direction: column;
       align-items: stretch;

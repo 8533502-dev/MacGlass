@@ -12,8 +12,8 @@ function displayName(app) {
 
 // 图标大小跟着窗口走：窗口越大图标越大（最大 112），应用多了就缩小，和 macOS 一样整条都放得下
 function layout() {
-  const W = window.innerWidth - 32;
-  const H = window.innerHeight - 28;
+  const W = window.innerWidth - 84; // 减掉四周给阴影留的 52 / 40
+  const H = window.innerHeight - 68;
   const n = Math.max(1, apps.length);
   // HUD 高度 ≈ 图标 × (0.12 + 1.2 + 0.12) + 22；宽度 ≈ 图标 × (1.24 × n + 0.2)
   const byH = (H - 22) / 1.44;

@@ -46,7 +46,9 @@ namespace MacGlassBridge
             bool needed = false;
             try
             {
-                moved = MacDesktopLayout(topPx, bottomPx, sortBy.Length > 0 ? -1 : lastCount, sortBy, avoid, pinX, pinY, out count, out needed, out snap);
+                // 第 8 个参数：记图标位置的文件（MacGlass 的用户数据目录里）
+                string posFile = args.Length > 7 && args[7] != "-" ? args[7] : System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "mac-glass-shell", "desk-icons.txt");
+                moved = MacDesktopLayout(topPx, bottomPx, lastCount, sortBy, avoid, pinX, pinY, posFile, out count, out needed, out snap);
             }
             catch (Exception ex) { snap = "error " + ex.Message; }
             Console.WriteLine(Json.Serialize(new Dictionary<string, object>
@@ -219,11 +221,53 @@ namespace MacGlassBridge
             return System.Text.Encoding.Unicode.GetString(txt);
         }
 
+        // 桌面图标位置：每行「名字 \t 离主屏右边 \t 离主屏上边」（物理像素）。不在桌面上的旧记录也留着（同名文件放回来时回到原处），最多 600 条
+        static Dictionary<string, int[]> LoadDeskPositions(string file)
+        {
+            var d = new Dictionary<string, int[]>();
+            try
+            {
+                if (!System.IO.File.Exists(file)) return d;
+                foreach (var line in System.IO.File.ReadAllLines(file, System.Text.Encoding.UTF8))
+                {
+                    var p = line.Split('\t');
+                    int a, b;
+                    if (p.Length == 3 && p[0].Length > 0 && int.TryParse(p[1], out a) && int.TryParse(p[2], out b)) d[p[0]] = new[] { a, b };
+                }
+            }
+            catch { }
+            return d;
+        }
+        static void SaveDeskPositions(string file, Dictionary<string, int[]> saved, string[] names, int[] sx, int[] sy, int right, int top)
+        {
+            try
+            {
+                var cur = new Dictionary<string, int[]>();
+                for (int i = 0; i < names.Length; i++)
+                    if (!string.IsNullOrEmpty(names[i]) && names[i].IndexOf('\t') < 0 && names[i].IndexOf('\n') < 0 && !cur.ContainsKey(names[i])) cur[names[i]] = new[] { right - sx[i], sy[i] - top };
+                var sb = new System.Text.StringBuilder();
+                int n = 0;
+                foreach (var kv in cur) { sb.Append(kv.Key).Append('\t').Append(kv.Value[0]).Append('\t').Append(kv.Value[1]).Append('\n'); n++; }
+                foreach (var kv in saved)
+                {
+                    if (cur.ContainsKey(kv.Key) || n >= 600) continue;
+                    sb.Append(kv.Key).Append('\t').Append(kv.Value[0]).Append('\t').Append(kv.Value[1]).Append('\n'); n++;
+                }
+                string text = sb.ToString();
+                string old = System.IO.File.Exists(file) ? System.IO.File.ReadAllText(file, System.Text.Encoding.UTF8) : "";
+                if (old == text) return;
+                string dir = System.IO.Path.GetDirectoryName(file);
+                if (!string.IsNullOrEmpty(dir)) System.IO.Directory.CreateDirectory(dir);
+                System.IO.File.WriteAllText(file, text, new System.Text.UTF8Encoding(false));
+            }
+            catch { }
+        }
+
         // 上一次看到的桌面图标名字（用来认出哪些是新出现的）
         static List<object> LastPlaced = new List<object>();
         static string DeskNamesFile() { return System.IO.Path.Combine(System.IO.Path.GetTempPath(), "macglass-desk-names.txt"); }
 
-        static int MacDesktopLayout(int topPx, int bottomPx, int lastCount, string sortBy, List<int[]> avoid, int pinX, int pinY, out int count, out bool needed, out string snap)
+        static int MacDesktopLayout(int topPx, int bottomPx, int lastCount, string sortBy, List<int[]> avoid, int pinX, int pinY, string posFile, out int count, out bool needed, out string snap)
         {
             count = 0; needed = false; snap = "";
             LastPlaced = new List<object>();
@@ -311,116 +355,230 @@ namespace MacGlassBridge
                 HashSet<string> freshNames = new HashSet<string>();
                 if (prevNames != null) foreach (var nm in names) if (!prevNames.Contains(nm)) freshNames.Add(nm);
                 var mine = new List<int>();
-                bool overlap = false;
-                for (int i = 0; i < count; i++)
+                int cnt = count; // out 参数不能在 lambda 里用
+
+                // ---- 和 macOS 一样记住每个图标的位置：MacGlass 重开、资源管理器重启、刷新以后都放回原处 ----
+                var saved = LoadDeskPositions(posFile);
+                // 资源管理器重启过（桌面列表换了一个）：它会按自己的记录重新摆，当成「启动」放回我们记下的位置
+                bool lvChanged = false;
+                try
                 {
-                    int cx = sx[i] + cellW / 2;
-                    if (cx < pb.Left || cx >= pb.Right) continue;
-                    if (lastCount >= 0 && freshNames.Contains(names[i])) continue; // 新出现的图标下面单独摆
-                    if (sy[i] < startY - 2 && sy[i] > pb.Top - cellH) overlap = true;
-                    if (count <= freeCells && blocked(sx[i], sy[i])) overlap = true; // 压在小组件下面了（空格子够才算，不然每次都重排）
+                    string lvf = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "macglass-desk-lv.txt");
+                    string cur = lv.ToInt64().ToString();
+                    string old = System.IO.File.Exists(lvf) ? System.IO.File.ReadAllText(lvf).Trim() : "";
+                    if (old != cur) { lvChanged = old.Length > 0; System.IO.File.WriteAllText(lvf, cur); }
                 }
-                // 只是多了几个图标（不是强制整理）：别的图标一个都不动，新的放到右键的位置附近，或者右上角往下第一个空位（和 macOS 一样）
-                if (lastCount >= 0 && sortBy.Length == 0 && prevNames != null && !overlap)
+                catch { }
+                var vs = System.Windows.Forms.SystemInformation.VirtualScreen;
+                Func<int, bool> onPrimary = (i) => sx[i] + cellW / 2 >= pb.Left && sx[i] + cellW / 2 < pb.Right && sy[i] + cellH / 2 >= pb.Top && sy[i] + cellH / 2 < pb.Bottom;
+                Func<int, int, bool> okSpot = (x, y) =>
                 {
-                    var fresh = new List<int>();
-                    for (int i = 0; i < count; i++) if (!prevNames.Contains(names[i])) fresh.Add(i);
-                    if (fresh.Count == 0 || fresh.Count > 40) { needed = false; return 0; }
-                    needed = true;
+                    if (x + cellW / 2 < vs.Left || x + cellW / 2 >= vs.Right || y + cellH / 2 < vs.Top || y + cellH / 2 >= vs.Bottom) return false;
+                    bool prim = x + cellW / 2 >= pb.Left && x + cellW / 2 < pb.Right && y + cellH / 2 >= pb.Top && y + cellH / 2 < pb.Bottom;
+                    if (prim && (y < startY - 2 || y + cellH > pb.Bottom - bottomPx + cellH / 2 || x < pb.Left - cellW / 4 || x + cellW > pb.Right + cellW / 4)) return false;
+                    if (prim && blocked(x, y)) return false;
+                    return true;
+                };
+                Func<int, int, int, bool> moveTo = (i, x, y) =>
+                {
+                    if (Math.Abs(x - sx[i]) <= 2 && Math.Abs(y - sy[i]) <= 2) return false;
+                    if (!SetItemPos(lv, hProc, remote, i, x - lvRect.Left + ox, y - lvRect.Top + oy)) return false;
+                    sx[i] = x; sy[i] = y;
+                    return true;
+                };
+                // 已经放好的图标占的地方（两个图标中心离得比 0.6 格还近就算叠在一起）
+                var placed = new List<int[]>();
+                Func<int, int, bool> clash = (x, y) =>
+                {
+                    foreach (var q in placed) if (Math.Abs(q[0] - x) < cellW * 0.6 && Math.Abs(q[1] - y) < cellH * 0.6) return true;
+                    return false;
+                };
+                // 离 (x, y) 最近的空格子（先找不碰小组件的）
+                Func<int, int, int> nearestFree = (x, y) =>
+                {
+                    int best = -1; long bestD = long.MaxValue;
+                    for (int pass = 0; pass < 2 && best < 0; pass++)
+                        for (int c = pass == 0 ? 0 : freeCells; c < (pass == 0 ? freeCells : cells.Count); c++)
+                        {
+                            if (clash(cells[c][0], cells[c][1])) continue;
+                            long dx = cells[c][0] - x, dy = cells[c][1] - y, d = dx * dx + dy * dy;
+                            if (d < bestD) { bestD = d; best = c; }
+                        }
+                    return best;
+                };
+                // 看起来的顺序：从右往左第几列、从上往下第几行
+                Comparison<int> readingOrder = (a2, b2) =>
+                {
+                    int ca = (int)Math.Round((rightX - cellW - sx[a2]) / (double)cellW);
+                    int cb = (int)Math.Round((rightX - cellW - sx[b2]) / (double)cellW);
+                    if (ca != cb) return ca.CompareTo(cb);
+                    return sy[a2].CompareTo(sy[b2]);
+                };
+                // 「整理」：每个图标吸到离它最近的格子，相对位置不变（访达的「整理」）；onlyBad=true 只挪压到菜单栏 / 小组件下面、或叠在一起的
+                Func<bool, bool, int> cleanUp = (onlyBad, gridOnly) =>
+                {
+                    int mv = 0;
+                    var order = new List<int>();
+                    for (int i = 0; i < cnt; i++) if (onPrimary(i)) order.Add(i); else placed.Add(new[] { sx[i], sy[i] });
+                    order.Sort(readingOrder);
+                    var todo = new List<int>();
+                    foreach (int i in order)
+                    {
+                        bool onCell = false;
+                        for (int c = 0; c < freeCells; c++) if (Math.Abs(cells[c][0] - sx[i]) <= 2 && Math.Abs(cells[c][1] - sy[i]) <= 2) { onCell = true; break; }
+                        bool fine = okSpot(sx[i], sy[i]) && !clash(sx[i], sy[i]) && (onCell || (onlyBad && !gridOnly));
+                        if (fine) placed.Add(new[] { sx[i], sy[i] }); else todo.Add(i);
+                    }
+                    foreach (int i in todo)
+                    {
+                        int c = nearestFree(sx[i], sy[i]);
+                        if (c < 0) { placed.Add(new[] { sx[i], sy[i] }); continue; }
+                        if (moveTo(i, cells[c][0], cells[c][1])) mv++;
+                        placed.Add(new[] { sx[i], sy[i] });
+                    }
+                    return mv;
+                };
+
+                // 启动、刷新、工作区变了、资源管理器重启：放回记下的位置。还没记过位置的老用户：现在的位置就当记下的（不整体重排）
+                bool restoreCase = (lastCount < 0 || lvChanged) && (saved.Count > 0 || prevNames != null);
+                bool keepSort = sortBy.StartsWith("keep-");
+                string sortKey = keepSort ? sortBy.Substring(5) : sortBy;
+                bool fullRelayout = false;
+                if (sortKey == "cleanup" || (sortKey == "grid" && !restoreCase))
+                {
+                    // 整理 / 排序方式「对齐网格」
                     snap = DisableDesktopSnap(lv);
-                    var all = new List<int[]>(cells);
-                    var taken = new bool[all.Count];
-                    var freshSet = new HashSet<int>(fresh);
+                    moved = cleanUp(false, true);
+                    needed = moved > 0;
+                }
+                else if (sortKey.Length > 0 && sortKey != "grid")
+                {
+                    // 整理方式 / 排序方式（名称、种类…）：按顺序重排；「排序方式」一直保持，只有顺序不对时才动
+                    fullRelayout = true;
+                }
+                else if (restoreCase)
+                {
+                    // 启动、刷新、工作区变了、资源管理器重启：放回记下的位置；没记过的、位置不合适的就近找空格子
+                    var used = new HashSet<string>();
+                    var rest = new List<int>();
                     for (int i = 0; i < count; i++)
                     {
-                        if (freshSet.Contains(i)) continue;
-                        for (int c = 0; c < all.Count; c++)
-                            if (Math.Abs(all[c][0] - sx[i]) < cellW / 2 && Math.Abs(all[c][1] - sy[i]) < cellH / 2) { taken[c] = true; break; }
-                    }
-                    bool usePin = pinX != int.MinValue && pinX >= pb.Left && pinX < pb.Right && pinY >= pb.Top && pinY < pb.Bottom;
-                    foreach (int i in fresh)
-                    {
-                        int best = -1;
-                        if (usePin)
+                        int[] sv;
+                        if (!used.Contains(names[i]) && saved.TryGetValue(names[i], out sv))
                         {
-                            long bestD = long.MaxValue;
-                            for (int c = 0; c < freeCells; c++)
+                            int tx = pb.Right - sv[0], ty = pb.Top + sv[1];
+                            if (okSpot(tx, ty) && !clash(tx, ty))
                             {
-                                if (taken[c]) continue;
-                                long dx = all[c][0] + cellW / 2 - pinX, dy = all[c][1] + cellH / 2 - pinY;
-                                long d = dx * dx + dy * dy;
-                                if (d < bestD) { bestD = d; best = c; }
+                                used.Add(names[i]);
+                                if (moveTo(i, tx, ty)) moved++;
+                                placed.Add(new[] { tx, ty });
+                                continue;
                             }
                         }
-                        else
-                        {
-                            for (int c = 0; c < all.Count; c++) if (!taken[c]) { best = c; break; }
-                        }
-                        if (best < 0) break;
-                        taken[best] = true;
-                        if (SetItemPos(lv, hProc, remote, i, all[best][0] - lvRect.Left + ox, all[best][1] - lvRect.Top + oy)) moved++;
-                        LastPlaced.Add(new Dictionary<string, object> { { "name", names[i] }, { "x", all[best][0] }, { "y", all[best][1] }, { "from", sx[i] + "," + sy[i] }, { "pin", usePin } });
+                        rest.Add(i);
                     }
-                    InvalidateRect(lv, IntPtr.Zero, true);
-                    return moved;
-                }
-
-                needed = lastCount < 0 || lastCount != count || overlap;
-                if (!needed) return 0;
-                for (int i = 0; i < count; i++) mine.Add(i);
-
-                snap = DisableDesktopSnap(lv);
-
-                // 没指定整理方式：保持大致的现有顺序（按「从右往左第几列、从上往下第几行」）
-                mine.Sort((a, b) =>
-                {
-                    int ca = (int)Math.Round((rightX - cellW - sx[a]) / (double)cellW);
-                    int cb = (int)Math.Round((rightX - cellW - sx[b]) / (double)cellW);
-                    if (ca != cb) return ca.CompareTo(cb);
-                    return sy[a].CompareTo(sy[b]);
-                });
-                if (sortBy.Length > 0)
-                {
-                    // 和访达「整理方式」一样：名称/种类升序，日期/大小新的、大的在前
-                    var files = new Dictionary<int, string>();
-                    foreach (int i in mine) files[i] = FindDesktopFile(names[i]);
-                    var cmpName = StringComparer.Create(System.Globalization.CultureInfo.CurrentCulture, true);
-                    Func<int, bool> isDir = (i) => files[i].Length > 0 && System.IO.Directory.Exists(files[i]);
-                    Func<int, string> kind = (i) => isDir(i) ? "" : System.IO.Path.GetExtension(files[i]).ToLowerInvariant();
-                    Func<int, DateTime> mtime = (i) => { try { return files[i].Length == 0 ? DateTime.MinValue : System.IO.File.GetLastWriteTime(files[i]); } catch { return DateTime.MinValue; } };
-                    Func<int, DateTime> ctime = (i) => { try { return files[i].Length == 0 ? DateTime.MinValue : System.IO.File.GetCreationTime(files[i]); } catch { return DateTime.MinValue; } };
-                    Func<int, long> size = (i) => { try { return files[i].Length == 0 || isDir(i) ? -1 : new System.IO.FileInfo(files[i]).Length; } catch { return -1; } };
-                    mine.Sort((a, b) =>
+                    rest.Sort(readingOrder);
+                    foreach (int i in rest)
                     {
-                        int r = 0;
-                        if (sortBy == "kind") r = string.CompareOrdinal(kind(a), kind(b));
-                        else if (sortBy == "modified") r = mtime(b).CompareTo(mtime(a));
-                        else if (sortBy == "created") r = ctime(b).CompareTo(ctime(a));
-                        else if (sortBy == "size") r = size(b).CompareTo(size(a));
-                        if (r == 0) r = cmpName.Compare(names[a], names[b]);
-                        return r;
-                    });
+                        if (okSpot(sx[i], sy[i]) && !clash(sx[i], sy[i])) { placed.Add(new[] { sx[i], sy[i] }); continue; }
+                        int c = nearestFree(sx[i], sy[i]);
+                        if (c >= 0 && moveTo(i, cells[c][0], cells[c][1])) moved++;
+                        placed.Add(new[] { sx[i], sy[i] });
+                    }
+                    if (moved > 0) snap = DisableDesktopSnap(lv);
+                    needed = moved > 0;
+                }
+                else if (lastCount < 0 || prevNames == null)
+                {
+                    // 第一次用（还没记过位置）：和 macOS 一样从右上角排一遍
+                    fullRelayout = true;
+                }
+                else
+                {
+                    // 平时：新出现的图标放到右键的位置附近（或右上角往下第一个空位）；以前记过位置的同名图标放回原处；别的一个都不动
+                    var fresh = new List<int>();
+                    for (int i = 0; i < count; i++) if (freshNames.Contains(names[i])) fresh.Add(i);
+                    if (fresh.Count > 0 && fresh.Count <= 40)
+                    {
+                        snap = DisableDesktopSnap(lv);
+                        var freshSet = new HashSet<int>(fresh);
+                        for (int i = 0; i < count; i++) if (!freshSet.Contains(i)) placed.Add(new[] { sx[i], sy[i] });
+                        bool usePin = pinX != int.MinValue && pinX >= pb.Left && pinX < pb.Right && pinY >= pb.Top && pinY < pb.Bottom;
+                        foreach (int i in fresh)
+                        {
+                            int[] sv; int tx, ty; bool viaSaved = false;
+                            if (saved.TryGetValue(names[i], out sv) && okSpot(pb.Right - sv[0], pb.Top + sv[1]) && !clash(pb.Right - sv[0], pb.Top + sv[1])) { tx = pb.Right - sv[0]; ty = pb.Top + sv[1]; viaSaved = true; }
+                            else
+                            {
+                                int c = usePin ? nearestFree(pinX - cellW / 2, pinY - cellH / 2) : -1;
+                                if (c < 0) for (int k = 0; k < cells.Count; k++) if (!clash(cells[k][0], cells[k][1])) { c = k; break; }
+                                if (c < 0) break;
+                                tx = cells[c][0]; ty = cells[c][1];
+                            }
+                            string from = sx[i] + "," + sy[i];
+                            if (moveTo(i, tx, ty)) moved++;
+                            placed.Add(new[] { tx, ty });
+                            LastPlaced.Add(new Dictionary<string, object> { { "name", names[i] }, { "x", tx }, { "y", ty }, { "from", from }, { "pin", usePin && !viaSaved }, { "saved", viaSaved } });
+                        }
+                        needed = true;
+                    }
+                    // 压到菜单栏 / 小组件下面、或者叠在一起的：只把这几个挪到最近的空格子（不再整体重排）
+                    if (fresh.Count == 0)
+                    {
+                        placed.Clear();
+                        int mv = cleanUp(true, false);
+                        if (mv > 0) { snap = DisableDesktopSnap(lv); moved += mv; needed = true; }
+                    }
+                    // 「排序方式：对齐网格」：拖开的图标吸回格子
+                    if (keepSort && sortKey == "grid") { placed.Clear(); moved += cleanUp(false, true); }
                 }
 
-                for (int k = 0; k < mine.Count; k++)
+                if (fullRelayout)
                 {
-                    int i = mine[k];
-                    // 从右上角一列一列往下排，碰到小组件的格子就跳过去
-                    if (cells.Count == 0) break;
-                    int[] cxy = cells[Math.Min(k, cells.Count - 1)];
-                    int tx = cxy[0], ty = cxy[1];
-                    if (Math.Abs(tx - sx[i]) <= 2 && Math.Abs(ty - sy[i]) <= 2) continue;
-                    int vx = tx - lvRect.Left + ox;
-                    int vy = ty - lvRect.Top + oy;
-                    byte[] pt = new byte[8];
-                    BitConverter.GetBytes(vx).CopyTo(pt, 0);
-                    BitConverter.GetBytes(vy).CopyTo(pt, 4);
-                    IntPtr wrote;
-                    WriteProcessMemory(hProc, remote, pt, 8, out wrote);
-                    SendMessage(lv, 0x1031 /* LVM_SETITEMPOSITION32 */, new IntPtr(i), remote);
-                    moved++;
+                    for (int i = 0; i < count; i++) mine.Add(i);
+                    mine.Sort(readingOrder);
+                    if (sortKey.Length > 0)
+                    {
+                        // 和访达「整理方式」一样：名称/种类升序，日期/大小新的、大的在前
+                        var files = new Dictionary<int, string>();
+                        foreach (int i in mine) files[i] = FindDesktopFile(names[i]);
+                        var cmpName = StringComparer.Create(System.Globalization.CultureInfo.CurrentCulture, true);
+                        Func<int, bool> isDir = (i) => files[i].Length > 0 && System.IO.Directory.Exists(files[i]);
+                        Func<int, string> kind = (i) => isDir(i) ? "" : System.IO.Path.GetExtension(files[i]).ToLowerInvariant();
+                        Func<int, DateTime> mtime = (i) => { try { return files[i].Length == 0 ? DateTime.MinValue : System.IO.File.GetLastWriteTime(files[i]); } catch { return DateTime.MinValue; } };
+                        Func<int, DateTime> ctime = (i) => { try { return files[i].Length == 0 ? DateTime.MinValue : System.IO.File.GetCreationTime(files[i]); } catch { return DateTime.MinValue; } };
+                        Func<int, long> size = (i) => { try { return files[i].Length == 0 || isDir(i) ? -1 : new System.IO.FileInfo(files[i]).Length; } catch { return -1; } };
+                        mine.Sort((a2, b2) =>
+                        {
+                            int r = 0;
+                            if (sortKey == "kind") r = string.CompareOrdinal(kind(a2), kind(b2));
+                            else if (sortKey == "modified") r = mtime(b2).CompareTo(mtime(a2));
+                            else if (sortKey == "created") r = ctime(b2).CompareTo(ctime(a2));
+                            else if (sortKey == "size") r = size(b2).CompareTo(size(a2));
+                            if (r == 0) r = cmpName.Compare(names[a2], names[b2]);
+                            return r;
+                        });
+                    }
+                    bool any = false;
+                    for (int k = 0; k < mine.Count && cells.Count > 0; k++)
+                    {
+                        int[] cxy = cells[Math.Min(k, cells.Count - 1)];
+                        if (Math.Abs(cxy[0] - sx[mine[k]]) > 2 || Math.Abs(cxy[1] - sy[mine[k]]) > 2) { any = true; break; }
+                    }
+                    if (any)
+                    {
+                        snap = DisableDesktopSnap(lv);
+                        for (int k = 0; k < mine.Count && cells.Count > 0; k++)
+                        {
+                            int[] cxy = cells[Math.Min(k, cells.Count - 1)];
+                            if (moveTo(mine[k], cxy[0], cxy[1])) moved++;
+                        }
+                    }
+                    needed = any;
                 }
-                InvalidateRect(lv, IntPtr.Zero, true);
+                if (moved > 0) InvalidateRect(lv, IntPtr.Zero, true);
+                // 记下现在每个图标的位置（用户拖过的也记）：下次放回这里
+                SaveDeskPositions(posFile, saved, names, sx, sy, pb.Right, pb.Top);
             }
             finally
             {

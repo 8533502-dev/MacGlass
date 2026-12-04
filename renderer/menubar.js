@@ -761,10 +761,11 @@ function buildMenuItems(key) {
   }
   if (key === 'view') {
     return [
-      // 和访达「显示」菜单一样：整理 / 整理方式；另外可以切回 Windows 的靠左排法
-      { label: '整理', run: () => window.macShell.arrangeDesktop('mac') },
+      // 和访达「显示」菜单一样：整理 / 整理方式 / 排序方式；另外可以切回 Windows 的靠左排法
+      { label: '整理', disabled: ['name', 'kind', 'modified', 'created', 'size'].includes(s.deskSortBy || ''), run: () => window.macShell.arrangeDesktop('cleanup') },
       {
         label: '整理方式',
+        disabled: ['name', 'kind', 'modified', 'created', 'size'].includes(s.deskSortBy || ''),
         submenu: [
           { label: '名称', run: () => window.macShell.arrangeDesktop('sort:name') },
           { label: '种类', run: () => window.macShell.arrangeDesktop('sort:kind') },
@@ -772,6 +773,11 @@ function buildMenuItems(key) {
           { label: '创建日期', run: () => window.macShell.arrangeDesktop('sort:created') },
           { label: '大小', run: () => window.macShell.arrangeDesktop('sort:size') },
         ],
+      },
+      {
+        label: '排序方式',
+        submenu: [['', '无'], ['grid', '对齐网格'], ['name', '名称'], ['kind', '种类'], ['modified', '修改日期'], ['created', '创建日期'], ['size', '大小']]
+          .map(([k, l]) => ({ label: l, checked: (s.deskSortBy || '') === k, run: () => window.macShell.arrangeDesktop(`keep:${k}`) })),
       },
       {
         label: '桌面图标位置',
@@ -969,7 +975,7 @@ function openSubmenu(row, selectFirst = false) {
   let left = r.right + 1;
   if (left + w > window.innerWidth - 6) left = r.left - w - 1;
   let top = r.top - 5;
-  if (top + h > window.innerHeight - 6) top = Math.max(26, window.innerHeight - h - 6);
+  if (top + h > window.innerHeight - 48) top = Math.max(26, window.innerHeight - h - 48); // 底下留阴影的位置
   submenu.style.left = `${Math.round(left)}px`;
   submenu.style.top = `${Math.round(top)}px`;
   syncVib(submenu);

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
@@ -145,6 +146,99 @@ namespace MacGlassBridge
                 if (score > bestScore) { bestScore = score; best = file; }
             }
             return best;
+        }
+
+        // 打包安装的普通程序（ChatGPT、Codex…装在 C:\Program Files\WindowsApps 里）：exe 所在目录读不到图标，
+        // 系统给的是资源管理器的图标。按 exe 找到它的安装包，读 AppxManifest 里这个程序的 Logo 和名字
+        static readonly Dictionary<string, string[]> pkgExeInfoCache = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase);
+        static string[] PackagedExeInfo(string exePath)
+        {
+            if (string.IsNullOrEmpty(exePath)) return null;
+            lock (pkgExeInfoCache)
+            {
+                string[] hit;
+                if (pkgExeInfoCache.TryGetValue(exePath, out hit)) return hit;
+            }
+            string[] res = null;
+            try
+            {
+                int i = exePath.IndexOf("\\WindowsApps\\", StringComparison.OrdinalIgnoreCase);
+                if (i >= 0)
+                {
+                    int start = i + "\\WindowsApps\\".Length;
+                    int end = exePath.IndexOf('\\', start);
+                    if (end > start)
+                    {
+                        string dir = exePath.Substring(0, end);
+                        string rel = exePath.Substring(end + 1).Replace('/', '\\');
+                        string mf = Path.Combine(dir, "AppxManifest.xml");
+                        if (File.Exists(mf))
+                        {
+                            string xml = File.ReadAllText(mf);
+                            string seg = null;
+                            foreach (Match am in Regex.Matches(xml, "<Application\\b[\\s\\S]*?</Application>", RegexOptions.IgnoreCase))
+                            {
+                                var em = Regex.Match(am.Value, "Executable=\"([^\"]+)\"");
+                                if (em.Success && string.Equals(em.Groups[1].Value.Replace('/', '\\'), rel, StringComparison.OrdinalIgnoreCase)) { seg = am.Value; break; }
+                            }
+                            if (seg != null)
+                            {
+                                string logo = "";
+                                foreach (var attr in new[] { "Square44x44Logo", "Square150x150Logo" })
+                                {
+                                    var m = Regex.Match(seg, attr + "=\"([^\"]+)\"");
+                                    if (!m.Success) continue;
+                                    logo = PickLogoFile(dir, m.Groups[1].Value);
+                                    if (logo.Length > 0) { logo = PreferDarkGlyph(logo); break; }
+                                }
+                                var dn = Regex.Match(seg, "VisualElements[^>]*\\sDisplayName=\"([^\"]+)\"");
+                                string name = dn.Success && !dn.Groups[1].Value.StartsWith("ms-resource:", StringComparison.OrdinalIgnoreCase) ? dn.Groups[1].Value.Trim() : "";
+                                res = new[] { logo, name };
+                            }
+                        }
+                    }
+                }
+            }
+            catch { res = null; }
+            lock (pkgExeInfoCache) { pkgExeInfoCache[exePath] = res; }
+            return res;
+        }
+
+        // 安装包里的图标是「白色图形 + 透明底」（给深色任务栏用的）：程序坞会把不是方块的图标放在白底上，白图形就看不见了。
+        // 换成同一个图标给浅色背景用的那张（altform-lightunplated，深色图形）
+        static string PreferDarkGlyph(string file)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(file) || !File.Exists(file)) return file;
+                int opaque = 0, white = 0;
+                using (var bmp = new Bitmap(file))
+                {
+                    int step = Math.Max(1, Math.Min(bmp.Width, bmp.Height) / 64);
+                    for (int y = 0; y < bmp.Height; y += step)
+                        for (int x = 0; x < bmp.Width; x += step)
+                        {
+                            var c = bmp.GetPixel(x, y);
+                            if (c.A < 128) continue;
+                            opaque++;
+                            if (c.R > 215 && c.G > 215 && c.B > 215) white++;
+                        }
+                }
+                if (opaque == 0 || white < opaque * 0.85) return file;
+                string dir = Path.GetDirectoryName(file), fn = Path.GetFileName(file);
+                string alt = fn.IndexOf("altform-unplated", StringComparison.OrdinalIgnoreCase) >= 0
+                    ? Regex.Replace(fn, "altform-unplated", "altform-lightunplated", RegexOptions.IgnoreCase) : "";
+                if (alt.Length > 0 && File.Exists(Path.Combine(dir, alt))) return Path.Combine(dir, alt);
+                string baseName = fn.Split('.')[0];
+                string best = ""; long bestLen = -1;
+                foreach (var f in Directory.GetFiles(dir, baseName + "*lightunplated*.png"))
+                {
+                    long len = new FileInfo(f).Length;
+                    if (len > bestLen) { bestLen = len; best = f; }
+                }
+                return best.Length > 0 ? best : file;
+            }
+            catch { return file; }
         }
 
         static string GetPackagedAppLogo(string aumid)

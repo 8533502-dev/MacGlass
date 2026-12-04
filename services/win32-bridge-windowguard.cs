@@ -63,12 +63,28 @@ namespace MacGlassBridge
             const int WS_CHILD = 0x40000000, WS_CAPTION = 0x00C00000, WS_MINIMIZEBOX = 0x00020000, WS_MAXIMIZEBOX = 0x00010000;
             const int WS_EX_TOOLWINDOW = 0x80, WS_EX_NOACTIVATE = 0x08000000, WS_EX_TRANSPARENT = 0x20;
 
+            // Qt（微信、QQ 新版…）、Chromium / Electron、WPF、WinForms 这类界面框架自己记着窗口是不是隐藏的。
+            // 软件自己藏到托盘的窗口，从外面用 ShowWindow 硬显示出来，看得见，但框架仍当它是隐藏的：
+            // 点什么都没反应、拖也拖不动（从灵动岛 / 程序坞打开微信卡死就是这么来的）。这种窗口只能让软件自己显示
+            public static bool ExternalShowUnsafe(IntPtr h)
+            {
+                string c = ClassOf(h);
+                if (c.Length == 0) return true;
+                foreach (var p in new[] { "Qt", "Chrome_WidgetWin", "HwndWrapper", "WindowsForms", "GLFW", "SDL_app", "FLUTTER", "TXGuiFoundation", "Electron", "Tauri", "WinUIDesktopWin32WindowClass", "Windows.UI.Core" })
+                    if (c.StartsWith(p, StringComparison.OrdinalIgnoreCase)) return true;
+                return false;
+            }
+
             // ---------- 前台 ----------
             public static bool ForceForeground(IntPtr h)
             {
                 if (h == IntPtr.Zero || !IsWindow(h)) return false;
                 if (IsIconic(h)) ShowWindow(h, 9 /* SW_RESTORE */);
-                else if (!IsWindowVisible(h)) ShowWindow(h, 5 /* SW_SHOW */);
+                else if (!IsWindowVisible(h))
+                {
+                    if (ExternalShowUnsafe(h)) return false; // 交给调用方用软件自己的办法打开（点托盘图标等）
+                    ShowWindow(h, 5 /* SW_SHOW */);
+                }
                 if (SetForegroundWindow(h) && GetForegroundWindow() == h) return true;
                 // 系统不让后台进程抢前台：临时把输入队列挂到当前前台窗口和目标窗口上再设（不模拟任何按键）
                 uint pid;
@@ -530,7 +546,7 @@ namespace MacGlassBridge
                     if (height > maxH && maxH > 100)
                         SetWindowPos(h, IntPtr.Zero, u.L, u.T + udy, u.R - u.L, umaxH, flags);
                     else
-                        SetWindowPos(h, IntPtr.Zero, u.L, u.T + udy, 0, 0, flags | 0x0001 /* NOSIZE */);
+                        SetWindowPos(h, IntPtr.Zero, u.L, u.T + udy, u.R - u.L, u.B - u.T, flags | 0x0001 /* NOSIZE；宽高照实填，Photoshop 见到 0×0 会缩成最小 */);
                 }
                 finally { DpiCtx.Leave(oldCtx); }
             }

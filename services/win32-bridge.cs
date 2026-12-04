@@ -471,8 +471,19 @@ namespace MacGlassBridge
                         ListWindows(args.Length > 1 ? int.Parse(args[1]) : 0);
                         break;
                     case "focus":
-                        FocusWindow(new IntPtr(long.Parse(args[1])));
-                        Console.WriteLine("{\"ok\":true}");
+                        {
+                            IntPtr fh = new IntPtr(long.Parse(args[1]));
+                            if (IsWindow(fh) && !IsWindowVisible(fh) && !IsIconic(fh) && WinFix.ExternalShowUnsafe(fh))
+                            {
+                                // 软件自己藏起来的窗口：不硬显示，告诉调用方是哪个进程，让它用托盘图标等正常办法打开
+                                uint fpid; GetWindowThreadProcessId(fh, out fpid);
+                                var fpi = GetProcInfo(fpid);
+                                Console.WriteLine(Json.Serialize(new Dictionary<string, object> { { "ok", false }, { "hidden", true }, { "pid", (long)fpid }, { "exePath", fpi.Path ?? "" }, { "name", fpi.AppName ?? "" } }));
+                                break;
+                            }
+                            FocusWindow(fh);
+                            Console.WriteLine("{\"ok\":true}");
+                        }
                         break;
                     case "minimize":
                         ShowWindow(new IntPtr(long.Parse(args[1])), SW_MINIMIZE);
@@ -576,13 +587,16 @@ namespace MacGlassBridge
                         ListTrayApps(args.Length > 1 ? int.Parse(args[1]) : 0);
                         break;
                     case "wake-app":
-                        WakeApp(
-                            args.Length > 1 ? int.Parse(args[1]) : 0,
-                            args.Length > 2 ? args[2] : "",
-                            args.Length > 3 ? args[3] : "",
-                            args.Length > 4 ? long.Parse(args[4]) : 0
-                        );
-                        Console.WriteLine("{\"ok\":true}");
+                        {
+                            string wr = WakeApp(
+                                args.Length > 1 ? int.Parse(args[1]) : 0,
+                                args.Length > 2 ? args[2] : "",
+                                args.Length > 3 ? args[3] : "",
+                                args.Length > 4 ? long.Parse(args[4]) : 0,
+                                args.Length > 5 && args[5] == "tray-first"
+                            );
+                            Console.WriteLine("{\"ok\":true,\"how\":\"" + wr + "\"}");
+                        }
                         break;
                     case "extract-icon":
                         string exPath = args.Length > 1 ? args[1] : "";
@@ -1799,6 +1813,14 @@ namespace MacGlassBridge
             string cached;
             lock (appNameCache) { if (appNameCache.TryGetValue(exePath, out cached)) return cached; }
             string name = procName;
+            // 打包安装的程序（WindowsApps 里）：用安装包里写的名字（ChatGPT 的 exe 说明写的是 Codex）
+            string[] pkg = null;
+            try { pkg = PackagedExeInfo(exePath); } catch { }
+            if (pkg != null && pkg[1].Length > 0 && pkg[1].Length <= 32)
+            {
+                lock (appNameCache) { appNameCache[exePath] = pkg[1]; }
+                return pkg[1];
+            }
             try
             {
                 var vi = FileVersionInfo.GetVersionInfo(exePath);
@@ -2139,11 +2161,18 @@ namespace MacGlassBridge
             {
                 string safeName = string.Join("_", procName.Split(Path.GetInvalidFileNameChars()));
                 // 商店应用换了取法，用新文件名，旧缓存里的黄色文件夹图标不再用
-                string outFile = Path.Combine(IconCacheDir, safeName + (isShell ? "-v3.png" : "-xl.png"));
+                string[] pkg = isShell ? null : PackagedExeInfo(exePath);
+                bool fromPkg = pkg != null && pkg[0].Length > 0;
+                // 打包安装的程序（WindowsApps 里）换了取法，用新文件名，旧缓存里错拿的资源管理器图标不再用
+                string outFile = Path.Combine(IconCacheDir, safeName + (isShell ? "-v3.png" : fromPkg ? "-pkg2.png" : "-xl.png"));
                 if (File.Exists(outFile)) return outFile;
                 Bitmap best = null;
                 try
                 {
+                    if (fromPkg)
+                    {
+                        try { using (var src = new Bitmap(pkg[0])) best = new Bitmap(src); } catch { best = null; }
+                    }
                     // 商店应用：先直接拿安装包里的 Logo 文件（最可靠），再试资源管理器画的图标
                     if (isShell)
                     {
@@ -2154,8 +2183,9 @@ namespace MacGlassBridge
                         }
                     }
                     if (isShell && best == null) best = GetShellItemImage(exePath, 256);
+                    bool gotPkg = best != null && fromPkg;
                     if (best == null) best = GetSystemIcon(exePath, 4 /* SHIL_JUMBO 256 */);
-                    if (best != null)
+                    if (best != null && !gotPkg)
                     {
                         var r = OpaqueBounds(best);
                         if (r.Width <= 64 && r.Height <= 64) { best.Dispose(); best = null; } // 程序只带小图标
@@ -2209,6 +2239,13 @@ namespace MacGlassBridge
                 { "PowerToys", "PowerToys" }
             };
             if (map.ContainsKey(procName)) return map[procName];
+            // 打包安装的程序：用安装包里写的名字（ChatGPT 的 exe 说明写的是 Codex）
+            try
+            {
+                string[] pkg = PackagedExeInfo(exePath);
+                if (pkg != null && pkg[1].Length > 0 && pkg[1].Length <= 28) return pkg[1];
+            }
+            catch { }
             try
             {
                 if (!string.IsNullOrEmpty(exePath) && File.Exists(exePath))
@@ -2692,7 +2729,8 @@ namespace MacGlassBridge
             SetForegroundWindow(hWnd);
         }
 
-        static void WakeApp(int pid, string appName, string exePath, long hwndVal)
+        // 返回用了哪种办法：shown / need-tray（窗口只能让软件自己打开，调用方去点它的托盘图标）/ hotkey / tray-uia / relaunch / none
+        static string WakeApp(int pid, string appName, string exePath, long hwndVal, bool trayFirst)
         {
             string procName = !string.IsNullOrEmpty(exePath) ? Path.GetFileNameWithoutExtension(exePath) : "";
             bool isWeChat = procName.Equals("Weixin", StringComparison.OrdinalIgnoreCase) ||
@@ -2710,10 +2748,15 @@ namespace MacGlassBridge
             }
             if (hWnd != IntPtr.Zero)
             {
-                if (!IsWindowVisible(hWnd)) ShowWindow(hWnd, SW_SHOW);
-                if (IsIconic(hWnd)) ShowWindow(hWnd, SW_RESTORE);
-                WinFix.ForceForeground(hWnd);
-                if (IsWindowVisible(hWnd)) return;
+                bool hiddenUnsafe = !IsWindowVisible(hWnd) && !IsIconic(hWnd) && WinFix.ExternalShowUnsafe(hWnd);
+                if (!hiddenUnsafe)
+                {
+                    if (!IsWindowVisible(hWnd)) ShowWindow(hWnd, SW_SHOW);
+                    if (IsIconic(hWnd)) ShowWindow(hWnd, SW_RESTORE);
+                    WinFix.ForceForeground(hWnd);
+                    if (IsWindowVisible(hWnd)) return "shown";
+                }
+                else if (trayFirst) return "need-tray"; // MacGlass 的托盘里有它的图标：调用方去点（和用户自己点托盘图标一样）
             }
 
             // Tier 2: For WeChat / Weixin (already logged in, hidden to tray), trigger native global hotkey Ctrl+Alt+W
@@ -2721,13 +2764,13 @@ namespace MacGlassBridge
             if (isWeChat && pid > 0)
             {
                 SendThreeKeyCombo(0x11, 0x12, 0x57); // Ctrl + Alt + W
-                return;
+                return "hotkey";
             }
 
             // Tier 3: 点它在任务栏通知区的图标（和用户自己点一样）
             if (TryInvokeTrayIconByUia(appName, procName))
             {
-                if (WaitMainWindow(exePath, pid, 900)) return;
+                if (WaitMainWindow(exePath, pid, 900)) return "tray-uia";
             }
 
             // Tier 4: 还是没有窗口：再启动一次。正在运行的软件大多只会把自己的窗口拿出来（浏览器会开一个新窗口），和 macOS 点 Dock 图标一样
@@ -2743,7 +2786,9 @@ namespace MacGlassBridge
                     IntPtr w = FindVisibleMainWindowOf(exePath, pid);
                     if (w != IntPtr.Zero) WinFix.ForceForeground(w);
                 }
+                return "relaunch";
             }
+            return "none";
         }
 
         // QQ / TIM / 微信再启动一次会弹出新的登录窗口，不能这么做

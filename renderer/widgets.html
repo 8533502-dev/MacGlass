@@ -279,7 +279,8 @@
 
     /* 正在播放 */
     .w-music { color: #fff; display: flex; gap: 14px; padding: 14px; height: 100%; }
-    .w-music-bg { position: absolute; inset: 0; background: linear-gradient(145deg, #fa5c74 0%, #c9346a 55%, #7a2c6e 100%); z-index: 0; transition: opacity 0.65s cubic-bezier(0.4, 0, 0.2, 1); }
+    /* 和 macOS「正在播放」一样：底色取自专辑封面（下面的模糊大图）；没有封面时是中性的深灰，不用整块粉红 */
+    .w-music-bg { position: absolute; inset: 0; background: linear-gradient(160deg, #48484c 0%, #2c2c2f 55%, #1d1d20 100%); z-index: 0; transition: opacity 0.65s cubic-bezier(0.4, 0, 0.2, 1); }
     .w-music-bg img { position: absolute; inset: -30px; width: calc(100% + 60px); height: calc(100% + 60px); object-fit: cover; filter: blur(26px) saturate(1.3) brightness(0.62); opacity: 0; transition: opacity 0.3s ease; }
     .w-music-bg img.show { opacity: 1; }
     .w-music > *:not(.w-music-bg) { position: relative; z-index: 1; }

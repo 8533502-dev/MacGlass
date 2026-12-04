@@ -549,8 +549,8 @@ async function toggleDownloadsStack(anchorEl) {
   }
   const bottom = popupBottom();
   dlPopover.style.bottom = `${bottom}px`;
-  dlPopover.style.maxHeight = `${Math.max(80, window.innerHeight - bottom - 6)}px`;
-  grid.style.maxHeight = `${Math.max(40, window.innerHeight - bottom - 6 - 44)}px`;
+  dlPopover.style.maxHeight = `${Math.max(80, window.innerHeight - bottom - 30)}px`;
+  grid.style.maxHeight = `${Math.max(40, window.innerHeight - bottom - 30 - 44)}px`;
   const cx = anchorCenterX(anchorEl);
   dlPopover.style.left = `${Math.round(clamp(cx - 176, 8, window.innerWidth - 360))}px`;
   dlPopover.style.right = 'auto';
@@ -705,6 +705,7 @@ document.addEventListener('mouseup', (e) => {
   if (run) run(e);
 }, true);
 
+if (window.macShell.onMenuEscPressed) window.macShell.onMenuEscPressed(() => { if (ctxOpen) hideContextMenu(); });
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     if (ctxOpen) hideContextMenu();
@@ -771,7 +772,7 @@ function openSubmenu(row, actions) {
   ctxSub.style.bottom = 'auto';
   ctxSub.style.top = '0px';
   ctxSub.style.left = '0px';
-  ctxSub.style.maxHeight = `${window.innerHeight - 8}px`;
+  ctxSub.style.maxHeight = `${window.innerHeight - 30}px`;
   ctxSub.classList.add('visible');
   const rr = row.getBoundingClientRect();
   const mr = ctxMenu.getBoundingClientRect();
@@ -779,7 +780,7 @@ function openSubmenu(row, actions) {
   const h = ctxSub.offsetHeight;
   let left = mr.right - 3;
   if (left + w > window.innerWidth - 4) left = mr.left - w + 3;
-  const top = clamp(rr.top - 5, 4, window.innerHeight - h - 4);
+  const top = clamp(rr.top - 5, 26, window.innerHeight - h - 4);
   ctxSub.style.left = `${Math.round(left)}px`;
   ctxSub.style.top = `${Math.round(top)}px`;
 }
@@ -810,13 +811,15 @@ function showContextMenu(anchorEl, actions, press) {
   const iconTop = sl ? g.tileBottom - T * (sl.s || 1) : g.shellTop;
   const bottom = Math.max(popupBottom(), Math.round(window.innerHeight - iconTop + T * 0.14));
   ctxMenu.style.bottom = `${bottom}px`;
-  ctxMenu.style.maxHeight = `${Math.max(60, window.innerHeight - bottom - 4)}px`;
+  ctxMenu.style.maxHeight = `${Math.max(60, window.innerHeight - bottom - 26)}px`; // 上面留阴影的位置
   ctxMenu.style.left = '0px';
   ctxMenu.classList.add('visible');
   const w = ctxMenu.offsetWidth;
   const cx = sl ? g.shellLeft + (sl.curL + sl.curR) / 2 : anchorCenterX(anchorEl);
   ctxMenu.style.left = `${Math.round(clamp(cx - w / 2, 6, window.innerWidth - w - 6))}px`;
   ctxOpen = true;
+  // 程序坞窗口不抢焦点，键盘按键到不了这里：借全局的 Esc（和菜单栏菜单一样），按 Esc 关菜单
+  try { if (window.macShell.setMenuEsc) window.macShell.setMenuEsc(true); } catch { }
   lay.freeze = true;
   ctxPress = press ? { button: press.button, at: performance.now(), x: press.clientX, y: press.clientY } : null;
   dockShell.classList.add('ctx-open');
@@ -829,6 +832,7 @@ function hideContextMenu() {
   if (!ctxOpen && !ctxMenu.classList.contains('visible')) return;
   ctxMenu.classList.remove('visible');
   closeSubmenu();
+  if (ctxOpen) { try { if (window.macShell.setMenuEsc) window.macShell.setMenuEsc(false); } catch { } }
   ctxOpen = false;
   lay.freeze = false;
   ctxPress = null;
@@ -1010,6 +1014,7 @@ function computeModel() {
     r: recentGroups.map((grp) => [grp[0].processName, grp[0].appName || '', grp.map((w) => `${w.hwnd}:${w.isMinimized ? 1 : 0}`).join(',')]),
     m: minimizedWins.map((w) => [w.hwnd, w.iconPath, w.thumbPath || '']),
     t: trashCount > 0 ? 1 : 0,
+    rq: recentQuit.map((e) => e.proc).join(','),
     sd: stackName(),
     tc: trashCount,
     g: [[...genieIncoming.keys()], [...genieHidden], [...genieLeaving.keys()]],
@@ -1337,6 +1342,38 @@ function isFgWin(w) {
   return Boolean(w.isForeground);
 }
 
+// 和 macOS 一样点程序坞上的应用：切到这个应用；已经在用它了（窗口在前台）就什么都不做（不会像 Windows 任务栏那样最小化）；
+// 窗口全都最小化了就还原最近最小化的那个
+function dockClickApp(wins, mainWin, anchorX) {
+  hideWinPopover();
+  const visible = wins.filter((w) => !w.isMinimized);
+  if (visible.length) {
+    if (visible.some(isFgWin)) return;
+    const w = mainWin && !mainWin.isMinimized ? mainWin : visible[0];
+    window.macShell.focusWindow(w.hwnd, anchorX);
+    return;
+  }
+  const w = wins.slice().sort((a, b) => (minSince.get(String(b.hwnd)) || 0) - (minSince.get(String(a.hwnd)) || 0))[0];
+  if (w) window.macShell.focusWindow(w.hwnd, anchorX);
+}
+
+// 和 macOS「在程序坞中显示最近使用的 App」一样：没固定的应用退出后，图标留在中间这一段（没有小圆点），最多 3 个，点一下再打开
+const RECENT_QUIT_KEY = 'mg.dock.recentQuit';
+let recentQuit = [];
+try { recentQuit = (JSON.parse(localStorage.getItem(RECENT_QUIT_KEY) || '[]') || []).filter((e) => e && e.proc && e.exe).slice(0, 3); } catch { recentQuit = []; }
+const recentInfo = new Map(); // 正在运行、没固定的应用：proc → { proc, name, exe, iconPath }
+let quitCheckTimer = 0;
+function scheduleQuitCheck() {
+  if (quitCheckTimer) return;
+  quitCheckTimer = setTimeout(() => { quitCheckTimer = 0; renderDock(true); }, 4200);
+}
+function saveRecentQuit() { try { localStorage.setItem(RECENT_QUIT_KEY, JSON.stringify(recentQuit)); } catch { } }
+function removeRecentQuit(proc) {
+  recentQuit = recentQuit.filter((e) => e.proc !== proc);
+  saveRecentQuit();
+  renderDock(true);
+}
+
 let recentSeen = false; // 第一次画 Dock 时不播进场动画
 function renderDock(force = false) {
   if (!appState) return;
@@ -1383,22 +1420,8 @@ function renderDock(force = false) {
       noBounce: app.target === '__spotlight__', // 启动台是浮层，不弹跳
       onClick: () => {
         const anchorX = Math.round(anchorCenterX(item));
-        if (matchingWins.length > 1) {
-          if (matchingWin && !isFgWin(matchingWin)) {
-            hideWinPopover();
-            window.macShell.focusWindow(matchingWin.hwnd, anchorX);
-          } else {
-            showWinPopover(item, matchingWins);
-          }
-          return;
-        }
-        if (matchingWin && app.target !== '__spotlight__') {
-          const isActiveNow = isFgWin(matchingWin);
-          if (isActiveNow && !matchingWin.isMinimized) {
-            window.macShell.minimizeWindow(matchingWin.hwnd, anchorX);
-          } else {
-            window.macShell.focusWindow(matchingWin.hwnd, anchorX);
-          }
+        if (matchingWins.length && app.target !== '__spotlight__') {
+          dockClickApp(matchingWins, matchingWin, anchorX);
         } else if (matchingTray && app.target !== '__spotlight__') {
           window.macShell.wakeApp(matchingTray.pid, matchingTray.name, matchingTray.exePath, matchingTray.hwnd);
         } else {
@@ -1446,9 +1469,34 @@ function renderDock(force = false) {
   const oldKeys = oldRecent.map((e) => e.dataset.key);
   const hadRecent = divRecent.style.display === 'block';
   zoneRecent.innerHTML = '';
-  divRecent.style.display = model.recentGroups.length > 0 ? 'block' : 'none';
+  // 刚退出的（上次还在运行、这次没了，也没被固定）：记进「最近使用」
+  const runningProcs = new Set(model.recentGroups.map((g) => (g[0].processName || '').toLowerCase()));
+  const pinnedProcs = new Set(model.pinnedEntries.map((e) => (e.app.processMatch || '').toLowerCase()).filter(Boolean));
+  // 窗口一时不在列表里（程序卡了一下、正在滑动）不算退出：消失超过 4 秒才算；缩到托盘里还在运行的（微信关掉窗口）也不算
+  const trayProcs = new Set((trayApps || []).map((t) => (t.processName || '').toLowerCase()).filter(Boolean));
+  let rqChanged = false;
+  const nowMs = Date.now();
+  for (const [proc, info] of [...recentInfo]) {
+    if (runningProcs.has(proc)) { info.goneAt = 0; continue; }
+    if (!info.goneAt) info.goneAt = nowMs;
+    if (nowMs - info.goneAt < 4000) { scheduleQuitCheck(); continue; }
+    recentInfo.delete(proc);
+    if (pinnedProcs.has(proc) || trayProcs.has(proc) || !info.exe) continue;
+    recentQuit = [info, ...recentQuit.filter((e) => e.proc !== proc)].slice(0, 3);
+    rqChanged = true;
+  }
+  model.recentGroups.forEach((g) => {
+    const w0 = g[0];
+    const proc = (w0.processName || '').toLowerCase();
+    if (proc) recentInfo.set(proc, { proc, name: w0.appName || w0.processName, exe: isPathLike(w0.exePath) ? w0.exePath : '', iconPath: w0.iconPath || '', goneAt: 0 });
+  });
+  const rqBefore = recentQuit.length;
+  recentQuit = recentQuit.filter((e) => !runningProcs.has(e.proc) && !pinnedProcs.has(e.proc));
+  if (rqChanged || recentQuit.length !== rqBefore) saveRecentQuit();
+  const rqShown = recentQuit.filter((e) => !trayProcs.has(e.proc)).slice(0, 3);
+  divRecent.style.display = model.recentGroups.length + rqShown.length > 0 ? 'block' : 'none';
   divRecent.classList.remove('dock-enter', 'dock-leave');
-  if (animOk && !hadRecent && model.recentGroups.length > 0) divRecent.classList.add('dock-enter');
+  if (animOk && !hadRecent && model.recentGroups.length + rqShown.length > 0) divRecent.classList.add('dock-enter');
   model.recentGroups.forEach((grp) => {
     const w = grp.find((x) => x.isForeground) || grp.find((x) => !x.isMinimized) || grp[0];
     const appName = w.appName || w.processName;
@@ -1459,22 +1507,7 @@ function renderDock(force = false) {
       iconDataUrl: w.iconDataUrl,
       isRunning: true,
       onClick: () => {
-        const anchorX = Math.round(anchorCenterX(item));
-        if (grp.length > 1) {
-          if (!isFgWin(w)) {
-            hideWinPopover();
-            window.macShell.focusWindow(w.hwnd, anchorX);
-          } else {
-            showWinPopover(item, grp);
-          }
-          return;
-        }
-        const isActiveNow = isFgWin(w);
-        if (isActiveNow && !w.isMinimized) {
-          window.macShell.minimizeWindow(w.hwnd, anchorX);
-        } else {
-          window.macShell.focusWindow(w.hwnd, anchorX);
-        }
+        dockClickApp(grp, w, Math.round(anchorCenterX(item)));
       },
       onContextMenu: (anchorEl, ev) => {
         const actions = appMenuActions({
@@ -1505,6 +1538,42 @@ function renderDock(force = false) {
     }
     zoneRecent.appendChild(item);
   });
+  // 最近用过、已经退出的：图标留着，没有小圆点（键和运行时一样，退出时图标原地留下，不会缩掉再长出来）
+  rqShown.forEach((e) => {
+    const key = `run:${e.proc}`;
+    const launch = (el) => {
+      const tray = trayApps.find((t) => (t.processName || '').toLowerCase() === e.proc);
+      if (tray) { window.macShell.wakeApp(tray.pid, tray.name, tray.exePath, tray.hwnd); return; }
+      startBounce(el, key);
+      window.macShell.launchTarget(e.exe);
+    };
+    const item = createDockItem({
+      key,
+      name: e.name,
+      iconPath: e.iconPath,
+      isRunning: false,
+      onClick: () => launch(item),
+      onContextMenu: (anchorEl, ev) => {
+        const actions = appMenuActions({
+          name: e.name,
+          wins: [],
+          pinned: false,
+          onKeepToggle: () => { window.macShell.pinApp({ name: e.name, target: e.exe, processMatch: e.proc, iconPath: e.iconPath }); removeRecentQuit(e.proc); },
+          revealPath: e.exe,
+          loginTarget: e.exe,
+          openRun: () => launch(anchorEl),
+          altKey: Boolean(ev && ev.altKey),
+        });
+        actions.push({ sep: true }, { label: '从程序坞中移除', run: () => removeRecentQuit(e.proc) });
+        showContextMenu(anchorEl, actions);
+      },
+    });
+    if (animOk && !oldKeys.includes(key)) {
+      item.classList.add('dock-enter');
+      setTimeout(() => item.classList.remove('dock-enter'), 480);
+    }
+    zoneRecent.appendChild(item);
+  });
   if (animOk) {
     const newKeys = new Set([...zoneRecent.children].map((e) => e.dataset.key));
     let ghosts = 0;
@@ -1516,7 +1585,7 @@ function renderDock(force = false) {
       ghosts++;
       setTimeout(() => { if (el.parentNode) el.remove(); }, 400);
     });
-    if (ghosts && model.recentGroups.length === 0) {
+    if (ghosts && model.recentGroups.length + rqShown.length === 0) {
       // 最后一个也退出了：分隔线跟着收起
       divRecent.style.display = 'block';
       divRecent.classList.add('dock-leave');

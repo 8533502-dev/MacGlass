@@ -727,7 +727,7 @@ namespace MacGlassBridge
                 {
                     RECTI gr;
                     if (!GetWindowRectRaw(g, out gr)) continue;
-                    SetWindowPos(g, IntPtr.Zero, gr.Left + dx, gr.Top + dy, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                    SetWindowPos(g, IntPtr.Zero, gr.Left + dx, gr.Top + dy, gr.Right - gr.Left, gr.Bottom - gr.Top, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
                 }
             }
 
@@ -2060,7 +2060,7 @@ namespace MacGlassBridge
                 HiddenInfo info;
                 Guard.Disarm();
                 if (s != null && s.Info.TryGetValue(popup, out info))
-                    SetWindowPos(popup, IntPtr.Zero, info.Rect.Left, info.Rect.Top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                    SetWindowPos(popup, IntPtr.Zero, info.Rect.Left, info.Rect.Top, info.Rect.Right - info.Rect.Left, info.Rect.Bottom - info.Rect.Top, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
                 Thread.Sleep(16);
                 var lp = new IntPtr(((p.Y & 0xFFFF) << 16) | (p.X & 0xFFFF));
                 PostMessageW(popup, 0x0200 /* WM_MOUSEMOVE */, IntPtr.Zero, lp);

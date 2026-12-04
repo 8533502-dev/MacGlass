@@ -61,7 +61,7 @@ function openSub(row) {
   const r = row.getBoundingClientRect();
   const w = subEl.offsetWidth;
   const left = layout && layout.subOnRight ? r.right + 1 : r.left - w - 1;
-  const top = Math.max(2, Math.min(r.top - 5, window.innerHeight - subEl.offsetHeight - 2));
+  const top = Math.max(20, Math.min(r.top - 5, window.innerHeight - subEl.offsetHeight - 40)); // 四周留阴影的位置
   subEl.style.left = `${Math.max(0, left)}px`;
   subEl.style.top = `${top}px`;
 }
@@ -103,14 +103,14 @@ function measure() {
   const mw = menuEl.offsetWidth;
   const mh = menuEl.offsetHeight;
   let sw = 0, sh = 0, rowY = 0;
-  const owner = [...menuEl.querySelectorAll('.row')].find((r) => r._item.submenu);
-  if (owner) {
-    rowY = owner.offsetTop;
+  // 每个子菜单都量：取最宽的、最往下伸的，窗口才留得够（不然后面的子菜单被挤到窗口边，阴影切成方块）
+  for (const owner of [...menuEl.querySelectorAll('.row')].filter((r) => r._item.submenu)) {
     fill(subEl, owner._item.submenu, 1);
     subEl.classList.add('visible');
-    sw = subEl.offsetWidth;
-    sh = subEl.offsetHeight;
+    const w = subEl.offsetWidth, h = subEl.offsetHeight;
     subEl.classList.remove('visible');
+    sw = Math.max(sw, w);
+    if (owner.offsetTop + h >= rowY + sh) { rowY = owner.offsetTop; sh = h; }
   }
   menuEl.classList.remove('visible');
   return { mw, mh, sw, sh, rowY };

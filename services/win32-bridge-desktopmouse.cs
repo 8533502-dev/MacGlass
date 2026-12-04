@@ -62,6 +62,37 @@ namespace MacGlassBridge
             static volatile bool tapAll;
             static IntPtr minHwnd = IntPtr.Zero, minTarget = IntPtr.Zero;
             [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr h, uint flags);
+            [DllImport("user32.dll")] static extern IntPtr GetShellWindow();
+            [DllImport("user32.dll", EntryPoint = "SetWindowPos")] static extern bool SetWindowPosDM(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint f);
+
+            // 点了桌面（墙纸 / 图标）以后，系统会把桌面窗口（Progman）提到桌面小组件上面（用 Wallpaper Engine 这类动态墙纸时必现），
+            // 小组件就整个看不见了。点完把桌面窗口放回最底下（它本来就该在最底下）
+            static int shellFixPending;
+            static void ShellToBottomSoon()
+            {
+                if (Interlocked.Exchange(ref shellFixPending, 1) == 1) return;
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    try
+                    {
+                        foreach (int ms in new[] { 120, 350 })
+                        {
+                            Thread.Sleep(ms);
+                            IntPtr sh = GetShellWindow();
+                            if (sh != IntPtr.Zero) SetWindowPosDM(sh, new IntPtr(1) /* HWND_BOTTOM */, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010 /* NOSIZE NOMOVE NOACTIVATE */);
+                        }
+                    }
+                    catch { }
+                    finally { Interlocked.Exchange(ref shellFixPending, 0); }
+                });
+            }
+            static bool OnDesktop(PT p)
+            {
+                IntPtr h = WindowFromPoint(p);
+                if (h == IntPtr.Zero) return false;
+                string c = ClassOf(GetAncestor(h, 2));
+                return c == "Progman" || c == "WorkerW";
+            }
             [DllImport("user32.dll")] static extern bool IsZoomed(IntPtr h);
             [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
             [DllImport("user32.dll")] static extern int GetWindowLongW(IntPtr h, int i);
@@ -443,6 +474,7 @@ namespace MacGlassBridge
                             lDownTime = m.time;
                         }
                     }
+                    if ((msg == WM_LBUTTONUP || msg == WM_RBUTTONUP) && OnDesktop(m.pt)) ShellToBottomSoon();
                     if (msg == WM_LBUTTONUP)
                     {
                         WinFix.OnMouseUp();
