@@ -36,6 +36,10 @@
 /* 灵动岛紧凑态 / 最小圆：有新消息 */
 .ic-glyph.ic-msg { position: relative; display: grid; place-items: center; }
 .ic-glyph.ic-msg img, .ic-glyph.ic-msg span { display: block; }
+.ic-msgstack { display: flex; align-items: center; }
+.ic-msgic { position: relative; display: grid; place-items: center; border-radius: 5px; box-shadow: 0 0 0 1.5px #000; background: #000; }
+.ic-msgic + .ic-msgic { margin-left: -4px; }
+.ic-msgic img, .ic-msgic span { display: block; }
 .ic-msgtxt { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 600; color: #fff; white-space: nowrap; }
 .ic-msgtxt i { font-style: normal; min-width: 8px; height: 8px; border-radius: 4px; background: #ff453a; font-size: 10px; line-height: 14px; }
 .ic-msgtxt i:not(:empty) { height: 14px; min-width: 14px; padding: 0 4px; border-radius: 7px; text-align: center; }
@@ -227,7 +231,11 @@ input.hin[type="date"], input.hin[type="time"] { color-scheme: dark; padding-rig
 .fc-dots { display: flex; gap: 4px; }
 .fc-dots i { width: 6px; height: 6px; border-radius: 50%; background: rgba(255,255,255,.15); }
 .fc-dots i.on { background: var(--c-orange); }
-.wt-top { display: flex; gap: 14px; align-items: center; }
+/* 喝水卡：圆环、数字、按钮、杯子、记录竖着排在中间（和左边专注卡一样居中，不再挤在上半截、中间一大块空） */
+.wt-mid { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; min-height: 0; }
+.wt-top { display: flex; flex-direction: column; gap: 10px; align-items: center; text-align: center; }
+.wt-top .hrow { justify-content: center; }
+.wt-mid .wt-cups, .wt-mid .wt-log { justify-content: center; }
 .wt-num { font-size: 26px; font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1.1; }
 .wt-num small { font-size: 12px; color: var(--t2); font-weight: 500; margin-left: 3px; }
 .wt-sub { font-size: 11.5px; color: var(--t2); margin-top: 2px; }
@@ -319,6 +327,8 @@ input.hin[type="date"], input.hin[type="time"] { color-scheme: dark; padding-rig
 .sf-item { position: relative; border-radius: 12px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 5px; padding: 6px; cursor: default; transition: background 0.15s ease; }
 .sf-item:hover { background: rgba(255, 255, 255, 0.08); }
 .sf-item img, .sf-item .ph { width: 44px; height: 44px; object-fit: contain; }
+/* 内容缩略图（图片、视频、PDF）：保持原比例、细白边加淡阴影，和 macOS 访达里的缩略图一样 */
+.sf-item img.thumb { width: auto; height: auto; max-width: 44px; max-height: 44px; border: 1.5px solid #fff; border-radius: 2px; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.45), 0 0 0 0.5px rgba(0, 0, 0, 0.25); background: #fff; }
 .sf-item .ph { display: grid; place-items: center; color: var(--t2); }
 .sf-item .nm { font-size: 11px; text-align: center; max-width: 100%; overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; line-height: 13px; word-break: break-all; }
 .sf-item .x { position: absolute; top: 3px; right: 3px; width: 18px; height: 18px; border-radius: 9px; padding: 0; opacity: 0; background: rgba(60,60,64,.95); }
@@ -337,6 +347,8 @@ input.hin[type="date"], input.hin[type="time"] { color-scheme: dark; padding-rig
 .mail-wrap { gap: 10px; width: 100%; }
 .mail-side { width: 250px; flex-shrink: 0; gap: 8px; }
 .mail-main { flex: 1; min-width: 0; gap: 8px; }
+.mail-accbtn { height: 22px; padding: 0 8px; gap: 5px; font-size: 11.5px; margin-right: 8px; position: relative; max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mail-accbtn .dot { position: absolute; top: 3px; right: 3px; width: 6px; height: 6px; border-radius: 50%; background: #ff453a; }
 .mail-form { display: flex; flex-direction: column; gap: 7px; padding: 10px; border-radius: 12px; background: rgba(255,255,255,.06); margin-bottom: 8px; }
 .mail-err { font-size: 11.5px; color: #ff6961; line-height: 1.45; }
 .mail-acc { padding: 9px 10px; border-radius: 11px; background: rgba(255,255,255,.045); margin-bottom: 6px; }
@@ -364,6 +376,7 @@ input.hin[type="date"], input.hin[type="time"] { color-scheme: dark; padding-rig
 .ai-wrap { width: 100%; }
 .ai-grid { display: grid; grid-template-columns: repeat(3, 1fr); grid-auto-rows: min-content; gap: 10px; width: 100%; align-content: start; }
 .ai-card { gap: 8px; min-height: 176px; }
+.ai-card.mm-card { grid-column: 1 / -1; min-height: 0; }
 .ai-logo { width: 22px; height: 22px; border-radius: 7px; display: grid; place-items: center; color: #fff; font-size: 12px; font-weight: 700; flex-shrink: 0; }
 .ai-tag { font-size: 10.5px; font-weight: 600; padding: 1px 6px; border-radius: 5px; background: rgba(255,255,255,.12); color: var(--t2); text-transform: capitalize; }
 .ai-q .t { display: flex; justify-content: space-between; font-size: 12px; color: var(--t2); }
@@ -383,3 +396,20 @@ input.hin[type="date"], input.hin[type="time"] { color-scheme: dark; padding-rig
 .sub-cal.off { opacity: .45; text-decoration: line-through; }
 .hub-toast { position: absolute; left: 50%; bottom: 8px; transform: translateX(-50%) translateY(6px); opacity: 0; pointer-events: none; padding: 6px 12px; border-radius: 10px; background: rgba(50, 50, 54, 0.96); font-size: 12px; box-shadow: 0 8px 20px rgba(0,0,0,.45); transition: opacity .2s ease, transform .25s cubic-bezier(.2,.9,.3,1.2); z-index: 20; white-space: nowrap; }
 .hub-toast.on { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+/* 消息板块：按应用一张卡，每张最近 4 条（谁 + 时间 / 内容两行） */
+.msg-grid { display: grid; grid-template-columns: repeat(2, 1fr); grid-auto-rows: min-content; gap: 10px; width: 100%; align-content: start; }
+.msg-card { gap: 6px; min-height: 0; }
+.msg-card.msg-empty { grid-column: 1 / -1; padding: 28px 16px; }
+/* 只有一个应用：卡片占满整行；单数个时最后一张也占满，不在右边留半块空 */
+.msg-grid > .msg-card:last-child:nth-child(odd) { grid-column: 1 / -1; }
+.msg-app { display: inline-flex; width: 18px; height: 18px; margin-right: 6px; flex-shrink: 0; }
+.msg-app img { width: 18px; height: 18px; object-fit: contain; }
+.msg-ic { width: 18px; height: 18px; border-radius: 5px; display: grid; place-items: center; color: #fff; }
+.msg-items { display: flex; flex-direction: column; gap: 2px; }
+.msg-item { padding: 6px 8px; margin: 0 -8px; border-radius: 9px; cursor: default; transition: background-color 0.15s ease; }
+.msg-item:hover { background: rgba(255, 255, 255, 0.07); }
+.msg-top { display: flex; align-items: baseline; gap: 8px; }
+.msg-top b { flex: 1; min-width: 0; font-size: 12.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.msg-top span { font-size: 11px; color: var(--t3); flex-shrink: 0; }
+.msg-body { font-size: 12px; color: var(--t2); line-height: 1.4; margin-top: 1px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }

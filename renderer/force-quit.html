@@ -11,7 +11,8 @@
       --fq-sheen: linear-gradient(180deg, rgba(255, 255, 255, 0.06) 0%, rgba(255, 255, 255, 0) 60px);
       --fq-hair: rgba(255, 255, 255, 0.14);
       --fq-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.14);
-      --fq-shadow: 0 18px 44px rgba(0, 0, 0, 0.5), 0 2px 8px rgba(0, 0, 0, 0.3);
+      /* 窗口四周只留了 12px 透明边：阴影要收在这 12px 里，不然被窗口边界切成一个方方的黑框 */
+      --fq-shadow: 0 3px 9px rgba(0, 0, 0, 0.42), 0 0 0 0.5px rgba(0, 0, 0, 0.5);
       --fq-text: rgba(255, 255, 255, 0.9);
       --fq-text-2: rgba(235, 235, 245, 0.6);
       --fq-list: rgba(22, 22, 24, 0.7);
@@ -28,7 +29,7 @@
       --fq-sheen: linear-gradient(180deg, rgba(255, 255, 255, 0.6) 0%, rgba(255, 255, 255, 0) 60px);
       --fq-hair: rgba(0, 0, 0, 0.12);
       --fq-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.9);
-      --fq-shadow: 0 18px 44px rgba(0, 0, 0, 0.2), 0 2px 8px rgba(0, 0, 0, 0.1);
+      --fq-shadow: 0 3px 9px rgba(0, 0, 0, 0.18), 0 0 0 0.5px rgba(0, 0, 0, 0.16);
       --fq-text: rgba(0, 0, 0, 0.85);
       --fq-text-2: rgba(60, 60, 67, 0.65);
       --fq-list: #ffffff;

@@ -36,6 +36,60 @@ const leavingTodos = new Set();
 let poppedTodo = { id: '', at: 0 };
 let mediaPendingAt = 0;
 
+// ── 灵动岛里的日程（自己建的 + 订阅的日历）：日历小组件显示「接下来」，和 macOS 的日历小组件一样 ──
+const evStore = { own: [], sub: [], ver: 0 };
+const p2w = (n) => String(n).padStart(2, '0');
+const ymdOf = (d) => `${d.getFullYear()}-${p2w(d.getMonth() + 1)}-${p2w(d.getDate())}`;
+// 天气小组件没单独设城市时，用灵动岛「天气」里的城市（同一台电脑别显示两个城市）
+let hubWxCity = null;
+const validCity = (c) => (c && Number.isFinite(Number(c.lat)) && Number.isFinite(Number(c.lon)) ? c : null);
+async function loadEvents() {
+  try {
+    const h = await window.macShell.hub('load');
+    evStore.own = Array.isArray(h && h.events) ? h.events : [];
+    const c = validCity(h && h.weather && h.weather.city);
+    if (c && (!hubWxCity || hubWxCity.lat !== c.lat || hubWxCity.lon !== c.lon)) { hubWxCity = c; if (typeof broadcastUpdate === 'function') broadcastUpdate('weather'); }
+  } catch { }
+  try { const c = await window.macShell.hub('cal-state'); evStore.sub = (c && Array.isArray(c.events)) ? c.events : evStore.sub; } catch { }
+  evStore.ver++;
+}
+if (window.macShell.onHubData) window.macShell.onHubData((m) => {
+  if (m && m.key === 'events') { evStore.own = Array.isArray(m.value) ? m.value : []; evStore.ver++; }
+  if (m && m.key === 'weather') { const c = validCity(m.value && m.value.city); if (c) { hubWxCity = c; if (typeof broadcastUpdate === 'function') broadcastUpdate('weather'); } }
+});
+if (window.macShell.onHubCalsync) window.macShell.onHubCalsync((st) => { if (st && Array.isArray(st.events)) { evStore.sub = st.events; evStore.ver++; } });
+loadEvents();
+setInterval(loadEvents, 10 * 60 * 1000);
+// 和灵动岛同一套重复规则
+function evOccurs(ev, d) {
+  const ds = ymdOf(d);
+  if (!ev || !ev.date || ds < ev.date) return false;
+  if (Array.isArray(ev.skip) && ev.skip.includes(ds)) return false;
+  const [y, m, dd] = String(ev.date).split('-').map(Number);
+  const b = new Date(y, (m || 1) - 1, dd || 1);
+  switch (ev.repeat) {
+    case 'daily': return true;
+    case 'weekdays': return d.getDay() > 0 && d.getDay() < 6;
+    case 'weekly': return b.getDay() === d.getDay();
+    case 'monthly': return b.getDate() === d.getDate();
+    case 'yearly': return b.getMonth() === d.getMonth() && b.getDate() === d.getDate();
+    default: return ds === ev.date;
+  }
+}
+// 今天还没结束的日程：全天的在前，其余按开始时间
+function upNext(now) {
+  const hm = `${p2w(now.getHours())}:${p2w(now.getMinutes())}`;
+  return evStore.own.concat(evStore.sub)
+    .filter((e) => evOccurs(e, now) && (e.allDay || !(e.end || e.start) || String(e.end || e.start) > hm))
+    .sort((a, b) => (a.allDay === b.allDay ? String(a.start || '').localeCompare(String(b.start || '')) : a.allDay ? -1 : 1));
+}
+function evRows(list, max) {
+  const shown = list.slice(0, max);
+  let html = shown.map((e) => `<div class="w-ev" style="--ev:${esc(e.color || '#0a84ff')}"><i></i><div class="w-ev-b"><div class="w-ev-t">${esc(e.title || '（无标题）')}</div><div class="w-ev-s">${e.allDay ? '全天' : esc([e.start, e.end].filter(Boolean).join(' – '))}${e.location ? ` · ${esc(e.location)}` : ''}</div></div></div>`).join('');
+  if (list.length > max) html += `<div class="w-ev-more">还有 ${list.length - max} 个日程</div>`;
+  return html;
+}
+
 const WEEKDAYS = ['星期日', '星期一', '星期二', '星期三', '星期四', '星期五', '星期六'];
 const WEEK_SHORT = ['日', '一', '二', '三', '四', '五', '六'];
 const MONTHS = ['一月', '二月', '三月', '四月', '五月', '六月', '七月', '八月', '九月', '十月', '十一月', '十二月'];
@@ -246,7 +300,7 @@ const BUILDERS = {
   },
 
   calendar(size, opts) {
-    const today = () => h('div', 'w-cal w-pad', '<div class="w-cal-week"></div><div class="w-cal-day"></div><div class="w-cal-month"></div><div class="w-cal-lunar"></div>');
+    const today = () => h('div', 'w-cal w-pad', '<div class="w-cal-week"></div><div class="w-cal-day"></div><div class="w-cal-month"></div><div class="w-cal-lunar"></div><div class="w-cal-evs"></div>');
     let card;
     if (size === 's') card = today();
     else if (size === 'm') {
@@ -257,12 +311,25 @@ const BUILDERS = {
       card = h('div', 'w-cal-l');
       card.appendChild(h('div', 'w-cal-l-head', '<div class="w-cal-day"></div><div><div class="w-cal-week"></div><div class="w-cal-month"></div></div><div class="w-cal-lunar"></div>'));
       card.appendChild(h('div', 'w-month', '<div class="w-month-grid"></div>'));
+      card.appendChild(h('div', 'w-cal-evs'));
     }
     let key = '';
+    let evKey = '';
+    // 日程（灵动岛里建的 + 订阅的日历）：有今天还没结束的就显示「接下来」，没有就照旧显示月份和农历
+    const paintEvents = (now) => {
+      const list = opts.events === false ? [] : upNext(now);
+      const k = JSON.stringify(list.map((e) => [e.title, e.start, e.end, e.color, e.allDay, e.location]));
+      if (k === evKey) return;
+      evKey = k;
+      const max = size === 'l' ? 3 : 2;
+      card.classList.toggle('has-evs', list.length > 0);
+      card.querySelectorAll('.w-cal-evs').forEach((e) => { e.innerHTML = list.length ? evRows(list, max) : ''; });
+    };
     return {
       card,
       update() {
         const now = nowDate();
+        paintEvents(now);
         const k = now.toDateString();
         if (k === key) return; // 每秒检查一次，过了午夜就翻到新的一天
         key = k;
@@ -295,6 +362,17 @@ const BUILDERS = {
   },
 
   reminders(size, opts, ctx) {
+    // 日期那一行（灵动岛「待办」里设的日期 / 时间）：今天 14:00、明天、12月8日；过了就是红色
+    const dueLine = (t) => {
+      if (!t.due) return '';
+      const now = nowDate();
+      const today = ymdOf(now);
+      const tm = new Date(now); tm.setDate(tm.getDate() + 1);
+      const [, m, d] = t.due.split('-').map(Number);
+      const day = t.due === today ? '今天' : t.due === ymdOf(tm) ? '明天' : `${m}月${d}日`;
+      const late = !t.done && (t.due < today || (t.due === today && t.time && t.time < `${p2w(now.getHours())}:${p2w(now.getMinutes())}`));
+      return `<div class="w-rem-due${late ? ' late' : ''}">${day}${t.time ? ` ${esc(t.time)}` : ''}</div>`;
+    };
     const max = size === 's' ? 3 : size === 'm' ? 5 : 12;
     const icon = '<div class="w-rem-ico"><svg><use href="#i-list"/></svg></div>';
     let card;
@@ -308,10 +386,13 @@ const BUILDERS = {
     let fp = '';
     let adding = null; // 正在输入的新提醒事项
     const render = () => {
-      const items = (data.todos || []).filter((t) => !t.done || recentDone.has(t.id));
+      // 和 macOS 一样：有日期的排前面（按日期、时间），没日期的按原来的顺序
+      const dueKey = (t) => (t.due ? `${t.due} ${t.time || '99:99'}` : '9999');
+      const items = (data.todos || []).filter((t) => !t.done || recentDone.has(t.id))
+        .map((t, i) => [t, i]).sort((a, b) => dueKey(a[0]).localeCompare(dueKey(b[0])) || a[1] - b[1]).map((x) => x[0]);
       const open = (data.todos || []).filter((t) => !t.done).length;
       const shown = items.slice(0, adding ? max - 1 : max);
-      const next = JSON.stringify([open, Boolean(adding), shown.map((t) => [t.id, t.text, t.done, t.category])]);
+      const next = JSON.stringify([open, Boolean(adding), ymdOf(nowDate()), shown.map((t) => [t.id, t.text, t.done, t.category, t.due, t.time])]);
       if (next === fp) return;
       fp = next;
       count.textContent = String(open);
@@ -323,7 +404,7 @@ const BUILDERS = {
       shown.forEach((t) => {
         const pop = poppedTodo.id === t.id && Date.now() - poppedTodo.at < 600;
         const it = h('div', `w-rem-item${t.done ? ' done' : ''}${pop ? ' pop' : ''}${leavingTodos.has(t.id) ? ' leaving' : ''}`,
-          `<div class="w-rem-dot" data-act="todo"></div><div class="w-rem-text">${t.category === 'P0' ? '<span class="w-rem-pri">!!!</span>' : ''}${esc(t.text)}</div>`);
+          `<div class="w-rem-dot" data-act="todo"></div><div class="w-rem-body"><div class="w-rem-text">${t.category === 'P0' ? '<span class="w-rem-pri">!!!</span>' : ''}${esc(t.text)}</div>${dueLine(t)}</div>`);
         it.dataset.id = t.id;
         if (adding) list.insertBefore(it, adding); else list.appendChild(it);
       });
@@ -496,17 +577,20 @@ const BUILDERS = {
   },
 
   weather(size, opts) {
-    const city = opts.city && Number.isFinite(Number(opts.city.lat)) ? opts.city : DEFAULT_WX_CITY;
-    const key = wxKey(city);
-    needWeather(city);
+    // 城市每次画的时候再定：小组件自己设的 > 灵动岛的 > 默认（灵动岛里换了城市，这里跟着变）
+    const cityNow = () => validCity(opts.city) || hubWxCity || DEFAULT_WX_CITY;
+    needWeather(cityNow());
     const card = h('div', 'w-wx');
     let fp = '';
     return {
       card,
       update(topic) {
         if (topic !== 'weather' && topic !== 'all' && topic !== 'tick') return;
+        const city = cityNow();
+        const key = wxKey(city);
+        if (!data.weather[key]) needWeather(city);
         const r = data.weather[key];
-        const next = JSON.stringify([r && r.fetchedAt, r && r.ok, r && r.stale, nowDate().getHours()]);
+        const next = JSON.stringify([key, r && r.fetchedAt, r && r.ok, r && r.stale, nowDate().getHours()]);
         if (next === fp) return;
         fp = next;
         renderWeather(card, size, city, r);
@@ -837,9 +921,9 @@ function settingsSvg() {
 const BUILTIN_SVG = {
   finder: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="fg" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#56CCF2"/><stop offset="100%" stop-color="#2F80ED"/></linearGradient></defs><rect width="64" height="64" rx="14" fill="url(#fg)"/><path d="M33 8h23v48H33c-3-14-3-34 0-48z" fill="#E6F4FF" opacity="0.92"/><circle cx="22" cy="26" r="3" fill="#1E3A8A"/><circle cx="42" cy="26" r="3" fill="#1E3A8A"/><path d="M18 40c6 7 22 7 28 0" stroke="#1E3A8A" stroke-width="3.4" stroke-linecap="round" fill="none"/></svg>',
   browser: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#38bdf8"/><stop offset="100%" stop-color="#2563eb"/></linearGradient></defs><rect width="64" height="64" rx="14" fill="#ffffff"/><circle cx="32" cy="32" r="24" fill="url(#bg)"/><polygon points="32,14 38,32 32,50 26,32" fill="#fff" transform="rotate(42 32 32)"/><polygon points="32,14 38,32 26,32" fill="#ef4444" transform="rotate(42 32 32)"/></svg>',
-  terminal: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#18181b"/><rect x="5" y="5" width="54" height="54" rx="10" fill="none" stroke="rgba(255,255,255,0.18)" stroke-width="2"/><path d="M18 24l10 8-10 8" stroke="#f8fafc" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" fill="none"/><line x1="32" y1="40" x2="46" y2="40" stroke="#34d399" stroke-width="4" stroke-linecap="round"/></svg>',
+  terminal: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="wtbg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2a2a2d"/><stop offset="1" stop-color="#0c0c0d"/></linearGradient></defs><rect width="64" height="64" rx="14" fill="url(#wtbg)"/><rect x="0.5" y="0.5" width="63" height="63" rx="13.5" fill="none" stroke="rgba(255,255,255,0.09)"/><path d="M13 15.5l7 5-7 5" stroke="#f2f2f4" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" fill="none"/><line x1="23" y1="26.5" x2="31" y2="26.5" stroke="#f2f2f4" stroke-width="2.4" stroke-linecap="round"/></svg>',
   notes: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#fefce8"/><path d="M0 14a14 14 0 0 1 14-14h36a14 14 0 0 1 14 14v4H0z" fill="#facc15"/><line x1="12" y1="30" x2="52" y2="30" stroke="#cbd5e1" stroke-width="2.5" stroke-linecap="round"/><line x1="12" y1="40" x2="46" y2="40" stroke="#cbd5e1" stroke-width="2.5" stroke-linecap="round"/><line x1="12" y1="50" x2="36" y2="50" stroke="#cbd5e1" stroke-width="2.5" stroke-linecap="round"/></svg>',
-  calc: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#27272a"/><rect x="10" y="10" width="44" height="14" rx="4" fill="#3f3f46"/><circle cx="18" cy="34" r="5" fill="#71717a"/><circle cx="32" cy="34" r="5" fill="#71717a"/><circle cx="46" cy="34" r="5" fill="#f97316"/><circle cx="18" cy="48" r="5" fill="#71717a"/><circle cx="32" cy="48" r="5" fill="#71717a"/><circle cx="46" cy="48" r="5" fill="#f97316"/></svg>',
+  calc: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="wcbg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ececf0"/><stop offset="1" stop-color="#c9cad0"/></linearGradient></defs><rect width="64" height="64" rx="14" fill="url(#wcbg)"/><rect x="17" y="8.5" width="30" height="48" rx="7" fill="#1f1f22"/><rect x="20.5" y="12.5" width="23" height="9.5" rx="3" fill="#48484c"/><circle cx="24.6" cy="29.0" r="2.7" fill="#a7a7ad"/><circle cx="32" cy="29.0" r="2.7" fill="#a7a7ad"/><circle cx="39.4" cy="29.0" r="2.7" fill="#ff9f0a"/><circle cx="24.6" cy="35.9" r="2.7" fill="#f2f2f4"/><circle cx="32" cy="35.9" r="2.7" fill="#f2f2f4"/><circle cx="39.4" cy="35.9" r="2.7" fill="#ff9f0a"/><circle cx="24.6" cy="42.8" r="2.7" fill="#f2f2f4"/><circle cx="32" cy="42.8" r="2.7" fill="#f2f2f4"/><circle cx="39.4" cy="42.8" r="2.7" fill="#ff9f0a"/><circle cx="24.6" cy="49.7" r="2.7" fill="#f2f2f4"/><circle cx="32" cy="49.7" r="2.7" fill="#f2f2f4"/><circle cx="39.4" cy="49.7" r="2.7" fill="#ff9f0a"/></svg>',
 };
 function builtinIconUrl(name) {
   const svg = name === 'settings' ? settingsSvg() : BUILTIN_SVG[name];
@@ -1120,7 +1204,12 @@ desk.addEventListener('pointerdown', (e) => {
   const w = layout.find((x) => x.id === slot.dataset.id);
   if (!w) return;
   e.preventDefault(); // 别让按下就把文字选上 / 输入框失焦
-  dragging = { id: w.id, slot, w, sx: e.clientX, sy: e.clientY, ox: w.x, oy: w.y, moved: false, pid: e.pointerId, target: e.target };
+  // 编辑模式下按在框选好的一组上：整组一起拖；按在没选中的上：清掉选择，只拖这一个
+  if (editing && !selectedIds.has(w.id)) clearSelection();
+  const group = editing && selectedIds.size > 1 && selectedIds.has(w.id)
+    ? layout.filter((x) => selectedIds.has(x.id)).map((x) => ({ w: x, slot: desk.querySelector(`.w-slot[data-id="${x.id}"]`), ox: x.x, oy: x.y })).filter((g) => g.slot)
+    : null;
+  dragging = { id: w.id, slot, w, sx: e.clientX, sy: e.clientY, ox: w.x, oy: w.y, moved: false, pid: e.pointerId, target: e.target, group };
   slot.classList.add('pressed');
   setWidgetIgnore(false);
 });
@@ -1132,6 +1221,7 @@ document.addEventListener('pointermove', (e) => {
     if (Math.abs(dx) + Math.abs(dy) < 5) return;
     dragging.moved = true;
     closeConfig();
+    if (dragging.group) { startGroupDrag(dragging); }
     dragging.slot.classList.remove('pressed', 'settle');
     dragging.slot.classList.add('dragging');
     try { dragging.slot.setPointerCapture(dragging.pid); } catch { }
@@ -1140,6 +1230,7 @@ document.addEventListener('pointermove', (e) => {
     ghost.style.height = `${gh}px`;
     ghost.style.display = 'block';
   }
+  if (dragging.group) { moveGroupDrag(dragging, dx, dy); return; }
   const x = dragging.ox + dx;
   const y = dragging.oy + dy;
   dragging.slot.style.left = `${x}px`;
@@ -1158,6 +1249,7 @@ function endDrag(e) {
   dragging = null;
   ghost.style.display = 'none';
   d.slot.classList.remove('dragging', 'pressed');
+  if (d.group && d.moved) { endGroupDrag(d); call('widgetsTouch'); return; }
   if (d.moved) {
     if (d.spot) {
       d.w.x = cellX(d.spot.c);
@@ -1176,6 +1268,125 @@ function endDrag(e) {
 }
 document.addEventListener('pointerup', endDrag);
 document.addEventListener('pointercancel', endDrag);
+
+// ── 编辑模式：框选多个小组件一起挪 ──
+const selectedIds = new Set();
+const marqueeEl = document.getElementById('marquee');
+let marquee = null;
+function clearSelection() {
+  selectedIds.clear();
+  desk.querySelectorAll('.w-slot.selected').forEach((s) => s.classList.remove('selected'));
+}
+function markSelection() {
+  desk.querySelectorAll('.w-slot').forEach((s) => s.classList.toggle('selected', selectedIds.has(s.dataset.id)));
+}
+document.addEventListener('pointerdown', (e) => {
+  if (!editing || e.button !== 0) return;
+  if (e.target.closest('.w-slot, #gallery, .w-config, .ctx, #drag-new')) return;
+  marquee = { sx: e.clientX, sy: e.clientY, moved: false, pid: e.pointerId, base: e.shiftKey || e.ctrlKey ? new Set(selectedIds) : new Set() };
+}, true);
+document.addEventListener('pointermove', (e) => {
+  if (!marquee) return;
+  const l = Math.min(marquee.sx, e.clientX), t = Math.min(marquee.sy, e.clientY);
+  const r = Math.max(marquee.sx, e.clientX), b = Math.max(marquee.sy, e.clientY);
+  if (!marquee.moved) {
+    if (r - l + b - t < 6) return;
+    marquee.moved = true;
+    marqueeEl.style.display = 'block';
+  }
+  marqueeEl.style.left = `${l}px`; marqueeEl.style.top = `${t}px`;
+  marqueeEl.style.width = `${r - l}px`; marqueeEl.style.height = `${b - t}px`;
+  selectedIds.clear();
+  marquee.base.forEach((id) => selectedIds.add(id));
+  for (const w of layout) {
+    const [gw, gh] = SIZE_PX[w.size];
+    if (w.x < r && w.x + gw > l && w.y < b && w.y + gh > t) selectedIds.add(w.id);
+  }
+  markSelection();
+});
+function endMarquee() {
+  if (!marquee) return;
+  const m = marquee;
+  marquee = null;
+  marqueeEl.style.display = 'none';
+  // 没拖动：就是点了空白处 → 和以前一样退出编辑
+  if (!m.moved) { clearSelection(); exitEdit(); }
+}
+document.addEventListener('pointerup', endMarquee);
+document.addEventListener('pointercancel', endMarquee);
+
+// 整组拖：每个都有一个落点框；整组按格子平移，放不下（出屏 / 压到别的）落点框变红，松手退回原处
+function startGroupDrag(d) {
+  ghost.style.display = 'none';
+  d.ghosts = d.group.map((g) => {
+    const el = document.createElement('div');
+    el.className = 'ghost-x';
+    const [gw, gh] = SIZE_PX[g.w.size];
+    el.style.width = `${gw}px`; el.style.height = `${gh}px`;
+    desk.appendChild(el);
+    g.slot.classList.remove('pressed', 'settle');
+    g.slot.classList.add('dragging');
+    return el;
+  });
+  try { d.slot.setPointerCapture(d.pid); } catch { }
+}
+function moveGroupDrag(d, dx, dy) {
+  d.group.forEach((g) => { g.slot.style.left = `${g.ox + dx}px`; g.slot.style.top = `${g.oy + dy}px`; });
+  const lead = cellOf({ x: d.ox, y: d.oy });
+  const at = cellAt(d.ox + dx, d.oy + dy);
+  const dc = at.c - lead.c, dr = at.r - lead.r;
+  const ids = new Set(d.group.map((g) => g.w.id));
+  const occ = new Set();
+  layout.forEach((w) => {
+    if (ids.has(w.id)) return;
+    const { c, r } = cellOf(w);
+    const [sc, sr] = SPAN[w.size] || SPAN.s;
+    for (let i = 0; i < sc; i++) for (let j = 0; j < sr; j++) occ.add(`${c + i},${r + j}`);
+  });
+  const ok = d.group.every((g) => { const { c, r } = cellOf({ x: g.ox, y: g.oy }); return fits(c + dc, r + dr, g.w.size, occ); });
+  d.groupMove = ok ? { dc, dr } : null;
+  d.group.forEach((g, i) => {
+    const { c, r } = cellOf({ x: g.ox, y: g.oy });
+    const el = d.ghosts[i];
+    el.classList.toggle('bad', !ok);
+    el.style.left = `${cellX(Math.max(0, c + dc))}px`;
+    el.style.top = `${cellY(Math.max(0, r + dr))}px`;
+  });
+}
+function endGroupDrag(d) {
+  (d.ghosts || []).forEach((el) => el.remove());
+  if (d.groupMove) {
+    d.group.forEach((g) => { const { c, r } = cellOf({ x: g.ox, y: g.oy }); g.w.x = cellX(c + d.groupMove.dc); g.w.y = cellY(r + d.groupMove.dr); });
+    saveLayout();
+  }
+  d.group.forEach((g) => {
+    g.slot.classList.remove('dragging', 'pressed');
+    g.slot.classList.add('settle');
+    setTimeout(() => g.slot.classList.remove('settle'), 480);
+    g.slot.style.left = `${g.w.x}px`; g.slot.style.top = `${g.w.y}px`;
+  });
+}
+
+// 一键靠左 / 靠右：整体平移（相互位置不变），贴到屏幕左边 / 右边、从最上面一行开始
+function alignWidgets(side) {
+  if (!layout.length) return;
+  let c0 = Infinity, c1 = -Infinity, r0 = Infinity;
+  for (const w of layout) {
+    const { c, r } = cellOf(w);
+    const [sc] = SPAN[w.size] || SPAN.s;
+    c0 = Math.min(c0, c); c1 = Math.max(c1, c + sc); r0 = Math.min(r0, r);
+  }
+  const dc = side === 'right' ? maxCols() - c1 : -c0;
+  const dr = -r0;
+  if (!dc && !dr) return;
+  for (const w of layout) { const { c, r } = cellOf(w); w.x = cellX(c + dc); w.y = cellY(r + dr); }
+  desk.querySelectorAll('.w-slot').forEach((s) => {
+    const w = layout.find((x) => x.id === s.dataset.id);
+    if (w) { s.style.left = `${w.x}px`; s.style.top = `${w.y}px`; }
+  });
+  saveLayout();
+}
+document.querySelectorAll('.g-align [data-al]').forEach((b) => b.addEventListener('click', () => alignWidgets(b.dataset.al)));
 
 function tapWidget(id, target) {
   const inst = deskInsts.get(id);
@@ -1345,10 +1556,11 @@ function openConfig(id) {
       if (cur.size === 's') body.appendChild(h('div', 'cfg-note', '小尺寸只显示前三个城市'));
     } else if (cur.type === 'calendar' || cur.type === 'month') {
       if (cur.type === 'calendar') body.appendChild(cfgRow('显示农历', switchEl(cur.lunar !== false, (on) => setOpts(id, { lunar: on }))));
+      if (cur.type === 'calendar') body.appendChild(cfgRow('显示今天的日程', switchEl(cur.events !== false, (on) => setOpts(id, { events: on }))));
       const ws = cur.weekStart === 1 ? '星期一' : '星期日';
       body.appendChild(cfgRow('每周开始于', popButton(ws, [{ label: '星期日', v: 0 }, { label: '星期一', v: 1 }], (o) => { setOpts(id, { weekStart: o.v }); fill(); })));
     } else if (cur.type === 'weather') {
-      const city = cur.city && cur.city.name ? cur.city : DEFAULT_WX_CITY;
+      const city = cur.city && cur.city.name ? cur.city : (hubWxCity || DEFAULT_WX_CITY);
       body.appendChild(cfgRow('位置', h('div', 'cfg-value', esc(city.name))));
       const box = h('div', 'cfg-search', '<svg viewBox="0 0 16 16"><use href="#i-search"/></svg><input placeholder="搜索城市" spellcheck="false" />');
       const res = h('div', 'cfg-results');
@@ -1426,12 +1638,13 @@ function exitEdit() {
   closeConfig();
   closeCtx();
   document.body.classList.remove('editing');
+  clearSelection();
   call('widgetsSetMode', 'normal');
   lastIgnore = true; // 主进程退出编辑时已经恢复穿透
   setTimeout(() => { if (!editing) { previewInsts = []; document.getElementById('g-items').innerHTML = ''; } }, 360);
 }
 document.getElementById('g-done').addEventListener('click', () => exitEdit());
-backdrop.addEventListener('click', () => exitEdit());
+// 点空白处退出编辑改在框选那里判断（拖了是框选，没拖才退出）
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     if (ctxEl) closeCtx();
@@ -1619,14 +1832,16 @@ async function init() {
   applyState(st);
   const t = await call('getResolvedTheme');
   document.body.classList.toggle('theme-light', t === 'light');
-  data.nowPlaying = (await call('getNowPlaying')) || { hasSession: false };
+  // 「正在播放」小组件只显示音乐：抖音、B 站、浏览器里的视频不算（和灵动岛同一条规则，主进程给 np.kind）
+  const musicOnly = (np) => (np && np.hasSession && np.kind !== 'video' ? np : { hasSession: false });
+  data.nowPlaying = musicOnly(await call('getNowPlaying'));
   data.npSyncedAt = Date.now();
   data.lyrics = (await call('getCurrentLyrics')) || data.lyrics;
   broadcastUpdate('media');
   try { data.sys = await call('getSystemInfo'); broadcastUpdate('sys'); } catch { }
 
   call('onMediaUpdate', (np) => {
-    data.nowPlaying = np || { hasSession: false };
+    data.nowPlaying = musicOnly(np);
     data.npSyncedAt = Date.now();
     mediaPendingAt = 0;
     if (!np || !np.hasSession) data.lyricLine = '';

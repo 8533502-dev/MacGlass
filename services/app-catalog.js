@@ -59,10 +59,11 @@ const KNOWN = [
   ['media', /qq音乐|qqmusic|腾讯视频|qqlive|全民k歌|酷狗|网易云/i],
   ['net', /qq浏览器|qqbrowser/i],
   ['game', /qq游戏|qqgame|腾讯游戏/i],
-  ['social', /微信|wechat|weixin|\bqq\b|qqnt|\btim\b|钉钉|dingtalk|飞书|feishu|lark|企业微信|wxwork|wecom|telegram|discord|whatsapp|slack|skype|\bline\b|kakao|signal|teams|zoom|腾讯会议|wemeet|voov|会议|小红书|微博|weibo|抖音|douyin|快手|kuaishou|soul|陌陌|知乎|豆瓣|messenger/i],
-  ['office', /word\b|excel|powerpoint|outlook|onenote|access\b|publisher|visio|project\b|wps|office|notion|obsidian|印象笔记|evernote|有道|youdao|为知|wiz|语雀|石墨|腾讯文档|金山文档|xmind|幕布|mindmanager|todo|滴答|ticktick|日历|calendar|邮件|mail|foxmail|thunderbird|pdf|acrobat|福昕|foxit|百度网盘|baidunetdisk|阿里云盘|夸克|quark|onedrive|dropbox|坚果云|nutstore|icloud|typora|marktext|logseq|joplin|zotero|endnote|知云|anki|todesk|向日葵|sunlogin|teamviewer|anydesk|翻译|translat|deepl|欧路|eudic|copy translator|讯飞|iflytek|微软拼音|搜狗输入|sogou|输入法|元宝|豆包|kimi|deepseek|通义|文心|chatgpt|claude|copilot|gemini|perplexity|cherry studio|chatbox/i],
-  ['media', /网易云|cloudmusic|qq音乐|qqmusic|酷狗|kugou|酷我|kuwo|spotify|apple music|itunes|foobar|musicbee|aimp|potplayer|vlc|mpv|kmplayer|恒星|爱奇艺|iqiyi|腾讯视频|qqlive|优酷|youku|芒果|mgtv|哔哩|bilibili|西瓜|虎牙|huya|斗鱼|douyu|快手直播|抖音直播|直播伴侣|全民k歌|k歌|听歌识曲|喜马拉雅|ximalaya|荔枝|蜻蜓|netflix|youtube|迅雷影音|暴风|media player|电影和电视|movies|groove|播放器|player|kodi|plex|jellyfin/i],
+  // 游戏先认：「QQ飞车」「英雄联盟助手」这类名字里带 QQ、助手的是游戏
   ['game', /steam|epic games|wegame|battle\.net|暴雪|origin|ea app|ubisoft|uplay|gog galaxy|xbox|游戏|game|minecraft|原神|genshin|崩坏|星穹|英雄联盟|league of legends|lol\b|王者|穿越火线|cf\b|dnf|地下城|永劫|naraka|valorant|无畏契约|三角洲|和平精英|网易uu|uu加速|迅游|雷神加速|奇游|biubiu|tap ?tap|4399|模拟器|emulator|mumu|雷电模拟|bluestacks|夜神|逍遥/i],
+  ['social', /微信|wechat|weixin|\bqq\b|qqnt|\btim\b|钉钉|dingtalk|飞书|feishu|lark|企业微信|wxwork|wecom|telegram|discord|whatsapp|slack|skype|\bline\b|kakao|signal|teams|zoom|腾讯会议|wemeet|voov|会议|小红书|微博|weibo|soul|陌陌|知乎|豆瓣|messenger/i],
+  ['office', /word\b|excel|powerpoint|outlook|onenote|access\b|publisher|visio|project\b|wps|office|notion|obsidian|印象笔记|evernote|有道|youdao|为知|wiz|语雀|石墨|腾讯文档|金山文档|xmind|幕布|mindmanager|todo|滴答|ticktick|日历|calendar|邮件|mail|foxmail|thunderbird|pdf|acrobat|福昕|foxit|百度网盘|baidunetdisk|阿里云盘|夸克|quark|onedrive|dropbox|坚果云|nutstore|icloud|typora|marktext|logseq|joplin|zotero|endnote|知云|anki|todesk|向日葵|sunlogin|teamviewer|anydesk|翻译|translat|deepl|欧路|eudic|copy translator|讯飞|iflytek|微软拼音|搜狗输入|sogou|输入法|元宝|豆包|kimi|deepseek|通义|文心|chatgpt|claude|copilot|gemini|perplexity|cherry studio|chatbox/i],
+  ['media', /抖音|douyin|快手|kuaishou|网易云|cloudmusic|qq音乐|qqmusic|酷狗|kugou|酷我|kuwo|spotify|apple music|itunes|foobar|musicbee|aimp|potplayer|vlc|mpv|kmplayer|恒星|爱奇艺|iqiyi|腾讯视频|qqlive|优酷|youku|芒果|mgtv|哔哩|bilibili|西瓜|虎牙|huya|斗鱼|douyu|快手直播|抖音直播|直播伴侣|全民k歌|k歌|听歌识曲|喜马拉雅|ximalaya|荔枝|蜻蜓|netflix|youtube|迅雷影音|暴风|media player|电影和电视|movies|groove|播放器|player|kodi|plex|jellyfin/i],
   ['creative', /photoshop|illustrator|premiere|after effects|lightroom|indesign|audition|animate|media encoder|acrobat pro|bridge\b|adobe|figma|sketch|axure|墨刀|即时设计|masterGo|蓝湖|剪映|capcut|必剪|快剪辑|爱剪辑|会声会影|davinci|达芬奇|resolve|blender|cinema ?4d|c4d|maya|3ds ?max|zbrush|substance|unreal|unity hub|houdini|keyshot|sketchup|rhino|autocad|solidworks|coreldraw|krita|gimp|inkscape|affinity|procreate|canva|稿定|创客贴|美图|meitu|醒图|obs|streamlabs|camtasia|bandicam|录屏|screen ?recorder|handbrake|格式工厂|format ?factory|clipchamp|paint\.net|画图 3d|paint 3d/i],
   ['dev', /visual studio|vs ?code|code\b|cursor|windsurf|trae|antigravity|zed\b|sublime|notepad\+\+|vim|emacs|intellij|idea|pycharm|webstorm|goland|clion|rider|phpstorm|datagrip|rubymine|android studio|jetbrains|toolbox|git\b|github|gitkraken|sourcetree|fork\b|docker|podman|postman|apifox|insomnia|hoppscotch|navicat|dbeaver|mysql|workbench|redis|mongodb|compass|pgadmin|sql server|ssms|heidisql|terminal|终端|windows terminal|powershell 7|pwsh|wsl|ubuntu|debian|kali|git bash|xshell|xftp|finalshell|mobaxterm|putty|winscp|termius|tabby|warp|node\.?js|python|idle\b|anaconda|jupyter|conda|r studio|rstudio|matlab|java|jdk|eclipse|netbeans|qt creator|arduino|keil|stm32|esp-idf|platformio|wireshark|fiddler|charles|burp|ida\b|x64dbg|ollama|lm studio|claude code|codex|hbuilder|微信开发者工具|devtools|unity\b|godot|cmake|msys|cygwin|mingw|virtualbox|vmware|hyper-v manager/i],
   ['net', /chrome|edge|firefox|opera|brave|vivaldi|safari|360浏览器|360se|360chrome|qq浏览器|qqbrowser|搜狗浏览器|uc浏览器|夸克浏览器|arc\b|浏览器|browser|clash|v2ray|shadowsocks|ssr\b|trojan|nekoray|hiddify|sing-box|mihomo|verge|stash|surge|proxifier|wireguard|openvpn|vpn|加速器|迅雷|thunder|idm|internet download|motrix|qbittorrent|bitcomet|utorrent|aria2|filezilla|ftp|远程|rustdesk|parsec/i],
@@ -126,10 +127,82 @@ function classify(item) {
   return { kind: 'app', category: 'other' };
 }
 
+// ---------- 收进文件夹的（外面只放自己装的、日常用的应用，和 Mac 启动台一样清爽） ----------
+// 开发环境自带的一串入口（Python 的 IDLE、Git 的 Bash/CMD/GUI、Node.js 命令行、WSL 发行版、数据库命令行…）→「开发工具」
+// 显卡、声卡、厂商自带的管理软件 →「硬件与驱动」
+const DEV_FOLDER = /^(python|anaconda|miniconda|miniforge|git\b|node\.?js|nodejs|java\b|jdk|oracle jdk|eclipse adoptium|temurin|mysql|mariadb|postgresql|mongodb|redis|msys2|cygwin|mingw|ruby|perl|strawberry perl|go programming|golang|rust|cmake|llvm|r\b|r for windows|wsl|windows subsystem|android sdk|qt\b|php|xampp|wampserver|phpstudy|nvm)/i;
+const DEV_NAME = /^(idle\b|python\s*\d|python$|python \(|pip\b|jupyter|anaconda (prompt|powershell|navigator)|spyder|git (bash|cmd|gui)|git$|node\.?js|npm\b|nvm\b|ubuntu|debian|kali linux|opensuse|oracle linux|alma linux|fedora|arch\b|wsl\b|mysql .*(command line|shell|client|installer|notifier)|mysql shell|mysql workbench|mariadb|psql|sql shell|pgadmin|stack builder|redis|mongo(db)? ?(shell|compass)?|mongosh|powershell 7|pwsh|msys2|mingw|ucrt64|clang64|clangarm64|cygwin|cmake|jshell|java\b|jconsole|javaw|ruby|irb\b|perl\b|go\b|rustup|cargo\b|r \d|rgui|rterm|php\b|xampp|phpstudy)/i;
+const HW_NAME = /(nvidia|geforce|realtek|intel.*(graphics|command center|optane|rapid storage|arc control|driver|unison|connectivity)|intel®|amd (software|radeon|ryzen)|radeon|dolby|\bdts\b|waves maxxaudio|synaptics|elan smart|thunderbolt|驱动|driver|音频控制台|audio console|hd audio|smart sound|killer (control|intelligence)|armoury|奥创|myasus|glidex|lenovo (vantage|now|pc manager)|联想(电脑管家|应用商店)|legion|dell (update|command|supportassist|power manager|digital delivery|optimizer)|alienware|hp (support|smart|command|pc hardware|audio)|omen gaming hub|huawei pc manager|华为电脑管家|荣耀电脑管家|小米电脑管家|msi center|dragon center|gigabyte|aorus|asrock|g hub|lghub|razer synapse|corsair icue|steelseries gg|雷蛇|罗技|ghub|显卡|声卡|网卡|触控板|touchpad|fingerprint|指纹)/i;
+
+// 自己装的开发工具（编辑器、IDE、终端、远程连接、数据库客户端）
+const DEV_APP = /(visual studio|vs ?code|\bcode\b|cursor|windsurf|antigravity|trae|kiro|zed\b|sublime|notepad\+\+|atom\b|arduino|platformio|android studio|intellij|pycharm|webstorm|phpstorm|goland|clion|rider|datagrip|rustrover|jetbrains|eclipse|netbeans|xcode|unity hub|godot|unreal|postman|insomnia|apifox|docker|podman|winscp|putty|xshell|xftp|mobaxterm|termius|tabby|filezilla|navicat|dbeaver|heidisql|github desktop|sourcetree|gitkraken|fork\b|tortoise(git|svn)|windows terminal|windows software development kit|\bsdk\b|hbuilder|微信开发者工具|开发者工具)/i;
+// 硬件、外设、显示器的控制程序
+const HW_EXTRA = /(controller$|control center|切屏|显示器|monitor (control|switch)|insta360|webcam|摄像头|打印机|printer|scanner|扫描仪|蓝牙|bluetooth|键盘|鼠标|耳机|固件|firmware|bios)/i;
+// 软件自带的辅助程序：配置、卸载、修复、更新、插件管理、外部组件
+const HELPER = /(卸载|uninstall|配置工具|设置工具|修复工具|repair|updater|update tool|更新程序|升级程序|crash|reporter|external$|插件管理|readme|帮助文档|使用手册|manual|license|诊断工具|日志|helper$)/i;
+// Windows 自带的，分成几个文件夹（和 macOS 启动台把实用工具收进「其他」一样，第一页只放自己装的应用）
+const WIN_ACCESS = /(narrator|讲述人|magnif|放大镜|on-screen keyboard|屏幕键盘|voice ?access|语音访问|live ?captions|实时辅助字幕|character map|字符映射|steps recorder|步骤记录器|辅助功能|accessibility|ease of access)/i;
+const WIN_MSAPPS = /(edge|store|商店|outlook|onedrive|to ?do|clipchamp|copilot|资讯|news|power automate|xbox|game ?bar|solitaire|teams|\bword\b|excel|powerpoint|onenote|skype|bing|地图|\bmaps\b|photos|照片|电影和电视|movies|groove|手机连接|phone link|快速助手|quick assist|获取帮助|get help|提示|tips|family|家庭|dev home|开发人员主页)/i;
+const WIN_ACCESSORY = /(记事本|notepad|画图|paint|计算器|calculator|截图|snipping|录音机|sound recorder|voice recorder|便笺|sticky|媒体播放器|media player|时钟|clock|闹钟|相机|camera|天气|weather|remote desktop|远程桌面|此电脑|this pc|回收站|recycle|file explorer|文件资源管理器|设置|settings|写字板|wordpad|日历|calendar|邮件|mail|人脉|people|照片)/i;
+
+// 中文系统上 Windows 自带工具的快捷方式很多是英文名（「Windows 工具」文件夹里的）：换成系统里的中文叫法
+const ZH_UI = (() => { try { return /^zh/i.test(Intl.DateTimeFormat().resolvedOptions().locale || '') || /^zh/i.test(process.env.LANG || ''); } catch { return false; } })();
+const WIN_ZH = {
+  'control panel': '控制面板', 'task manager': '任务管理器', 'command prompt': '命令提示符', 'run': '运行',
+  'registry editor': '注册表编辑器', 'event viewer': '事件查看器', 'file explorer': '文件资源管理器',
+  'remote desktop connection': '远程桌面连接', 'narrator': '讲述人', 'magnify': '放大镜', 'on-screen keyboard': '屏幕键盘',
+  'character map': '字符映射表', 'steps recorder': '步骤记录器', 'disk cleanup': '磁盘清理', 'services': '服务',
+  'system configuration': '系统配置', 'system information': '系统信息', 'task scheduler': '任务计划程序',
+  'performance monitor': '性能监视器', 'resource monitor': '资源监视器', 'computer management': '计算机管理',
+  'dfrgui': '碎片整理和优化驱动器', 'memory diagnostics tool': 'Windows 内存诊断', 'print management': '打印管理',
+  'recoverydrive': '恢复驱动器', 'windows defender firewall with advanced security': '高级安全 Windows Defender 防火墙',
+  'component services': '组件服务', 'administrative tools': 'Windows 工具', 'iscsi initiator': 'iSCSI 发起程序',
+  'odbc data sources (32-bit)': 'ODBC 数据源 (32 位)', 'odbc data sources (64-bit)': 'ODBC 数据源 (64 位)',
+  'security configuration management': '安全配置管理', 'livecaptions': '实时辅助字幕', 'voiceaccess': '语音访问',
+  'windows media player legacy': 'Windows Media Player（旧版）', 'solitaire & casual games': '纸牌和休闲游戏',
+  'game bar': '游戏栏', 'microsoft store': 'Microsoft Store', 'windows powershell': 'Windows PowerShell',
+};
+function localName(entry) {
+  if (!ZH_UI || (entry.kind !== 'system' && entry.kind !== 'utility')) return entry.name;
+  return WIN_ZH[String(entry.name).toLowerCase()] || entry.name;
+}
+
+function groupOf(entry, item) {
+  if (entry.kind === 'hidden') return '';
+  const name = entry.name;
+  const top = String(item.folder || '').split('\\')[0];
+  const target = String(item.target || '');
+  if (entry.kind === 'app' && (HELPER.test(name) || /\\(uninst|unins\d*|uninstall)[^\\]*\.exe$/i.test(target))) return 'other';
+  if (HW_NAME.test(name) || HW_NAME.test(top) || HW_EXTRA.test(name) || (item.aumid && HW_NAME.test(String(item.aumid)))) return 'hw';
+  if (entry.kind === 'app') {
+    if (DEV_NAME.test(name) || DEV_APP.test(name) || entry.category === 'dev' || (top && DEV_FOLDER.test(top))) return 'dev';
+    return '';
+  }
+  // Windows 自带（system / utility）
+  if (/software development kit|powershell ise/i.test(name)) return 'dev';
+  if (WIN_ACCESS.test(name)) return 'access';
+  if (WIN_MSAPPS.test(name)) return 'msapps';
+  if (WIN_ACCESSORY.test(name)) return 'accessory';
+  return 'systool';
+}
+
 function matchKnown(hay) {
   for (const [cat, re] of KNOWN) if (re.test(hay)) return cat;
   return null;
 }
+
+// 开始菜单之外的来源（已安装的应用、桌面快捷方式、用过的软件）：运行库、驱动、组件、安装器这类不是给人打开的
+const EXTRA_JUNK = /(software development kit|runtime|redistributable|运行库|运行时|驱动|driver|\bsdk\b|framework|webview|physx|directx|visual c\+\+|vc\+\+|anti-?cheat|反作弊|组件|component|plug-?in|插件|tools for|support assist|installer$|安装程序|安装器|更新程序|update|hotfix|补丁|bootstrapper|prerequisite|编译器|build tools|生成工具|corefonts|fonts?$|openssh|microsoft edge webview|windows app runtime)/i;
+// 「已安装的应用」里的名字常带版本号、位数：「XXX 1.2.3 (x64)」→「XXX」
+function cleanRegName(n) {
+  return String(n || '')
+    .replace(/\s*[\(（]\s*(x64|x86|64[- ]?bit|32[- ]?bit|64 位|32 位|amd64|arm64)\s*[\)）]/ig, '')
+    .replace(/\s*[\(（]\s*v?\d+(\.\d+){1,4}\s*[\)）]/ig, '')
+    .replace(/\s+v?\d+(\.\d+){1,4}([\s-].*)?$/i, '')
+    .replace(/\s+(x64|x86|64-bit|32-bit)$/i, '')
+    .trim();
+}
+const EXTRA_SOURCES = new Set(['registry', 'desktop', 'seen']);
 
 // bridge 的 apps2 结果 → 去重、分类、排序后的清单
 function buildCatalog(raw) {
@@ -137,7 +210,24 @@ function buildCatalog(raw) {
   const out = [];
   const byName = new Map();
   const byTarget = new Map();
+  // 开始菜单 / 商店已经收了的程序所在的目录：别的来源指向同一个安装目录的（名字带版本号、主程序不同）算同一个软件
+  const knownDirs = new Set();
+  const dirOf = (t) => lower(path.win32.dirname(String(t || '')));
+  const shallow = (d) => d.split('\\').filter(Boolean).length < 3; // C:\Program Files 这种太浅的目录不算
+  const coveredDir = (d) => {
+    if (!d || shallow(d)) return false;
+    for (const k of knownDirs) if (k === d || d.startsWith(k + '\\') || k.startsWith(d + '\\')) return true;
+    return false;
+  };
   for (const item of list) {
+    const extra = EXTRA_SOURCES.has(item.source);
+    if (extra) {
+      if (item.source === 'registry') item.name = cleanRegName(item.name);
+      if (EXTRA_JUNK.test(String(item.name || ''))) continue;
+      // 指向安装包缓存、安装程序的（卸载信息里登记的是安装器，不是软件本身）
+      if (/\\(package cache|installer|downloaded installations)\\|(setup|install|installer|bootstrapper)[^\\]*\.exe$/i.test(String(item.target || ''))) continue;
+      if (/\.exe$/i.test(String(item.target || '')) && coveredDir(dirOf(item.target))) continue;
+    }
     const c = classify(item);
     const name = String(item.name || '').trim();
     const entry = {
@@ -150,6 +240,12 @@ function buildCatalog(raw) {
       kind: c.kind,
       category: c.category || 'other',
     };
+    if (item.source === 'steam' && entry.kind === 'app' && entry.category === 'other') entry.category = 'game';
+    if (item.icon) entry.iconPath = item.icon; // .url / Steam 自带的图标文件
+    if (item.iconFrom) entry.iconFrom = item.iconFrom; // 从这个程序取图标（steam://… 本身取不到）
+    if (!extra && entry.kind !== 'hidden' && /\.exe$/i.test(entry.target)) knownDirs.add(dirOf(entry.target));
+    entry.group = groupOf(entry, item);
+    entry.name = localName(entry);
     // 同名只留一个（用户目录和公共目录各有一份、商店和快捷方式重复）；优先留不是 hidden 的
     const nk = lower(name);
     const prev = byName.get(nk);
@@ -167,6 +263,10 @@ function buildCatalog(raw) {
   const collator = new Intl.Collator('zh-CN', { sensitivity: 'base', numeric: true });
   const rank = { app: 0, system: 1, utility: 2, hidden: 3 };
   out.sort((a, b) => (rank[a.kind] - rank[b.kind]) || collator.compare(a.name, b.name));
+  // 一组只有一个的就别收了（文件夹里孤零零一个反而难找）
+  const cnt = {};
+  for (const e of out) if (e.group && e.kind !== 'hidden') cnt[e.group] = (cnt[e.group] || 0) + 1;
+  for (const e of out) if (e.group && !(cnt[e.group] >= 2)) e.group = '';
   return out;
 }
 

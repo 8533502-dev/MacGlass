@@ -31,6 +31,7 @@ function showPane(key) {
   panes.forEach((p) => p.classList.toggle('active', p.id === `pane-${key}`));
   titleEl.textContent = PANE_TITLES[key];
   bodyEl.scrollTop = 0;
+  toolbarScrolled = false;
   toolbarEl.classList.remove('scrolled');
   btnBack.disabled = histIdx <= 0;
   btnFwd.disabled = histIdx >= history.length - 1;
@@ -68,10 +69,11 @@ if (window.macShell.diagEnabled) {
     diagUpload = Boolean(on);
     if (!on) {
       document.getElementById('btn-diag').textContent = '导出诊断信息';
-      document.getElementById('diag-desc').textContent = '遇到问题时导出一个文件（放在桌面），发给开发者：程序坞、菜单栏、窗口的事件记录和显示器设置，以及屏幕最上面和最下面那一条（菜单栏和程序坞）的截图。不含文件内容，也不截屏幕中间。';
+      document.getElementById('diag-desc').textContent = '导出到桌面，发给开发者';
     }
   }).catch(() => { });
 }
+document.getElementById('btn-feedback').addEventListener('click', () => window.macShell.openFeedback());
 document.getElementById('btn-diag').addEventListener('click', async () => {
   const btn = document.getElementById('btn-diag');
   const desc = document.getElementById('diag-desc');
@@ -83,19 +85,23 @@ document.getElementById('btn-diag').addEventListener('click', async () => {
   const r = await fn().catch(() => null);
   btn.disabled = false;
   btn.textContent = label;
-  if (diagUpload) desc.textContent = r && r.ok ? `已发送（${new Date().toLocaleTimeString()}）` : '发送失败，请检查网络后再试';
-  else desc.textContent = r && r.ok ? `已保存到桌面：${r.path.split(/[\\/]/).pop()}，把这个文件发给开发者` : '导出失败';
+  if (diagUpload) desc.textContent = r && r.ok ? `已发送（${new Date().toLocaleTimeString()}）` : '发送失败，请检查网络';
+  else desc.textContent = r && r.ok ? `已存到桌面：${r.path.split(/[\\/]/).pop()}` : '导出失败';
 });
 document.querySelectorAll('[data-goto]').forEach((r) => r.addEventListener('click', () => switchPane(r.getAttribute('data-goto'))));
 
 let scrollTimer = null;
+let toolbarScrolled = false;
+let scrollingShown = false;
 bodyEl.addEventListener('scroll', () => {
-  toolbarEl.classList.toggle('scrolled', bodyEl.scrollTop > 2);
+  // 只在状态真的变了才改 class，滚动时不反复触发样式重算
+  const sc = bodyEl.scrollTop > 2;
+  if (sc !== toolbarScrolled) { toolbarScrolled = sc; toolbarEl.classList.toggle('scrolled', sc); }
   // macOS 浮动滚动条：滚动时出现，停下一会儿后淡出
-  bodyEl.classList.add('scrolling');
+  if (!scrollingShown) { scrollingShown = true; bodyEl.classList.add('scrolling'); }
   clearTimeout(scrollTimer);
-  scrollTimer = setTimeout(() => bodyEl.classList.remove('scrolling'), 900);
-});
+  scrollTimer = setTimeout(() => { scrollingShown = false; bodyEl.classList.remove('scrolling'); }, 900);
+}, { passive: true });
 
 // ── 红绿灯：关闭 / 最小化都是收起设置窗口；窗口失焦时变灰 ──
 document.getElementById('st-close').addEventListener('click', () => window.macShell.hideSettings());
@@ -107,9 +113,12 @@ window.addEventListener('focus', () => document.body.classList.remove('blurred')
 const searchEl = document.getElementById('st-search');
 const searchBox = document.getElementById('sb-search');
 const emptyEl = document.getElementById('sb-empty');
+// 面板文字 + 各行 data-search 里的关键词（行上只留短标签，详细说明放在关键词里照样搜得到）
 function paneText(key) {
   const p = document.getElementById(`pane-${key}`);
-  return `${PANE_TITLES[key] || ''} ${p ? p.textContent : ''}`.replace(/\s+/g, ' ').toLowerCase();
+  if (!p) return (PANE_TITLES[key] || '').toLowerCase();
+  const kw = Array.from(p.querySelectorAll('[data-search]'), (e) => e.getAttribute('data-search')).join(' ');
+  return `${PANE_TITLES[key] || ''} ${p.textContent} ${kw}`.replace(/\s+/g, ' ').toLowerCase();
 }
 function applySearch() {
   const q = searchEl.value.trim().toLowerCase();
@@ -173,13 +182,16 @@ function showPopupMenu(btn, options, current, onPick) {
   const menu = document.createElement('div');
   menu.className = 'mac-menu';
   let hl = Math.max(0, options.findIndex((o) => o.value === current));
+  const openedAt = performance.now();
   const items = options.map((o, i) => {
     const it = document.createElement('div');
     it.className = `mac-menu-item${o.value === current ? ' checked' : ''}`;
     it.innerHTML = '<span class="chk"><svg viewBox="0 0 10 10"><use href="#i-check"/></svg></span><span class="t"></span>';
     it.querySelector('.t').textContent = o.label;
     it.addEventListener('mouseenter', () => setHl(i));
-    it.addEventListener('mouseup', () => pick(i));
+    // 和 macOS 一样两种用法都行：按住拖到某项松开就选它；快速点一下按钮菜单留着，再点要的那项。
+    // 点一下的那次松开正好落在当前项上，不能当成「选了当前项」（以前菜单一闪就关，只能长按拖着选）
+    it.addEventListener('mouseup', () => { if (performance.now() - openedAt < 350) return; pick(i); });
     it.addEventListener('click', () => pick(i));
     menu.appendChild(it);
     return it;
@@ -236,44 +248,98 @@ document.addEventListener('mousedown', (e) => {
 });
 bodyEl.addEventListener('scroll', closeMenu);
 
-const MINFX_OPTIONS = [
-  { value: 'genie', label: '神奇效果' },
-  { value: 'scale', label: '缩放效果' },
-  { value: 'none', label: '不用动画' },
-];
-const popMinfx = document.getElementById('pop-minfx');
-popMinfx.addEventListener('mousedown', (e) => {
-  e.preventDefault();
-  if (openMenu && openMenu.btn === popMinfx) { closeMenu(); return; }
-  const cur = (state && state.settings && state.settings.minimizeEffect) || 'genie';
-  showPopupMenu(popMinfx, MINFX_OPTIONS, cur, (v) => {
-    popMinfx.querySelector('.pop-text').textContent = (MINFX_OPTIONS.find((o) => o.value === v) || MINFX_OPTIONS[0]).label;
-    window.macShell.updateSettings({ minimizeEffect: v });
-  });
-});
+// 最小化效果：三张缩略图（神奇效果 / 缩放效果 / 不用动画），和外观的浅色深色一样点图选择
+const MINFX_VALUES = ['genie', 'scale', 'none'];
+const minfxOpts = Array.from(document.querySelectorAll('.minfx-opt'));
+function markMinfx(v) {
+  minfxOpts.forEach((o) => o.classList.toggle('sel', o.getAttribute('data-fx') === v));
+}
+minfxOpts.forEach((o) => o.addEventListener('click', () => {
+  const v = o.getAttribute('data-fx');
+  markMinfx(v);
+  if (state && state.settings) state.settings.minimizeEffect = v;
+  window.macShell.updateSettings({ minimizeEffect: v });
+}));
 
 // 程序坞大小
-const DOCKSCALE_OPTIONS = [
-  { value: '0.8', label: '小' },
-  { value: '1', label: '中' },
-  { value: '1.2', label: '大' },
-  { value: '1.4', label: '特大' },
-];
-function nearestOption(opts, v) {
-  let best = opts[0];
-  for (const o of opts) if (Math.abs(Number(o.value) - v) < Math.abs(Number(best.value) - v)) best = o;
-  return best;
-}
-const popDockScale = document.getElementById('pop-dockscale');
-popDockScale.addEventListener('mousedown', (e) => {
-  e.preventDefault();
-  if (openMenu && openMenu.btn === popDockScale) { closeMenu(); return; }
-  const s = (state && state.settings) || {};
-  const cur = nearestOption(DOCKSCALE_OPTIONS, Number(s.dockScale) || 1).value;
-  showPopupMenu(popDockScale, DOCKSCALE_OPTIONS, cur, (v) => {
-    popDockScale.querySelector('.pop-text').textContent = nearestOption(DOCKSCALE_OPTIONS, Number(v)).label;
-    window.macShell.updateSettings({ dockScale: Number(v) });
+// ── 程序坞大小 / 放大：macOS 那样的滑块 ──
+// makeSlider：拖动时 onInput(0..1) 随时调，松手 onCommit(0..1)；setValue 只改样子（拖着时不被状态刷新打断）
+// def：默认值的位置（0~1）。滑块下面标「默认」刻度；拖到默认附近会轻轻吸住；双击滑块回到默认
+function makeSlider(el, { onInput, onCommit, snap, def }) {
+  const fill = el.querySelector('.sl-fill');
+  const knob = el.querySelector('.sl-knob');
+  let v = 0;
+  let dragging = false;
+  const paint = (t) => {
+    v = Math.max(0, Math.min(1, t));
+    if (typeof def === 'number' && Math.abs(v - def) < 0.022) v = def;
+    el.classList.toggle('at-def', typeof def === 'number' && Math.abs(v - def) < 0.001);
+    const pct = `${(v * 100).toFixed(2)}%`;
+    knob.style.left = pct;
+    fill.style.width = pct;
+  };
+  const at = (ev) => { const r = el.getBoundingClientRect(); return (ev.clientX - r.left) / Math.max(1, r.width); };
+  el.addEventListener('pointerdown', (ev) => {
+    if (ev.button !== 0 || el.classList.contains('disabled')) return;
+    ev.preventDefault();
+    dragging = true;
+    el.classList.add('drag');
+    el.setPointerCapture(ev.pointerId);
+    paint(at(ev));
+    if (onInput) onInput(v);
   });
+  el.addEventListener('pointermove', (ev) => {
+    if (!dragging) return;
+    paint(at(ev));
+    if (onInput) onInput(v);
+  });
+  const end = () => {
+    if (!dragging) return;
+    dragging = false;
+    el.classList.remove('drag');
+    if (snap) paint(snap(v));
+    if (onCommit) onCommit(v);
+  };
+  el.addEventListener('pointerup', end);
+  el.addEventListener('pointercancel', end);
+  if (typeof def === 'number') {
+    el.addEventListener('dblclick', () => {
+      if (el.classList.contains('disabled')) return;
+      paint(def);
+      if (onInput) onInput(v);
+      if (onCommit) onCommit(v);
+    });
+  }
+  return { setValue: (t) => { if (!dragging) paint(t); } };
+}
+// 大小：0.55（小）~ 1.5（大），拖的时候程序坞跟着变（只预览），松手才保存（保存会重排最大化窗口的工作区，拖动中不能一直改）
+const SCALE_MIN = 0.55;
+const SCALE_MAX = 1.5;
+let scalePreviewAt = 0;
+const SCALE_DEF_T = (1 - SCALE_MIN) / (SCALE_MAX - SCALE_MIN); // 默认大小 1 倍
+const slScale = makeSlider(document.getElementById('sl-dockscale'), {
+  def: SCALE_DEF_T,
+  onInput: (t) => {
+    const now = performance.now();
+    if (now - scalePreviewAt < 30) return;
+    scalePreviewAt = now;
+    if (window.macShell.dockPreview) window.macShell.dockPreview({ dockScale: SCALE_MIN + t * (SCALE_MAX - SCALE_MIN) });
+  },
+  onCommit: (t) => window.macShell.updateSettings({ dockScale: Math.round((SCALE_MIN + t * (SCALE_MAX - SCALE_MIN)) * 100) / 100 }),
+});
+// 放大：最左边是「关」，12% 处是「小」（1.25 倍），最右是「大」（2.4 倍）；关和小之间松手吸到近的那头（和 macOS 一样）
+const MAG_OFF_END = 0.12;
+const MAG_MIN = 1.25;
+const MAG_MAX = 2.4;
+const magFromT = (t) => MAG_MIN + Math.max(0, (t - MAG_OFF_END) / (1 - MAG_OFF_END)) * (MAG_MAX - MAG_MIN);
+const tFromMag = (m) => MAG_OFF_END + ((Math.max(MAG_MIN, Math.min(MAG_MAX, m)) - MAG_MIN) / (MAG_MAX - MAG_MIN)) * (1 - MAG_OFF_END);
+const slMag = makeSlider(document.getElementById('sl-mag'), {
+  def: tFromMag(1.75), // 默认放大 1.75 倍（renderer/dock.js 的 MAG_DEFAULT）
+  snap: (t) => (t < MAG_OFF_END ? (t < MAG_OFF_END / 2 ? 0 : MAG_OFF_END) : t),
+  onCommit: (t) => {
+    if (t < MAG_OFF_END / 2) window.macShell.updateSettings({ dockMagnification: false });
+    else window.macShell.updateSettings({ dockMagnification: true, dockMagAmount: Math.round(magFromT(t) * 100) / 100 });
+  },
 });
 
 // 桌面图标排在哪
@@ -314,6 +380,73 @@ popHideDelay.addEventListener('mousedown', (e) => {
   });
 });
 
+// ── 灵动岛里的专注 / 喝水 / 天气等（存在灵动岛自己的数据里，和灵动岛「专注」页是同一份） ──
+let hubData = {};
+const FOCUS_DEF = { focusMin: 25, shortMin: 5, longMin: 15, autoBreak: true };
+const WATER_DEF = { on: true, target: 2000, cup: 250, interval: 60, from: '09:00', to: '21:00' };
+const focusSet = () => ({ ...FOCUS_DEF, ...(hubData.focus || {}) });
+const waterSet = () => ({ ...WATER_DEF, ...(hubData.water || {}) });
+function saveHub(key, val) {
+  hubData[key] = val;
+  window.macShell.hub('save', key, val);
+  renderHub();
+}
+const hours = (from, to) => Array.from({ length: to - from + 1 }, (_, i) => `${String(from + i).padStart(2, '0')}:00`);
+// 弹出菜单：选项 [值, 显示文字]；get / set 读写对应那一项
+function hubPopup(id, opts, get, set) {
+  const btn = document.getElementById(id);
+  btn.addEventListener('mousedown', (e) => {
+    e.preventDefault();
+    if (openMenu && openMenu.btn === btn) { closeMenu(); return; }
+    const cur = String(get());
+    const list = opts.map(([v, l]) => ({ value: String(v), label: l }));
+    if (!list.some((o) => o.value === cur)) list.unshift({ value: cur, label: cur }); // 灵动岛里设过的非整点时间也列出来
+    showPopupMenu(btn, list, cur, (v) => set(v));
+  });
+  return () => {
+    const cur = String(get());
+    const o = opts.find(([v]) => String(v) === cur);
+    btn.querySelector('.pop-text').textContent = o ? o[1] : cur;
+  };
+}
+const minOpts = (arr) => arr.map((v) => [v, `${v} 分钟`]);
+const mlOpts = (arr) => arr.map((v) => [v, `${v} ml`]);
+const hubPainters = [
+  hubPopup('pop-focusmin', minOpts([15, 20, 25, 30, 40, 45, 50, 60, 90]), () => focusSet().focusMin, (v) => saveHub('focus', { ...focusSet(), focusMin: Number(v) })),
+  hubPopup('pop-shortmin', minOpts([3, 5, 10, 15]), () => focusSet().shortMin, (v) => saveHub('focus', { ...focusSet(), shortMin: Number(v) })),
+  hubPopup('pop-longmin', minOpts([10, 15, 20, 25, 30]), () => focusSet().longMin, (v) => saveHub('focus', { ...focusSet(), longMin: Number(v) })),
+  hubPopup('pop-waterint', minOpts([30, 45, 60, 90, 120]), () => waterSet().interval, (v) => saveHub('water', { ...waterSet(), interval: Number(v) })),
+  hubPopup('pop-waterfrom', hours(5, 14).map((h) => [h, h]), () => waterSet().from, (v) => saveHub('water', { ...waterSet(), from: v })),
+  hubPopup('pop-waterto', hours(15, 23).map((h) => [h, h]), () => waterSet().to, (v) => saveHub('water', { ...waterSet(), to: v })),
+  hubPopup('pop-watertarget', mlOpts([1200, 1500, 1800, 2000, 2500, 3000]), () => waterSet().target, (v) => saveHub('water', { ...waterSet(), target: Number(v) })),
+  hubPopup('pop-watercup', mlOpts([150, 200, 250, 300, 400, 500]), () => waterSet().cup, (v) => saveHub('water', { ...waterSet(), cup: Number(v) })),
+];
+document.getElementById('sw-autobreak').addEventListener('click', () => saveHub('focus', { ...focusSet(), autoBreak: focusSet().autoBreak === false }));
+document.getElementById('sw-water').addEventListener('click', () => saveHub('water', { ...waterSet(), on: !waterSet().on }));
+document.querySelectorAll('[data-isltab]').forEach((b) => b.addEventListener('click', () => window.macShell.openIslandTab(b.dataset.isltab)));
+let islMailN = 0;
+let islCalN = 0;
+function renderHub() {
+  hubPainters.forEach((p) => p());
+  document.getElementById('sw-autobreak').classList.toggle('on', focusSet().autoBreak !== false);
+  const w = waterSet();
+  document.getElementById('sw-water').classList.toggle('on', Boolean(w.on));
+  ['row-water-interval', 'row-water-hours'].forEach((id) => { document.getElementById(id).style.opacity = w.on ? '' : '0.45'; });
+  const city = (hubData.weather || {}).city;
+  document.getElementById('isl-city').textContent = city && city.name ? [city.name, city.admin1].filter(Boolean).join('，') : '自动定位';
+  document.getElementById('isl-mail').textContent = islMailN ? `${islMailN} 个邮箱，新邮件和验证码会在灵动岛提醒` : '还没有添加';
+  document.getElementById('isl-cal').textContent = islCalN ? `${islCalN} 个日历订阅` : '还没有订阅（iCloud、Outlook、飞书等都能订阅）';
+}
+async function loadHub() {
+  try { hubData = (await window.macShell.hub('load')) || {}; } catch { hubData = {}; }
+  try { const m = await window.macShell.hub('mail-list'); islMailN = ((m && m.accounts) || []).length; } catch { }
+  try { const c = await window.macShell.hub('cal-state'); islCalN = ((c && c.sources) || []).length; } catch { }
+  renderHub();
+}
+loadHub();
+if (window.macShell.onHubData) window.macShell.onHubData((m) => { if (m && m.key) { hubData[m.key] = m.value; renderHub(); } });
+window.addEventListener('focus', () => loadHub()); // 在灵动岛里加了邮箱、换了城市，回到设置时更新
+
 // ── 设置值渲染 ──
 function renderState() {
   if (!state) return;
@@ -327,7 +460,8 @@ function renderState() {
   const hd = HIDEDELAY_OPTIONS.find((o) => o.value === String(s.dockHideDelay == null ? 1 : s.dockHideDelay)) || HIDEDELAY_OPTIONS[2];
   popHideDelay.querySelector('.pop-text').textContent = hd.label;
   document.getElementById('row-hidedelay').style.opacity = s.dockAutoHide === true ? '' : '0.45';
-  popDockScale.querySelector('.pop-text').textContent = nearestOption(DOCKSCALE_OPTIONS, Number(s.dockScale) || 1).label;
+  slScale.setValue(((Number(s.dockScale) || 1) - SCALE_MIN) / (SCALE_MAX - SCALE_MIN));
+  slMag.setValue(s.dockMagnification === false ? 0 : tFromMag(Number(s.dockMagAmount) || (typeof s.dockMagnification === 'number' ? s.dockMagnification : 1.75)));
   popDeskIcons.querySelector('.pop-text').textContent = s.macDesktopIcons === false ? '左上角' : '右上角';
   document.getElementById('sw-reducemotion').classList.toggle('on', s.reduceMotion === true);
   document.getElementById('sw-swipe').classList.toggle('on', s.swipeSpaces !== false);
@@ -339,7 +473,6 @@ function renderState() {
   document.getElementById('sw-islwheel').classList.toggle('on', s.islandWheel !== false);
   document.getElementById('sw-islbatt').classList.toggle('on', s.islandBattery !== false);
   ['sw-islpeek', 'sw-islwheel', 'sw-islbatt'].forEach((id) => { const r = document.getElementById(id).closest('.st-row'); r.style.opacity = s.islandEnabled === false ? '0.45' : ''; });
-  document.getElementById('sw-mag').classList.toggle('on', s.dockMagnification !== false);
   document.getElementById('sw-ql').classList.toggle('on', s.quickLookEnabled !== false);
   document.getElementById('sw-wallreveal').classList.toggle('on', s.clickWallpaperReveal !== false);
   document.getElementById('sw-maxcover').classList.toggle('on', s.maximizeCoversMenubar !== false);
@@ -354,9 +487,12 @@ function renderState() {
   document.getElementById('sw-mackbd').classList.toggle('on', s.macKeyboard !== false);
   document.getElementById('sw-macnotif').classList.toggle('on', s.macStyleNotifications !== false);
   document.getElementById('sw-dnd').classList.toggle('on', Boolean(s.doNotDisturb));
+  document.getElementById('sw-aibrief').classList.toggle('on', s.aiBrief !== false);
+  document.getElementById('sw-airelief').classList.toggle('on', s.aiRelief !== false);
 
-  const fx = MINFX_OPTIONS.find((o) => o.value === s.minimizeEffect) || MINFX_OPTIONS[0];
-  popMinfx.querySelector('.pop-text').textContent = fx.label;
+  markMinfx(MINFX_VALUES.includes(s.minimizeEffect) ? s.minimizeEffect : 'genie');
+  document.getElementById('hc-art').classList.toggle('off', s.hotCornersEnabled === false);
+  renderHotCorners(s);
 
   const tm = s.themeMode || 'dark';
   document.querySelectorAll('.appear-opt').forEach((o) => o.classList.toggle('sel', o.getAttribute('data-mode') === tm));
@@ -388,12 +524,47 @@ bindSwitch('sw-islkeys', 'islandKeyHint', { defaultOn: true });
 bindSwitch('sw-islnet', 'islandNetHint', { defaultOn: true });
 bindSwitch('sw-islwheel', 'islandWheel', { defaultOn: true });
 bindSwitch('sw-islbatt', 'islandBattery', { defaultOn: true });
-bindSwitch('sw-mag', 'dockMagnification', { defaultOn: true });
 bindSwitch('sw-ql', 'quickLookEnabled', { defaultOn: true });
 bindSwitch('sw-wallreveal', 'clickWallpaperReveal', { defaultOn: true });
 bindSwitch('sw-maxcover', 'maximizeCoversMenubar', { defaultOn: true });
 bindSwitch('sw-deskmenu', 'desktopMacMenu', { defaultOn: true });
 bindSwitch('sw-hc', 'hotCornersEnabled', { defaultOn: true });
+// 触发角：四个角各选一个功能（和 macOS「桌面与程序坞 → 触发角…」一样的选项）
+const HC_OPTIONS = [
+  { value: 'mission', label: '调度中心' },
+  { value: 'app', label: '应用程序窗口' },
+  { value: 'desktop', label: '桌面' },
+  { value: 'notif', label: '通知中心' },
+  { value: 'launchpad', label: '启动台' },
+  { value: 'lock', label: '锁定屏幕' },
+  { value: '', label: '—' },
+];
+const HC_DEFAULT = { tl: 'mission', tr: 'notif', bl: 'launchpad', br: 'desktop' };
+const hcMap = (s) => ({ ...HC_DEFAULT, ...((s && s.hotCorners) || {}) });
+function renderHotCorners(s) {
+  const m = hcMap(s);
+  document.querySelectorAll('.hc-tag[data-corner]').forEach((b) => {
+    const v = m[b.dataset.corner] || '';
+    b.querySelector('.pop-text').textContent = (HC_OPTIONS.find((o) => o.value === v) || HC_OPTIONS[HC_OPTIONS.length - 1]).label;
+    b.classList.toggle('none', !v);
+  });
+}
+document.querySelectorAll('.hc-tag[data-corner]').forEach((b) => {
+  b.addEventListener('mousedown', (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const s = (state && state.settings) || {};
+    const m = hcMap(s);
+    showPopupMenu(b, HC_OPTIONS, m[b.dataset.corner] || '', (v) => {
+      const next = { ...m, [b.dataset.corner]: v };
+      state.settings = { ...s, hotCorners: next, hotCornersEnabled: true };
+      renderHotCorners(state.settings);
+      window.macShell.updateSettings({ hotCorners: next, hotCornersEnabled: true });
+    });
+  });
+});
+// 触发角配图跟着开关立刻变淡/变亮（不等主进程回传）
+document.getElementById('sw-hc').addEventListener('click', (e) => document.getElementById('hc-art').classList.toggle('off', !e.currentTarget.classList.contains('on')));
 bindSwitch('sw-fsauto', 'fullscreenAutoHide', { defaultOn: true });
 bindSwitch('sw-clip', 'clipboardEnabled');
 bindSwitch('sw-traycolor', 'menubarTrayColor');
@@ -403,6 +574,42 @@ bindSwitch('sw-widgets', 'widgetsEnabled');
 bindSwitch('sw-mackbd', 'macKeyboard', { defaultOn: true });
 bindSwitch('sw-macnotif', 'macStyleNotifications', { defaultOn: true });
 bindSwitch('sw-dnd', 'doNotDisturb');
+bindSwitch('sw-aibrief', 'aiBrief', { defaultOn: true });
+bindSwitch('sw-airelief', 'aiRelief', { defaultOn: true });
+
+// ── 灵动岛 AI（MiniMax）的 Key：保存后只显示前后四位；测试会真的调一次 ──
+const aiKeyEl = document.getElementById('ai-key');
+const aiKeyDesc = document.getElementById('ai-key-desc');
+const aiTestDesc = document.getElementById('ai-test-desc');
+const AI_TEST_HINT = aiTestDesc.innerHTML;
+function paintAiStatus(st) {
+  aiKeyDesc.innerHTML = st && st.hasKey
+    ? `已保存（${esc(st.masked)}），加密存在这台电脑上`
+    : '加密存在这台电脑上，只用来调用 MiniMax';
+  aiKeyEl.placeholder = st && st.hasKey ? '已保存，要换就粘贴新的' : '粘贴你的 MiniMax API Key';
+}
+function esc(t) { return String(t || '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
+window.macShell.hub('assist-status').then(paintAiStatus).catch(() => { });
+document.getElementById('ai-key-save').addEventListener('click', async () => {
+  const v = aiKeyEl.value.trim();
+  if (!v) return;
+  const st = await window.macShell.hub('assist-key', v);
+  aiKeyEl.value = '';
+  paintAiStatus(st);
+  aiTestDesc.innerHTML = AI_TEST_HINT;
+});
+aiKeyEl.addEventListener('keydown', (e) => { if (e.key === 'Enter') document.getElementById('ai-key-save').click(); });
+document.getElementById('ai-test').addEventListener('click', async () => {
+  const b = document.getElementById('ai-test');
+  b.disabled = true;
+  aiTestDesc.textContent = '正在连接 MiniMax…';
+  const r = await window.macShell.hub('assist-test').catch(() => null);
+  b.disabled = false;
+  aiTestDesc.innerHTML = r && r.ok ? `<span class="ok">连接正常</span>，MiniMax 回复：${esc(r.text)}` : `<span class="bad">没连上</span>：${esc((r && r.error) || '未知错误')}（检查 Key 是否正确、网络能否访问 MiniMax）`;
+});
+document.getElementById('ai-test-desc').addEventListener('click', (e) => {
+  if (e.target.id === 'ai-get-key') { e.preventDefault(); window.macShell.hub('open-url', 'https://platform.minimaxi.com/user-center/basic-information/interface-key'); }
+});
 document.getElementById('btn-win-notif').addEventListener('click', () => window.macShell.launchTarget('ms-settings:notifications'));
 // 桌面与程序坞 →「编辑小组件…」：打开桌面上的小组件库（没开小组件会先打开）
 document.getElementById('btn-edit-widgets').addEventListener('click', () => {
@@ -561,6 +768,17 @@ async function init() {
     state = st;
     renderState();
   });
+
+  // 关于本机的显示器里放当前壁纸
+  const setAboutWall = (w) => {
+    ['ab-wall-img', 'art-wp-image'].forEach((id) => {
+      const im = document.getElementById(id);
+      if (!im) return;
+      if (w && w.dataUrl) im.setAttribute('href', w.dataUrl); else im.removeAttribute('href');
+    });
+  };
+  if (window.macShell.getWallpaper) window.macShell.getWallpaper().then(setAboutWall).catch(() => { });
+  if (window.macShell.onWallpaperUpdate) window.macShell.onWallpaperUpdate(setAboutWall);
 
   let info = null;
   try { info = await window.macShell.getAboutInfo(); } catch { info = null; }

@@ -261,12 +261,15 @@
       justify-content: center;
       transition: filter 0.08s linear;
     }
+    /* 保持窗口原来的长宽比、在格子里居中（和 macOS 一样，也和神奇效果最后一帧完全重合；以前一律拉成 4:3，宽窗口落下时会跳一下） */
     .dock-min-thumb {
       display: block;
       flex: none;
-      width: 100%;
-      height: 75%;
-      object-fit: fill;
+      width: auto;
+      height: auto;
+      max-width: 100%;
+      max-height: 100%;
+      object-fit: contain;
       border-radius: max(3px, calc(var(--t) * 0.065));
       box-shadow: 0 calc(var(--t) * 0.018) calc(var(--t) * 0.06) rgba(0, 0, 0, 0.30), 0 0 0 0.5px rgba(0, 0, 0, 0.20);
       background: rgba(128, 128, 128, 0.18);
@@ -617,8 +620,6 @@
 </head>
 <body class="booting">
   <div id="dock-edge-trigger"></div>
-  <div id="hotcorner-br" title="触发角：显示桌面"></div>
-  <div id="hotcorner-bl" title="触发角：经典启动台"></div>
   <div id="dock-win-popover" class="dock-panel"></div>
   <div id="dock-downloads-popover" class="dock-panel"></div>
   <div id="dock-ctx-menu" class="dock-menu"></div>

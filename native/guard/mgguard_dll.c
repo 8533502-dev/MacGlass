@@ -56,10 +56,11 @@ __declspec(dllexport) void CALLBACK MgWinEvent(HWINEVENTHOOK hook, DWORD ev, HWN
   wchar_t cls[64];
   cls[0] = 0;
   GetClassNameW(w, cls, 64);
-  if (ev == EVENT_OBJECT_LOCATIONCHANGE) {
-    // 只管我们这次藏过的：应用自己又把它挪回屏幕上了（罗技会挪两次），记下新位置再挪走
-    if (slot < 0) return;
+  if (ev == EVENT_OBJECT_LOCATIONCHANGE && slot >= 0) {
+    // 我们这次藏过的：应用自己又把它挪回屏幕上了（罗技会挪两次），记下新位置再挪走
   } else {
+    // 显示出来时还停在屏幕外（上次被藏过、应用复用同一个菜单窗口，比如抖音），显示后才自己挪进屏幕：
+    // 挪进来的这一下也按「新出现的菜单」处理，下面同样只认像菜单的弹出窗口
     // 只拦像菜单的弹出窗口：不带标题栏、不是子窗口、不太大；提示框、输入法、Chromium 的隐藏窗口不碰
     LONG st = GetWindowLongW(w, GWL_STYLE);
     if (st & WS_CHILD) return;

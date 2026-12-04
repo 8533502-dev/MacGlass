@@ -62,6 +62,8 @@ const ICON_PATHS = {
   memory: '<rect x="3" y="7" width="18" height="10" rx="1.6"/><line x1="7" y1="17" x2="7" y2="19.5"/><line x1="12" y1="17" x2="12" y2="19.5"/><line x1="17" y1="17" x2="17" y2="19.5"/><rect x="6" y="10" width="3" height="4" rx="0.5" fill="currentColor" stroke="none"/><rect x="10.5" y="10" width="3" height="4" rx="0.5" fill="currentColor" stroke="none"/><rect x="15" y="10" width="3" height="4" rx="0.5" fill="currentColor" stroke="none"/>',
   note: '<rect x="4" y="3.5" width="16" height="17" rx="2.5"/><line x1="8" y1="9" x2="16" y2="9"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="12.5" y2="17"/>',
   music: '<path d="M9 17.5V6l11-2.5v11.5" stroke-linejoin="round"/><circle cx="6.5" cy="17.5" r="2.6" fill="currentColor"/><circle cx="17.5" cy="15" r="2.6" fill="currentColor"/>',
+  clock: '<circle cx="12" cy="12" r="8.5"/><polyline points="12 7.5 12 12 15 14"/>',
+  mappin: '<path d="M12 21s-6.5-5.6-6.5-11a6.5 6.5 0 0 1 13 0c0 5.4-6.5 11-6.5 11z"/><circle cx="12" cy="10" r="2.3"/>',
   tray: '<path d="M3.5 13.5l2.4-7.2A2 2 0 0 1 7.8 5h8.4a2 2 0 0 1 1.9 1.3l2.4 7.2V18a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z" stroke-linejoin="round"/><path d="M3.5 13.5h4.8l1.4 2.4h4.6l1.4-2.4h4.8"/>',
 };
 function icon(name, size = 16, sw = 1.8) {
@@ -137,7 +139,7 @@ function anyOverlayOpen() {
 }
 
 let isTopSlidUp = false;
-const HIT_SELECTOR = '#menubar, #island-anchor, .mb-menu, #notif-drawer, #tray-drawer, #about-modal, #power-dialog, #hotcorner-tl, #hotcorner-tr, .nb';
+const HIT_SELECTOR = '#menubar, #island-anchor, .mb-menu, #notif-drawer, #tray-drawer, #about-modal, #power-dialog, .nb';
 
 // 菜单开着时菜单栏上不出提示文字（macOS 一样）：以前右键一个图标后鼠标往下滑，经过别的图标会冒出「QQ音乐 听我想听」盖在菜单上
 let tipsHidden = false;
@@ -176,9 +178,19 @@ function updatePointerPassThrough(clientX = -1, clientY = -1) {
   if (nbDragging) { setTopIgnore(false); return; }
   syncTips();
   const modalOpen = anyOverlayOpen();
-  backdrop.classList.toggle('active', modalOpen);
-  if (modalOpen) {
+  // 通知中心 / 关于本机开着时窗口拉到了整屏高：不能整块挡住鼠标（以前鼠标移到程序坞上，程序坞收不到、要等一会才缩回去），
+  // 只在面板上接鼠标，别处照样穿透；点面板外面关掉由桌面鼠标进程报告（见 onOutsideDown）
+  const tallOnly = modalOpen && tallWant && !expanded && !openMenuKey && !trayOpen;
+  backdrop.classList.toggle('active', modalOpen && !tallOnly);
+  if (modalOpen && !tallOnly) {
     setTopIgnore(false);
+    return;
+  }
+  if (tallOnly) {
+    if (pageDragging) { setTopIgnore(false); return; }
+    if (clientX < 0 || clientY < 0) return;
+    const el = document.elementFromPoint(clientX, clientY);
+    setTopIgnore(!(el && el.closest(HIT_SELECTOR)));
     return;
   }
   if (clientX >= 0 && clientY >= 0) {
@@ -217,10 +229,73 @@ function closeAllPopovers() {
 }
 
 backdrop.addEventListener('mousedown', () => closeAllPopovers());
+// 和 macOS 一样：菜单开着时点菜单外面任何地方（菜单栏空白处、桌面、别的窗口）都收起。
+// 菜单栏窗口里的点击自己判断；窗口外面的由桌面鼠标进程报告（只在菜单开着时报告）
+var pageDragging = false;
+let lastPageDownAt = -1e9;
+document.addEventListener('pointerdown', () => { lastPageDownAt = performance.now(); }, true);
+const KEEP_OPEN_SELECTOR = '.mb-menu, #notif-drawer, #tray-drawer, #about-modal, #power-dialog, .nb, [data-menu], .mb-tray-icon, #mb-tray-toggle, #mb-clock, #mb-cc, #mb-spotlight, #island-anchor';
+document.addEventListener('mousedown', (e) => {
+  if (!anyOverlayOpen()) return;
+  const t = e.target;
+  if (t && t.closest && t.closest(KEEP_OPEN_SELECTOR)) return;
+  closeAllPopovers();
+}, true);
+let lastOverlayOpen = false;
+setInterval(() => {
+  const open = anyOverlayOpen() || Boolean(traySess);
+  if (open === lastOverlayOpen) return;
+  lastOverlayOpen = open;
+  if (window.macShell.topMenuOpen) window.macShell.topMenuOpen(open);
+}, 80);
+if (window.macShell.onOutsideDown) {
+  window.macShell.onOutsideDown((m) => {
+    if (!m) return;
+    // 窗口拉到整屏高时，「窗口里面」也可能是穿透下去点在桌面 / 程序坞上：看点的地方是不是面板
+    if (m.inside && tallWant) {
+      // 这次按下页面自己已经收到了（桌面鼠标进程的报告晚到一点，那时关于本机可能已经被拖走了）
+      if (pageDragging || performance.now() - lastPageDownAt < 600) return;
+      const el = document.elementFromPoint(m.x, m.y);
+      if (el && el.closest && el.closest(KEEP_OPEN_SELECTOR)) return;
+      if (lastIgnoreState === false) return; // 窗口正接着鼠标：这次点击页面自己收得到，上面已经处理
+      closeAllPopovers();
+      return;
+    }
+    if (m.inside) return; // 窗口里面的点击上面已经处理
+    if (!anyOverlayOpen() && !(traySess && traySess.mode === 'native')) return;
+    closeAllPopovers();
+  });
+}
+// 点的是菜单栏的空白处（不是菜单、图标、灵动岛…）：焦点还给正在用的应用。
+// 以前菜单栏窗口拿到焦点后，全屏时让出来的菜单栏收不回去、窗口一直往下让着（双击菜单栏后窗口和菜单栏叠在一起）
+const BAR_ACTIVE_SELECTOR = '.mb-item, .mb-tray-icon, #mb-tray-toggle, #mb-clock, #mb-cc, #mb-spotlight, #island-anchor, #mb-app, [data-menu], button, input, textarea, select, .nb, .mb-menu, #notif-drawer, #tray-drawer, #about-modal, #power-dialog';
+document.addEventListener('mousedown', (e) => {
+  const t = e.target;
+  if (!t || !t.closest || !t.closest('#menubar') || t.closest(BAR_ACTIVE_SELECTOR)) return;
+  setTimeout(() => { if (!anyOverlayOpen() && !traySess && window.macShell.restoreFgFocus) window.macShell.restoreFgFocus(); }, 60);
+});
 // 应用自己的菜单原样显示着（微信）：点菜单栏别处要收起。菜单栏窗口不抢焦点，应用自己察觉不到这次点击
 document.addEventListener('mousedown', () => {
   if (traySess && traySess.mode === 'native') endTraySession(true);
 });
+
+// 排查卡顿用：滑入滑出期间逐帧记时（帧数、最长间隔、超过 25ms 的帧数），远程读 window.__slidePerf
+function sampleSlide(tag) {
+  const start = performance.now();
+  let last = start, n = 0, maxGap = 0, slow = 0;
+  const tick = (t) => {
+    const g = t - last; last = t; n++;
+    if (g > maxGap) maxGap = g;
+    if (g > 25) slow++;
+    if (t - start < 600) requestAnimationFrame(tick);
+    else {
+      window.__slidePerf = window.__slidePerf || [];
+      window.__slidePerf.push({ tag, frames: n, maxGap: Math.round(maxGap), slow });
+      if (window.__slidePerf.length > 20) window.__slidePerf.shift();
+    }
+  };
+  requestAnimationFrame(tick);
+}
 
 // ───────────── 时钟 & 日历 ─────────────
 const WEEK_FULL = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
@@ -272,7 +347,23 @@ function renderCalendar() {
   }
 }
 
-function setNotifOpen(next) {
+// 通知中心 / 关于本机开着时，菜单栏这个窗口拉到整块屏高（见主进程 top-tall）；都关了再缩回去
+var tallWant = false; // var：updatePointerPassThrough 可能在这行之前就被调用
+async function syncTall() {
+  const want = notifOpen || aboutOpen;
+  if (want === tallWant) return;
+  tallWant = want;
+  if (!window.macShell.setTopTall) return;
+  if (want) {
+    await window.macShell.setTopTall(true).catch(() => { });
+    // 等窗口真的变高（resize 到了）再显示，免得动画头几帧还截在旧高度里
+    if (window.innerHeight < screen.height - 4) await new Promise((r) => { const t = setTimeout(r, 120); window.addEventListener('resize', () => { clearTimeout(t); r(); }, { once: true }); });
+  } else {
+    window.macShell.setTopTall(false);
+  }
+}
+
+async function setNotifOpen(next) {
   if (next) {
     if (openMenuKey) closeDropdown();
     if (trayOpen) setTrayOpen(false);
@@ -286,8 +377,23 @@ function setNotifOpen(next) {
       t.remove();
     });
   }
+  const wasOpen = notifOpen;
   notifOpen = Boolean(next);
-  notifDrawer.classList.toggle('visible', notifOpen);
+  clearTimeout(setNotifOpen.closeTimer);
+  if (notifOpen) await syncTall();
+  if (notifOpen !== Boolean(next)) return; // 等窗口变高的时候又被关了
+  if (notifOpen) {
+    notifDrawer.classList.remove('closing');
+    notifDrawer.classList.add('visible');
+    requestAnimationFrame(syncNcVib);
+  } else if (wasOpen && notifDrawer.classList.contains('visible')) {
+    // 和 macOS 一样往右滑出去，不是一下就没了
+    notifDrawer.classList.add('closing');
+    setNotifOpen.closeTimer = setTimeout(() => { notifDrawer.classList.remove('visible', 'closing'); updatePointerPassThrough(); syncTall(); }, 240);
+  } else {
+    notifDrawer.classList.remove('visible', 'closing');
+    syncTall();
+  }
   document.getElementById('mb-clock').classList.toggle('open', notifOpen);
   updatePointerPassThrough();
 }
@@ -313,9 +419,43 @@ async function setAboutOpen(next) {
       .join('');
   }
   aboutOpen = Boolean(next);
+  if (aboutOpen) {
+    await syncTall();
+    if (!aboutOpen) return;
+    // 每次打开都回到屏幕上方中间（和 macOS 一样）
+    aboutModal.style.left = '';
+    aboutModal.style.top = '';
+    aboutModal.classList.remove('moved');
+  }
   aboutModal.classList.toggle('visible', aboutOpen);
   updatePointerPassThrough();
+  if (!aboutOpen) syncTall();
 }
+
+// 关于本机能拖：按住窗口空白处（不是按钮）拖动，和 macOS 的窗口一样，不能拖出屏幕
+aboutModal.addEventListener('pointerdown', (e) => {
+  if (e.button !== 0 || e.target.closest('button, a, input, #about-close')) return;
+  const r = aboutModal.getBoundingClientRect();
+  const ox = e.clientX - r.left, oy = e.clientY - r.top;
+  aboutModal.classList.add('moved');
+  aboutModal.style.left = `${r.left}px`;
+  aboutModal.style.top = `${r.top}px`;
+  aboutModal.setPointerCapture(e.pointerId);
+  pageDragging = true; // 拖着的时候窗口一直接鼠标（窗口拉成整屏高时，别处是穿透的）
+  setTopIgnore(false);
+  const barH = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--bar-h')) || 24;
+  const move = (ev) => {
+    const x = Math.max(-r.width + 60, Math.min(window.innerWidth - 60, ev.clientX - ox));
+    const y = Math.max(barH, Math.min(window.innerHeight - 40, ev.clientY - oy));
+    aboutModal.style.left = `${Math.round(x)}px`;
+    aboutModal.style.top = `${Math.round(y)}px`;
+  };
+  const up = () => { pageDragging = false; aboutModal.removeEventListener('pointermove', move); aboutModal.removeEventListener('pointerup', up); aboutModal.removeEventListener('pointercancel', up); };
+  aboutModal.addEventListener('pointermove', move);
+  aboutModal.addEventListener('pointerup', up);
+  aboutModal.addEventListener('pointercancel', up);
+  e.preventDefault();
+});
 
 document.getElementById('about-close').addEventListener('click', () => setAboutOpen(false));
 document.getElementById('about-more').addEventListener('click', () => {
@@ -394,10 +534,12 @@ let themeIsLight = false;
 let barSolid = false;
 let vibBuildSeq = 0;
 
+let barLuma = null; // 主进程量的：这条菜单栏下面实际显示的桌面有多亮（比壁纸文件准：纯色、幻灯片、动态壁纸都对）
 function applyBarInk() {
   const hasLuma = Boolean(wallInfo && typeof wallInfo.topLuma === 'number');
-  // 没拿到壁纸信息时退回到跟主题走
-  const wallBright = hasLuma ? wallInfo.topLuma > 0.6 : themeIsLight;
+  // 什么都没拿到时用白字（macOS 默认；白字带阴影，在大多数壁纸上都看得清）。
+  // 不跟主题走：Windows 的「系统深色」和「应用浅色」是两个开关，深色桌面上可能被判成浅色主题
+  const wallBright = typeof barLuma === 'boolean' ? barLuma : hasLuma ? wallInfo.topLuma > 0.6 : false;
   document.body.classList.toggle('wall-bright', wallBright);
   document.body.classList.toggle('bar-ink-dark', barSolid ? themeIsLight : wallBright);
 }
@@ -453,6 +595,8 @@ function syncVib(el) {
 }
 
 function onWallpaper(info) {
+  // 换了壁纸：上一次量的亮度作废，先按新壁纸算，等主进程量到新的再换
+  if (info && wallInfo && info.key !== wallInfo.key) barLuma = null;
   wallInfo = info || null;
   applyBarInk();
   buildVibrancy(wallInfo);
@@ -495,7 +639,11 @@ function closeDropdown(fade = false) {
   if (prevKey.startsWith('tray:')) {
     endTraySession(true);
   } else if (prevKey.startsWith('trayfb:') && traySess && traySess.mode === 'fallback') {
-    endTraySession(false);
+    // 统一菜单收起：应用自己的菜单还停在屏幕外开着，一起关掉（以前不关，要等 60 秒超时，期间应用一直被它占着）。
+    // 只有选了「完整菜单…」时留着：直接把它摆到图标下面，不用让应用重新拼一次
+    const keep = trayKeepNativeOnce;
+    trayKeepNativeOnce = false;
+    endTraySession(!keep);
   }
   // macOS 26：选中一项后闪一下再淡出（~180ms）；点外面 / Esc 关掉淡出 ~120ms；状态面板缩回淡出 140ms
   const isPanel = dropdown.classList.contains('panel');
@@ -528,7 +676,7 @@ function fgInfo() {
 }
 
 function buildMenuItems(key) {
-  if (key.startsWith('st:') || key.startsWith('trayfb:')) return buildStatusItems(key);
+  if (key.startsWith('st:') || key.startsWith('trayfb:') || key.startsWith('trayforce:')) return buildStatusItems(key);
   if (key.startsWith('tray:')) return (traySess && traySess.id === key.slice(5) && traySess.menuItems) || [];
   const s = (state && state.settings) || {};
   const { fgHwnd, fgApp } = fgInfo();
@@ -539,6 +687,7 @@ function buildMenuItems(key) {
     // 「最近使用的项目」没有数据来源，先不放。快捷键按 Mac 键盘的物理位置显示（Alt=⌘、Win=⌥、Ctrl=⌃）。
     return [
       { label: '关于本机', run: () => setAboutOpen(true) },
+      { label: '反馈问题…', run: () => window.macShell.openFeedback() },
       { sep: true },
       { label: '系统设置…', run: () => window.macShell.openSettings('general') },
       { label: 'App Store…', run: () => window.macShell.launchTarget('ms-windows-store:') },
@@ -1021,8 +1170,30 @@ function trayIconName(ic) {
   const tip = String(ic.tip || '').split(/\r?\n/)[0].trim();
   return tip || ic.appName || ic.processName || '托盘图标';
 }
+// 托盘应用的显示名，对所有软件同一套规则：
+// 1. 提示文字第一行短、像个名字（「抖音」「微信」）就用它；带冒号、百分号、版本号这类状态的不算
+// 2. 否则用程序文件的描述，去掉逗号后面的说明和「服务程序 / 托盘 / helper」这类后缀（「WPS服务程序，提供账号登录…」→「WPS」）
+// 3. 都不合适再用进程名
+function cleanAppLabel(x) {
+  let t = String(x || '').split(/[，,（(—–\n]|\s-\s/)[0].trim();
+  t = t.replace(/\s*(服务程序|后台服务|托盘程序|托盘|助手程序|系统托盘|tray( app)?|helper|service|daemon|agent|launcher|systray)$/i, '').trim();
+  t = t.replace(/[_\-\s]+(tray|helper|service|daemon|agent)$/i, '').trim();
+  return t;
+}
+function nameLike(t) {
+  if (!t || t.length > 16) return false;
+  if (/[:：%]|\d+\.\d+|https?:|已连接|正在|未连接|音量/.test(t)) return false;
+  return /[\u4e00-\u9fa5A-Za-z]/.test(t);
+}
 function trayAppName(ic) {
-  return ic.appName || ic.processName || '应用';
+  const proc = String(ic.processName || '');
+  const tip = cleanAppLabel(String(ic.tip || '').split('\n')[0]);
+  const desc = cleanAppLabel(ic.appName || '');
+  const descIsRaw = !desc || desc.toLowerCase() === proc.toLowerCase();
+  if (nameLike(tip) && (descIsRaw || /[\u4e00-\u9fa5]/.test(tip) || tip.length <= desc.length)) return tip;
+  if (!descIsRaw && desc.length <= 20) return desc;
+  if (nameLike(tip)) return tip;
+  return cleanAppLabel(proc) || proc || '应用';
 }
 function trayById(id) {
   return (trayIcons || []).find((ic) => ic.id === id) || null;
@@ -1084,12 +1255,36 @@ function buildStatusItems(key) {
     const el = document.querySelector(`#mb-tray-strip .mb-tray-icon[data-id="${CSS.escape(ic.id)}"]`) || document.getElementById('mb-tray-toggle');
     return [
       { label: `打开 ${name}`, run: () => pressTray(ic, el, 'left') },
+      { label: `${name} 的完整菜单…`, onPick: () => { trayKeepNativeOnce = true; }, run: () => { if (window.macShell.trayNativeNext) window.macShell.trayNativeNext(); setTimeout(() => pressTray(ic, el, 'right'), 60); } },
       { sep: true },
       { label: '在菜单栏中隐藏', run: () => window.macShell.setTrayAppVisibility(trayIconKey(ic), 'hide') },
-      { label: `退出 ${name}`, run: () => window.macShell.trayQuitApp && window.macShell.trayQuitApp(ic.id) },
+      { label: `退出 ${name}`, run: () => quitTrayApp(ic, el) },
+    ];
+  }
+  if (key.startsWith('trayforce:')) {
+    const ic = trayById(key.slice(10));
+    if (!ic) return [];
+    return [
+      { info: [`<b>「${escapeHtml(trayAppName(ic))}」没有响应退出</b>`, ''] },
+      { sep: true },
+      { label: '强制退出', run: () => window.macShell.trayQuitAppAsync(ic.pid, true) },
+      { label: '取消', run: () => { } },
     ];
   }
   return [];
+}
+
+// 托盘菜单的「退出」：真正退出；软件不理关闭、窗口又开在眼前时问要不要强制退出（和 Dock 一样）
+async function quitTrayApp(ic, el) {
+  if (!ic.pid || !window.macShell.trayQuitAppAsync) {
+    if (window.macShell.trayQuitApp) window.macShell.trayQuitApp(ic.id, ic.pid);
+    return;
+  }
+  const r = await window.macShell.trayQuitAppAsync(ic.pid).catch(() => null);
+  if (r && r.stubborn) {
+    const anchor = document.querySelector(`#mb-tray-strip .mb-tray-icon[data-id="${CSS.escape(ic.id)}"]`) || el || document.getElementById('mb-tray-toggle');
+    openDropdown(`trayforce:${ic.id}`, anchor);
+  }
 }
 
 // 音量：先拿到真实值再画滑块（以前先按 50 画、再跳到真实值，看着像「点一下音量就变了」）
@@ -1181,6 +1376,7 @@ function menuEsc(on) {
   menuEscOn = on;
   if (window.macShell.setMenuEsc) window.macShell.setMenuEsc(on);
 }
+let trayKeepNativeOnce = false;
 function endTraySession(cancelNative) {
   const s = traySess;
   traySess = null;
@@ -1192,7 +1388,7 @@ function endTraySession(cancelNative) {
   }
   if (s && s.el) s.el.classList.remove('open');
   // 选了一项（正在执行）时别去关应用的菜单
-  if (s && cancelNative && !s.selecting && (s.mode === 'menu' || s.mode === 'native' || s.mode === 'wait') && window.macShell.trayMenuCancel) {
+  if (s && cancelNative && !s.selecting && (s.mode === 'menu' || s.mode === 'native' || s.mode === 'wait' || s.mode === 'fallback') && window.macShell.trayMenuCancel) {
     window.macShell.trayMenuCancel();
   }
 }
@@ -1449,7 +1645,7 @@ function sendTrayRects() {
     trayIcons.forEach((ic) => { rects[ic.id] = tr; });
     document.querySelectorAll('#mb-tray-strip .mb-tray-icon[data-id]').forEach((el) => {
       const r = el.getBoundingClientRect();
-      rects[el.dataset.id] = [r.left, r.top, r.right, r.bottom].map(Math.round);
+      if (r.width > 0) rects[el.dataset.id] = [r.left, r.top, r.right, r.bottom].map(Math.round); // 收进箭头的：用箭头的位置
     });
     document.querySelectorAll('.mb-right [data-menu]').forEach((el) => {
       if (el.hidden) return;
@@ -1679,6 +1875,46 @@ function trayRank(ic) {
   return trayOrder[k];
 }
 
+// 菜单栏放不下所有图标时：先收紧间距（macOS 图标多时也会挤一挤），还放不下就从左边（最新的）开始收进 ‹ 箭头，
+// 箭头旁边显示收起了几个（「+3」），一眼就知道箭头里还有图标。屏幕变窄、时钟 / 正在播放变宽、灵动岛变宽都会重新算
+let lastTrayFitKey = '';
+function fitTrayStrip() {
+  const strip = document.getElementById('mb-tray-strip');
+  const toggle = document.getElementById('mb-tray-toggle');
+  if (!strip || !toggle) return;
+  const els = Array.from(strip.children);
+  els.forEach((el) => { el.style.display = ''; });
+  strip.classList.remove('tight');
+  const limit = trayLeftLimit();
+  if (els.length && strip.getBoundingClientRect().left < limit) strip.classList.add('tight');
+  let k = 0;
+  while (k < els.length && strip.getBoundingClientRect().left < limit) {
+    els[k].style.display = 'none';
+    k++;
+  }
+  toggle.classList.toggle('has-more', k > 0);
+  let badge = toggle.querySelector('.more');
+  if (k > 0) {
+    if (!badge) { badge = document.createElement('span'); badge.className = 'more'; toggle.appendChild(badge); }
+    badge.textContent = `+${k}`;
+    toggle.title = `还有 ${k} 个图标`;
+  } else {
+    if (badge) badge.remove();
+    toggle.title = '更多菜单栏图标';
+  }
+  lastTrayFitKey = trayFitKey();
+}
+function trayFitKey() {
+  const right = document.querySelector('.mb-right');
+  const strip = document.getElementById('mb-tray-strip');
+  return [innerWidth, Math.round(trayLeftLimit()), right ? Math.round(right.getBoundingClientRect().width - strip.getBoundingClientRect().width) : 0, strip ? strip.children.length : 0].join(',');
+}
+// 菜单栏右边别的东西变宽变窄（时钟、正在播放、灵动岛）时重新排一次；不变时什么都不做
+setInterval(() => {
+  if (!trayIcons || document.hidden) return;
+  if (trayFitKey() !== lastTrayFitKey) { fitTrayStrip(); reportTrayRects(); }
+}, 1000);
+
 function renderRealTray() {
   const hiddenKeys = new Set(((state && state.hiddenTrayApps) || []).map((x) => String(x).toLowerCase()));
   const hasBattery = Boolean(lastSysInfo && lastSysInfo.hasBattery);
@@ -1716,12 +1952,7 @@ function renderRealTray() {
     strip.appendChild(btn);
     return btn;
   });
-  const limit = trayLeftLimit();
-  let k = 0;
-  while (k < els.length && strip.getBoundingClientRect().left < limit) {
-    els[k].remove();
-    k++;
-  }
+  fitTrayStrip();
 
   // 2. 抽屉：全部图标；点按/右键/双击和菜单栏上一样，眼睛按钮 = 在菜单栏隐藏/显示
   document.getElementById('tray-count-badge').textContent = `${shown.length} 个图标`;
@@ -1742,7 +1973,7 @@ function renderRealTray() {
         <button class="tray-mini-btn" data-act="bar" title="${isHidden ? '在菜单栏显示' : '在菜单栏隐藏'}">${icon(isHidden ? 'arrowUp' : 'eyeSlash', 13, 1.9)}</button>
       </div>
     `;
-    row.querySelector('.tray-row-name').textContent = trayIconName(ic);
+    row.querySelector('.tray-row-name').textContent = kind ? trayIconName(ic) : trayAppName(ic); // 应用用统一的名字（「WPS」不是「WPS服务程序，提供…」），完整提示放在悬停里
     row.title = [ic.appName, ic.tip].filter(Boolean).join('\n');
     row.addEventListener('mousedown', (e) => {
       if (e.target.closest('button')) return;
@@ -1887,15 +2118,7 @@ document.getElementById('mb-clock').addEventListener('mousedown', (e) => {
   setNotifOpen(!notifOpen);
 });
 
-// 触发角（左上：调度中心）
-const hotCornerTL = document.getElementById('hotcorner-tl');
-let hotCornerTLTimer = null;
-hotCornerTL.addEventListener('mouseenter', () => {
-  if (state && state.settings && state.settings.hotCornersEnabled === false) return;
-  clearTimeout(hotCornerTLTimer);
-  hotCornerTLTimer = setTimeout(() => window.macShell.missionControl(), 280);
-});
-hotCornerTL.addEventListener('mouseleave', () => clearTimeout(hotCornerTLTimer));
+// 触发角：在主进程里按鼠标位置判断（main.js 的 hotCornerTick），四个角各自能选功能
 
 
 // ───────────── 灵动岛：逻辑在 island.js（setExpanded / showIslandAlert / updateIslandLive …） ─────────────
@@ -1921,11 +2144,22 @@ function alertLook(source) {
     [/媒体|music|音乐/, 'music', 'linear-gradient(180deg,#ff5e7e,#e0245e)'],
     [/claude/, 'sparkle', 'linear-gradient(180deg,#e98a5f,#c8603a)'],
     [/codex|gpt|openai|^ai$/, 'terminal', 'linear-gradient(180deg,#3a3a3c,#1c1c1e)'],
+    [/验证码/, 'envelope', 'linear-gradient(180deg,#5ee07a,#2fb14f)'],
+    [/邮件|mail/, 'envelope', 'linear-gradient(180deg,#5fb3ff,#1f7cf2)'],
+    [/日历|日程|calendar/, 'cal', 'linear-gradient(180deg,#ff6b6b,#e5383b)'],
+    [/喝水|water/, 'drop', 'linear-gradient(180deg,#64d2ff,#30b0e0)'],
+    [/网络|wi-?fi|network/, 'wifi', 'linear-gradient(180deg,#5fb3ff,#1f7cf2)'],
+    [/天气|weather/, 'cloud', 'linear-gradient(180deg,#64b5ff,#2f7cf2)'],
+    [/简报|休息|解乏|assist/, 'sparkle', 'linear-gradient(180deg,#8e8cf6,#5e5ce6)'],
+    [/微信|wechat|weixin|qq|飞书|feishu|lark|钉钉|dingtalk|消息/, 'chat', 'linear-gradient(180deg,#5ee07a,#2fb14f)'],
+    [/系统|system|电池|battery/, 'gauge', 'linear-gradient(180deg,#a5a9b2,#6e727c)'],
   ];
   for (const [re, ic, bg] of table) if (re.test(s)) return { ic, bg };
   return { ic: 'bell', bg: 'linear-gradient(180deg,#ff6b6b,#e5383b)' };
 }
 function alertIconHtml(source, cls = 'nb-icon', size = 20) {
+  // MacGlass 自己的提醒（冲突提示、登录时打开…）：用 MacGlass 的图标
+  if (/mac ?glass/i.test(String(source || ''))) return `<img class="${cls} img" src="./assets/app-icon.png" alt="" draggable="false" />`;
   const look = alertLook(source);
   return `<div class="${cls}" style="background:${look.bg}">${icon(look.ic, size, 1.9)}</div>`;
 }
@@ -1962,16 +2196,15 @@ function notifInnerHtml(a, p, withClose) {
     ${withClose ? `<button class="${p}-close" title="清除">${icon('close', 9, 3)}</button>` : ''}
     ${notifIconHtml(a, `${p}-icon`)}
     <div class="${p}-main">
-      <div class="${p}-top"><span class="${p}-app"></span><span class="${p}-time"></span></div>
-      <div class="${p}-title"></div>
+      <div class="${p}-top"><span class="${p}-title"></span><span class="${p}-time"></span></div>
       <div class="${p}-body"></div>
     </div>
     ${a.imagePath ? `<img class="${p}-thumb" src="${escapeHtml(window.macShell.fileUrl(a.imagePath))}" alt="" draggable="false" />` : ''}`;
 }
 function fillNotif(el, a, p, timeText) {
   el.classList.toggle('has-thumb', Boolean(a.imagePath));
-  el.querySelector(`.${p}-app`).textContent = a.source || '通知';
   el.querySelector(`.${p}-time`).textContent = timeText;
+  el.title = a.source || ''; // 应用名（鼠标停一下看得到；展开的分组标题上也有）
   const title = el.querySelector(`.${p}-title`);
   const body = el.querySelector(`.${p}-body`);
   // 只有一行字的通知：那行当标题
@@ -1993,6 +2226,7 @@ function dismissToast(toast) {
   setTimeout(() => {
     toast.remove();
     updatePointerPassThrough();
+    syncNbVib();
   }, 360);
 }
 
@@ -2046,6 +2280,8 @@ function showBanner(a, o = {}) {
     t.style.translate = '';
   });
   live.slice(2).forEach((t) => dismissToast(t));
+  syncNbVib();
+  setTimeout(syncNbVib, 520); // 旧的往下挪完、收掉的那条走完以后再对一次
   toast._arm();
 }
 function wireBannerClose(toast) {
@@ -2329,7 +2565,33 @@ function renderNotifCenter() {
     stack.appendChild(c);
     list.appendChild(stack);
   });
+  syncNcVib();
 }
+// 通知中心里每张玻璃卡的模糊壁纸要对准它在屏幕上的位置；抽屉滑进来时按「滑到位」的位置算，背景不跟着漂
+// 横幅的玻璃：模糊壁纸对准它停稳后的位置（按布局位置算，不受滑入动画的 transform 影响）
+function syncNbVib() {
+  const stack = document.getElementById('toast-stack');
+  if (!stack) return;
+  const sr = stack.getBoundingClientRect();
+  stack.querySelectorAll('.nb').forEach((t) => {
+    t.style.setProperty('--vx', `${Math.round(sr.left + t.offsetLeft)}px`);
+    t.style.setProperty('--vy', `${Math.round(sr.top + t.offsetTop)}px`);
+  });
+}
+{ const ts = document.getElementById('toast-stack'); if (ts) ts.addEventListener('transitionend', (e) => { if (e.target === ts) syncNbVib(); }); } // 音量指示器出来时横幅整体下移
+function syncNcVib() {
+  const drawer = document.getElementById('notif-drawer');
+  if (!drawer || !drawer.classList.contains('visible')) return;
+  const d = drawer.getBoundingClientRect();
+  const dx = d.left - (window.innerWidth - drawer.offsetWidth);
+  drawer.querySelectorAll('.nc-card, .nc-ghost, .nc-widget, .nc-pill-btn').forEach((el) => {
+    const r = el.getBoundingClientRect();
+    el.style.setProperty('--vx', `${Math.round(r.left - dx)}px`);
+    el.style.setProperty('--vy', `${Math.round(r.top)}px`);
+  });
+}
+document.getElementById('notif-drawer').addEventListener('scroll', () => syncNcVib(), { passive: true });
+window.addEventListener('resize', () => syncNcVib());
 document.getElementById('notif-clear').addEventListener('click', () => {
   const newest = allAlerts().reduce((m, a) => Math.max(m, alertTime(a)), 0);
   try { localStorage.setItem(NC_CLEARED_KEY, String(Math.max(newest, Date.now()))); } catch { /* ignore */ }
@@ -2484,7 +2746,7 @@ if (window.macShell.onBarState) {
 }
 function applySolidBar(info) {
   if (barStateSeen) return;
-  setSolidBar(Boolean(info && (info.fgMaximized || info.isMaximized || info.isFullscreen)));
+  setSolidBar(Boolean(info && (info.fgMaximized || info.isMaximized || info.isFullscreen || info.barCoverMax || info.barCoverFs)));
 }
 function setSolidBar(solid) {
   document.body.classList.toggle('bar-solid', solid);
@@ -2528,7 +2790,10 @@ async function init() {
   });
   window.macShell.onSystemInfo((info) => {
     if (!info) return;
+    // 前台换了：后台视频的那条声波要不要显示跟着变
+    const fgChanged = !lastSysInfo || info.foregroundHwnd !== lastSysInfo.foregroundHwnd;
     lastSysInfo = info;
+    if (fgChanged && lastNowPlaying && lastNowPlaying.kind === 'video' && typeof islRender === 'function') islRender();
     if (info.foregroundApp) {
       pendingFgApp = info.foregroundApp;
       if (!trayInteracting()) applyFgApp();
@@ -2543,11 +2808,13 @@ async function init() {
       winNotifs = Array.isArray(list) ? list : [];
       if (notifOpen) renderNotifCenter();
     };
-    window.macShell.onWinNotifications(setWinNotifs);
-    window.macShell.onWinNotifBanner((n) => pushWinBanner(n));
-    window.macShell.getWinNotifications().then(setWinNotifs).catch(() => { });
+    // 聊天软件的系统通知：灵动岛弹「谁：说了什么」并收进「消息」页，不再右上角弹横幅（同一条不出现两次）
+    window.macShell.onWinNotifications((list) => { setWinNotifs(list); if (window.Hub && Hub.onWinNotifList) Hub.onWinNotifList(list); });
+    window.macShell.onWinNotifBanner((n) => { if (window.Hub && Hub.onWinNotif && Hub.onWinNotif(n)) return; pushWinBanner(n); });
+    window.macShell.getWinNotifications().then((list) => { setWinNotifs(list); if (window.Hub && Hub.onWinNotifList) Hub.onWinNotifList(list); }).catch(() => { });
   }
   window.macShell.onToggleIsland(() => setExpanded(!expanded));
+  if (window.macShell.onOpenIslandTab) window.macShell.onOpenIslandTab((tab) => { setExpanded(true); if (window.Hub && tab) window.Hub.select(tab); });
   window.macShell.onToggleNotif(() => setNotifOpen(!notifOpen));
   window.macShell.onMediaUpdate((np) => renderNowPlaying(np));
   window.macShell.onLyricsUpdate((lyr) => { currentLyrics = lyr || { title: '', lines: [], startedAt: 0 }; });
@@ -2564,6 +2831,7 @@ async function init() {
   }
   window.macShell.onThemeUpdate((t) => applyTheme(t));
   if (window.macShell.onWallpaperUpdate) window.macShell.onWallpaperUpdate((info) => onWallpaper(info));
+  if (window.macShell.onBarLuma) window.macShell.onBarLuma((v) => { barLuma = typeof v === 'boolean' ? v : null; applyBarInk(); });
   // 内容画好了再滑进来（等字体、托盘图标解码、两帧），最多等 1.2 秒
   bootReveal();
   if (window.macShell.onShellExit) window.macShell.onShellExit(() => {
@@ -2571,6 +2839,7 @@ async function init() {
     document.body.classList.add('exiting');
   });
   window.macShell.onTopBarSlide((hidden) => {
+    if (Boolean(hidden) !== isTopSlidUp) sampleSlide(hidden ? 'bar-up' : 'bar-down');
     isTopSlidUp = Boolean(hidden);
     if (isTopSlidUp && !anyOverlayOpen()) {
       document.body.classList.add('top-slid-up');
@@ -2580,15 +2849,6 @@ async function init() {
     }
   });
 
-  // 右上触发角（停留 280ms -> 通知中心）
-  const hcTR = document.getElementById('hotcorner-tr');
-  let trTimer = null;
-  hcTR.addEventListener('mouseenter', () => {
-    if (state && state.settings && state.settings.hotCornersEnabled === false) return;
-    clearTimeout(trTimer);
-    trTimer = setTimeout(() => setNotifOpen(!notifOpen), 280);
-  });
-  hcTR.addEventListener('mouseleave', () => clearTimeout(trTimer));
 
   window.macShell.onOsdHud((payload) => showOsd(payload));
 

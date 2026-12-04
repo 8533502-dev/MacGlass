@@ -375,6 +375,18 @@ async function init() {
   window.macShell.onThemeUpdate(applyTheme);
   window.macShell.onSystemInfo(renderConnectivity);
 
+  // 背景模糊：主程序弹出前截下背后那一块（整个窗口大小），这里按窗口坐标对齐后模糊
+  if (window.macShell.onCcBackdrop) {
+    const bd = document.getElementById('cc-bd');
+    window.macShell.onCcBackdrop((m) => {
+      if (!m || !m.path) { document.body.classList.remove('has-bd'); return; }
+      const r = root.getBoundingClientRect();
+      bd.style.backgroundImage = `url("${window.macShell.fileUrl(m.path, m.v)}")`;
+      bd.style.backgroundSize = `${window.innerWidth}px ${window.innerHeight}px`;
+      bd.style.backgroundPosition = `${40 - r.left}px ${40 - r.top}px`;
+      document.body.classList.add('has-bd');
+    });
+  }
   // 每次弹出：重播下拉动画、回到主界面、刷新音量亮度
   window.addEventListener('focus', () => {
     root.classList.remove('opening');

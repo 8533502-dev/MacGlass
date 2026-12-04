@@ -176,6 +176,15 @@ class LocalStore {
     return this.state.pinnedApps;
   }
 
+  // 改一个固定应用的名字 / 目标 / 图标（默认的「浏览器」换成系统默认浏览器的真图标）
+  updatePinnedApp(id, patch) {
+    const a = this.state.pinnedApps.find((x) => x.id === id);
+    if (!a || !patch) return this.state.pinnedApps;
+    Object.assign(a, patch);
+    this.save();
+    return this.state.pinnedApps;
+  }
+
   unpinApp(id) {
     // Keep Finder & Launchpad always available
     if (id === 'finder' || id === 'launchpad') return this.state.pinnedApps;

@@ -58,6 +58,8 @@ namespace MacGlassBridge
             static bool lArmed;
             // 标题栏「—」：按下时问窗口这里是不是最小化按钮（HTMINBUTTON），是就把这次点击接过来，交给 MacGlass 播神奇效果再最小化
             static bool minIntercept = true;
+            // 菜单栏的菜单开着时：每次按下鼠标都报告（点在菜单外面就收起，和 macOS 一样）。stdin 收 "tap 1" / "tap 0"
+            static volatile bool tapAll;
             static IntPtr minHwnd = IntPtr.Zero, minTarget = IntPtr.Zero;
             [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr h, uint flags);
             [DllImport("user32.dll")] static extern bool IsZoomed(IntPtr h);
@@ -203,12 +205,20 @@ namespace MacGlassBridge
                 {
                     int x = args.Length > 1 ? SafeInt(args[1], 0) : 0;
                     int y = args.Length > 2 ? SafeInt(args[2], 0) : 0;
-                    SetCursorPos(x, y);
-                    Thread.Sleep(30);
+                    // 鼠标现在（点「更多选项…」的地方）底下就是桌面空白处：就地右键，鼠标完全不动，Windows 菜单出现在鼠标下面。
+                    // 底下是图标 / 别的窗口：回到当初右键的地方点，点完马上把鼠标放回来（以前鼠标会被拽到 Windows 菜单的左上角停着）
+                    Thread.Sleep(40); // 等我们自己的菜单收起来
+                    POINT cp;
+                    bool haveCur = GetCursorPos(out cp);
+                    PT cur = new PT { X = cp.X, Y = cp.Y };
+                    IntPtr lvHere = haveCur ? DesktopListAt(cur) : IntPtr.Zero;
+                    bool inPlace = lvHere != IntPtr.Zero && IsEmptySpot(lvHere, cur);
+                    if (!inPlace) { SetCursorPos(x, y); Thread.Sleep(15); }
                     mouse_event(0x0008 /* RIGHTDOWN */, 0, 0, 0, MG_MARK);
-                    Thread.Sleep(20);
+                    Thread.Sleep(15);
                     mouse_event(0x0010 /* RIGHTUP */, 0, 0, 0, MG_MARK);
-                    Console.WriteLine("{\"ok\":true}");
+                    if (!inPlace && haveCur) { Thread.Sleep(10); SetCursorPos(cur.X, cur.Y); }
+                    Console.WriteLine("{\"ok\":true,\"inPlace\":" + (inPlace ? "true" : "false") + "}");
                     return true;
                 }
                 if (args[0] == "desktop-refresh")
@@ -247,7 +257,17 @@ namespace MacGlassBridge
                 }
                 new Thread(() =>
                 {
-                    try { while (Console.In.ReadLine() != null) { } } catch { }
+                    try
+                    {
+                        string line;
+                        while ((line = Console.In.ReadLine()) != null)
+                        {
+                            line = line.Trim();
+                            if (line == "tap 1") tapAll = true;
+                            else if (line == "tap 0") tapAll = false;
+                        }
+                    }
+                    catch { }
                     try { WinFix.ReleaseClip(); } catch { }
                     Environment.Exit(0);
                 }) { IsBackground = true }.Start();
@@ -362,6 +382,11 @@ namespace MacGlassBridge
                     if (msg != WM_LBUTTONDOWN && msg != WM_LBUTTONUP && msg != WM_RBUTTONDOWN && msg != WM_RBUTTONUP)
                         return CallNextHookEx(hook, code, wParam, lParam);
                     var m = (MSLL)Marshal.PtrToStructure(lParam, typeof(MSLL));
+                    if (tapAll && (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN))
+                    {
+                        string tap = "{\"event\":\"any-down\",\"x\":" + m.pt.X + ",\"y\":" + m.pt.Y + ",\"b\":\"" + (msg == WM_LBUTTONDOWN ? "left" : "right") + "\"}";
+                        ThreadPool.QueueUserWorkItem((_) => Emit(tap));
+                    }
 
                     if (msg == WM_RBUTTONUP && rSwallowing)
                     {

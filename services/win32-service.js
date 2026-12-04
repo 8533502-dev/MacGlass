@@ -407,14 +407,21 @@ function isTaskbarHidden() {
   return taskbarHidden;
 }
 
+// 快速查看开着时，跟着资源管理器 / 桌面上的选中换预览
+let quickLookSelectHandler = null;
+function setQuickLookFollow(on, currentPath = '', onSelect = null) {
+  quickLookSelectHandler = on ? onSelect : null;
+  try { if (quickLookProc && quickLookProc.stdin && quickLookProc.stdin.writable) quickLookProc.stdin.write(on ? `follow 1 ${String(currentPath).replace(/[\r\n]/g, '')}\n` : 'follow 0\n'); } catch { }
+}
 function startQuickLookDaemon(onTrigger, onMinimizeStart, onForeground) {
   stopQuickLookDaemon();
   if (!fs.existsSync(BRIDGE_PATH)) return;
   try {
     quickLookProc = boost(spawn(BRIDGE_PATH, ['quicklook-daemon', String(process.pid)], {
-      stdio: ['ignore', 'pipe', 'ignore'],
+      stdio: ['pipe', 'pipe', 'ignore'],
       windowsHide: true,
     }));
+    quickLookProc.stdin.on('error', () => { });
     let buffer = '';
     quickLookProc.stdout.setEncoding('utf8');
     quickLookProc.stdout.on('data', (chunk) => {
@@ -428,6 +435,8 @@ function startQuickLookDaemon(onTrigger, onMinimizeStart, onForeground) {
           const msg = JSON.parse(trimmed);
           if (msg && msg.event === 'quicklook' && msg.path && onTrigger) {
             onTrigger(msg.path, msg.origin || null);
+          } else if (msg && msg.event === 'ql-select' && msg.path && quickLookSelectHandler) {
+            quickLookSelectHandler(msg.path, msg.origin || null);
           } else if (msg && msg.event === 'minimize-start' && msg.hwnd && onMinimizeStart) {
             onMinimizeStart(String(msg.hwnd));
           } else if (msg && msg.event === 'foreground' && onForeground) {
@@ -463,6 +472,7 @@ function startDesktopMouse(onEvent, opts = {}) {
     if (opts.barDip > 0) args.push(`bar=${Math.round(opts.barDip)}`);
     const proc = boost(spawn(BRIDGE_PATH, args, { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true }));
     desktopMouseProc = proc;
+    if (desktopMouseTapOn) { try { proc.stdin.write('tap 1\n'); } catch { } }
     let buf = '';
     proc.stdout.setEncoding('utf8');
     proc.stdout.on('data', (chunk) => {
@@ -483,6 +493,14 @@ function startDesktopMouse(onEvent, opts = {}) {
   }
 }
 function isDesktopMouseRunning() { return Boolean(desktopMouseProc); }
+// 菜单栏的菜单开着时让桌面鼠标进程报告每一次按下（点菜单外面收起菜单）
+let desktopMouseTapOn = false;
+function desktopMouseTap(on) {
+  on = Boolean(on);
+  if (on === desktopMouseTapOn) return;
+  desktopMouseTapOn = on;
+  if (desktopMouseProc) { try { desktopMouseProc.stdin.write(on ? 'tap 1\n' : 'tap 0\n'); } catch { } }
+}
 function stopDesktopMouse() {
   if (desktopMouseProc) {
     try { desktopMouseProc.stdin.end(); } catch { }
@@ -580,6 +598,11 @@ async function extractIcon(filePath) {
   if (!filePath) return { iconPath: '', iconDataUrl: '' };
   const res = await runBridge(['extract-icon', String(filePath)]);
   return res && !res.error ? res : { iconPath: '', iconDataUrl: '' };
+}
+
+// 像 macOS 一样真的退出：请它关闭；缩到托盘 / 后台的再结束它的所有进程；还有「是否保存」这类窗口就停下交给用户
+async function quitAppFull(pid, force) {
+  return runBridge(['quit-app-full', String(pid || 0), String(process.pid)].concat(force ? ['force'] : []), 9000);
 }
 
 async function killPid(pid) {
@@ -778,16 +801,16 @@ async function switchSpace(dir) {
 }
 
 // 开始菜单快捷方式 + 商店应用，整理成干净的清单（见 app-catalog.js）；新 bridge 不可用时退回老接口
-async function listInstalledApps() {
+async function listInstalledApps(extra = []) {
   const res = await runBridge(['apps2'], 20000);
-  if (Array.isArray(res) && res.length) return buildCatalog(res);
+  if (Array.isArray(res) && res.length) return buildCatalog(res.concat(Array.isArray(extra) ? extra : []));
   const old = await runBridge(['apps'], 8000);
   return Array.isArray(old) ? buildCatalog(old.map((a) => ({ ...a, source: 'startmenu' }))) : [];
 }
 
 async function getWallpaperInfo() {
   const res = await sysInfoServer.request(['wallpaper'], 3000);
-  return res && res.path ? res : null;
+  return res && (res.path || res.solid) ? res : null;
 }
 
 // 桌面图标按 macOS 排（右上角、菜单栏正下方开始，从右往左一列列排）。lastCount=-1 强制重排
@@ -807,6 +830,14 @@ async function desktopPaste(check = false) {
 // 保留 Windows 图标布局时：桌面图标的排列区域（每块屏一块，物理像素屏幕坐标）+ 小组件位置
 async function desktopWinFix(rects, avoid) {
   return sysInfoServer.request(['desktop-win-fix', rects, avoid || '-'], 4000);
+}
+// 菜单栏那一条实际显示的桌面有多亮（物理像素屏幕坐标）：{ luma, frac }，被窗口挡住太多时没有 luma
+async function barLuma(x, y, w, h) {
+  return sysInfoServer.request(['bar-luma', String(Math.round(x)), String(Math.round(y)), String(Math.round(w)), String(Math.round(h)), String(process.pid)], 3000);
+}
+// Mac 式排列：只把桌面图标的排列区域顶边设到菜单栏下面（不挪图标）
+async function desktopWorkAreasSet(rects) {
+  return sysInfoServer.request(['desktop-workareas-set', rects, '-'], 4000);
 }
 async function desktopClearTop(px) {
   return sysInfoServer.request(['desktop-clear-top', String(Math.round(px))], 4000);
@@ -904,8 +935,9 @@ async function launchTarget(target) {
   }
 }
 
-function listDownloadsStack() {
-  const dlDir = path.join(os.homedir(), 'Downloads');
+// dir：堆栈的文件夹（默认系统的「下载」，用户在 Windows 设置里挪过位置也跟着走）；sort：added 添加日期 / modified 修改日期 / name 名称 / kind 种类
+function listDownloadsStack(dir, sort) {
+  const dlDir = dir || path.join(os.homedir(), 'Downloads');
   if (!fs.existsSync(dlDir)) return { dir: dlDir, items: [] };
   try {
     const items = fs.readdirSync(dlDir, { withFileTypes: true })
@@ -913,16 +945,26 @@ function listDownloadsStack() {
       .map((en) => {
         const full = path.join(dlDir, en.name);
         let mtime = 0;
+        let btime = 0;
         let size = 0;
         try {
           const st = fs.statSync(full);
           mtime = st.mtimeMs;
+          btime = st.birthtimeMs || st.ctimeMs; // 放进这个文件夹的时间（Windows 上复制 / 下载进来就是创建时间）
           size = st.size;
         } catch { }
-        return { name: en.name, path: full, isDir: en.isDirectory(), mtime, size };
-      })
-      .sort((a, b) => b.mtime - a.mtime)
-      .slice(0, 14);
+        return { name: en.name, path: full, isDir: en.isDirectory(), mtime, btime, size };
+      });
+    const coll = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' });
+    const extOf = (n) => (path.extname(n) || '').toLowerCase();
+    const cmp = {
+      added: (a, b) => b.btime - a.btime,
+      modified: (a, b) => b.mtime - a.mtime,
+      name: (a, b) => coll.compare(a.name, b.name),
+      kind: (a, b) => (a.isDir === b.isDir ? 0 : a.isDir ? -1 : 1) || coll.compare(extOf(a.name), extOf(b.name)) || coll.compare(a.name, b.name),
+    }[sort] || ((a, b) => b.btime - a.btime);
+    items.sort(cmp);
+    items.splice(14);
     return { dir: dlDir, items };
   } catch {
     return { dir: dlDir, items: [] };
@@ -931,6 +973,16 @@ function listDownloadsStack() {
 
 async function tileWindow(hwnd, mode) {
   return viaServer(quickServer, ['tile-window', String(hwnd), String(mode || 'fill')]);
+}
+
+// 让资源管理器刷新桌面和图标缓存（和按 F5 一样，另外通知「关联 / 图标变了」）
+async function desktopRefresh() {
+  return runBridge(['desktop-refresh'], 4000).catch(() => null);
+}
+
+// 给一直最小化着、没有截图的窗口补一张画面（屏幕外不激活地还原一下再最小化，见 win32-bridge-minsnap.cs）
+async function snapMinimized(hwnd) {
+  return runBridge(['snap-min', String(hwnd)], 15000) // bridge 自己 9 秒内收尾（见 win32-bridge-minsnap.cs）.catch(() => null);
 }
 
 async function hubPerf() { return hubServer.request(['hub-perf'], 4000).catch(() => null); }
@@ -989,6 +1041,8 @@ module.exports = {
   stopSmtcReader,
   startDesktopMouse,
   isDesktopMouseRunning,
+  snapMinimized,
+  desktopRefresh,
   stopDesktopMouse,
   desktopNativeMenu,
   setStoredAutoHideOrig,
@@ -1005,6 +1059,8 @@ module.exports = {
   getWallpaperInfo,
   desktopClearTop,
   desktopWinFix,
+  desktopWorkAreasSet,
+  barLuma,
   desktopMacLayout,
   desktopPaste,
   systemPower,
@@ -1021,6 +1077,7 @@ module.exports = {
   setWorkAreaAt,
   setEdgeBars,
   startQuickLookDaemon,
+  setQuickLookFollow,
   stopQuickLookDaemon,
   buildQuickLookPayload,
   listWindows,
@@ -1028,6 +1085,8 @@ module.exports = {
   wakeApp,
   extractIcon,
   killPid,
+  quitAppFull,
+  desktopMouseTap,
   arrangeDesktop,
   getSystemInfo,
   focusWindow,
@@ -1206,6 +1265,21 @@ function trayMenuCancel() {
 }
 
 // 「退出」：给托盘应用的窗口发 WM_CLOSE（不强制结束）
+function trayNativeNext() {
+  return trayHostSend({ cmd: 'native-next' });
+}
+module.exports.trayNativeNext = trayNativeNext;
+// 截屏幕上一块（物理像素），缩小 div 倍存成 JPEG：面板背景模糊用
+async function screenRect(rect, div, outPath) {
+  const r = await viaServer(quickServer, ['screen-rect', String(Math.round(rect.x)), String(Math.round(rect.y)), String(Math.round(rect.width)), String(Math.round(rect.height)), String(div || 4), outPath], 1500).catch(() => null);
+  return r && r.ok ? r.path : '';
+}
+module.exports.screenRect = screenRect;
+function trayPrune() {
+  return trayHostSend({ cmd: 'prune' });
+}
+module.exports.trayPrune = trayPrune;
+
 function trayQuitApp(id) {
   return trayHostSend({ cmd: 'quit-app', id: String(id) });
 }

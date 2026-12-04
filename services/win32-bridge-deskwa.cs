@@ -20,7 +20,7 @@ namespace MacGlassBridge
 
         static bool DeskWaCommand(string[] args)
         {
-            if (args.Length < 1 || (args[0] != "desktop-win-fix" && args[0] != "desktop-workareas")) return false;
+            if (args.Length < 1 || (args[0] != "desktop-win-fix" && args[0] != "desktop-workareas" && args[0] != "desktop-workareas-set")) return false;
             var res = new Dictionary<string, object>();
             try { DesktopWinFix(args, res); }
             catch (Exception ex) { res["error"] = ex.Message; }
@@ -155,9 +155,11 @@ namespace MacGlassBridge
                     SendMessage(lv, LVM_SETWORKAREAS, new IntPtr(want.Count), remote);
                     changed = true;
                     res["after"] = RectsText(readAreas());
-                    if (autoArrange) SendMessage(lv, LVM_ARRANGE, IntPtr.Zero, IntPtr.Zero); // LVA_DEFAULT
+                    if (autoArrange && args[0] != "desktop-workareas-set") SendMessage(lv, LVM_ARRANGE, IntPtr.Zero, IntPtr.Zero); // LVA_DEFAULT
                 }
                 res["changed"] = changed;
+                // Mac 式排列用：只设排列区域（资源管理器自己重排时不会再排到菜单栏下面），图标位置由 desktop-mac-layout 管
+                if (args[0] == "desktop-workareas-set") return;
                 if (autoArrange) { res["minY"] = MinItemTop(lv, hProc, remote, lvRect); return; } // 自动排列：系统已经按新区域排好
 
                 // 2. 没开自动排列：压在区域外（菜单栏下面）或小组件下面的图标挪到区域里的空格子

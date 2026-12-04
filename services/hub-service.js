@@ -6,7 +6,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
-const KEYS = new Set(['events', 'todos', 'water', 'focus', 'weather', 'prefs', 'fired']);
+const KEYS = new Set(['events', 'todos', 'water', 'focus', 'weather', 'prefs', 'fired', 'evDone']);
 const CLIP_MAX = 30;
 
 function create({ app, clip, nativeImage, dialog, net, win32, send, sensitive }) {
@@ -213,8 +213,24 @@ function create({ app, clip, nativeImage, dialog, net, win32, send, sensitive })
     for (const c of rest.slice(CLIP_MAX)) if (c.img) { try { fs.unlinkSync(c.img); } catch { } }
     clips = [...pinned, ...keep].sort((a, b) => b.at - a.at);
   }
+  // 看起来像密钥 / 令牌：不记进剪贴板历史（已经记下的只显示打码的，点了照样拷原文）
+  function looksSecret(text) {
+    const t = String(text || '').trim();
+    if (t.length < 20 || t.length > 5000) return false;
+    if (/-----BEGIN [A-Z ]*PRIVATE KEY-----/.test(t)) return true;
+    if (/\s/.test(t)) return false; // 有空格、换行的是普通文字
+    if (/^(sk|pk|rk)-[A-Za-z0-9_-]{16,}$/.test(t)) return true; // OpenAI / MiniMax / Stripe…
+    if (/^(gh[pousr]_|github_pat_)[A-Za-z0-9_]{20,}$/.test(t) || /^xox[abprs]-[A-Za-z0-9-]{10,}$/.test(t)) return true;
+    if (/^AKIA[0-9A-Z]{16}$/.test(t) || /^AIza[0-9A-Za-z_-]{30,}$/.test(t)) return true;
+    if (/^eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}$/.test(t)) return true; // JWT
+    if (/^[a-z]+:\/\//i.test(t) || /^[0-9a-f]+$/i.test(t)) return false; // 网址、十六进制（提交号）不算
+    // 长串、大小写字母和数字混着、看不出单词：随机生成的令牌
+    if (t.length >= 32 && /[A-Z]/.test(t) && /[a-z]/.test(t) && /[0-9]/.test(t) && !/[\u4e00-\u9fff]/.test(t) && new Set(t).size >= 20) return true;
+    return false;
+  }
+  const maskSecret = (t) => `${String(t).trim().slice(0, 7)}••••••••••••（密钥，已隐藏）`;
   function clipPublic() {
-    return clips.map((c) => ({ id: c.id, kind: c.kind, text: c.kind === 'text' ? c.text.slice(0, 2000) : '', img: c.img || '', w: c.w || 0, h: c.h || 0, at: c.at, pinned: Boolean(c.pinned) }));
+    return clips.map((c) => ({ id: c.id, kind: c.kind, text: c.kind === 'text' ? (looksSecret(c.text) ? maskSecret(c.text) : c.text.slice(0, 2000)) : '', img: c.img || '', w: c.w || 0, h: c.h || 0, at: c.at, pinned: Boolean(c.pinned), secret: c.kind === 'text' && looksSecret(c.text) }));
   }
   function clipPush() { send('hub-clip', clipPublic()); }
   function prefs() { return data.prefs || {}; }
@@ -232,6 +248,7 @@ function create({ app, clip, nativeImage, dialog, net, win32, send, sensitive })
     try {
       const text = await clip.readText();
       if (text && text.trim()) {
+        if (looksSecret(text)) return; // 密钥、令牌不记
         const t = text.length > 20000 ? text.slice(0, 20000) : text;
         const hit = clips.find((c) => c.kind === 'text' && c.text === t);
         if (hit) { hit.at = Date.now(); } else clips.unshift({ id: crypto.randomBytes(6).toString('hex'), kind: 'text', text: t, at: Date.now() });

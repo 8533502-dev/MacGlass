@@ -138,6 +138,9 @@ namespace MacGlassBridge
                 public int Phase; // 0 等待, 5 正在读, 1 我们的菜单开着, 2 显示应用原来的菜单, 4 正在执行选择
                 public IntPtr Popup; public string PopupClass = ""; public string Method = "none"; public int ItemCount;
                 public List<IntPtr> Hidden = new List<IntPtr>();
+                public bool NativeSettle;
+                public bool ForceNative; // 用户要看应用自己的完整菜单
+                public bool DismissEscalating; // 应用自己的菜单正摆在图标下面：它自己再挪（抖音挪到鼠标上方）就马上摆回来
                 public IntPtr HMenu;
                 // 读到的每一项（UIA 的 AutomationElement 或 MSAA 的 MsaaRef），键是路径 "0" / "2,1"（序号含分隔线，和发出去的 items 一致）
                 public Dictionary<string, object> ItemMap = new Dictionary<string, object>();
@@ -205,6 +208,7 @@ namespace MacGlassBridge
                 {
                     try
                     {
+                        if (session != null && session != s) return; // 已经开始了新的一次右键（比如点了「完整菜单…」）：别把前台抢走
                         IntPtr fg = GetForegroundWindow();
                         if (fg == prev || !IsWindow(prev) || !IsWindowVisible(prev)) return;
                         string c = fg == IntPtr.Zero ? "" : ClassOf(fg);
@@ -251,6 +255,8 @@ namespace MacGlassBridge
             {
                 if (session != null) EndSession(false, true);
                 var s = new Session { Icon = ic, Button = button, Start = DateTime.UtcNow, AnchorX = anchorX, AnchorY = anchorY, PrevFg = GetForegroundWindow() };
+                s.ForceNative = (DateTime.UtcNow - forceNativeAt).TotalMilliseconds < 3000;
+                forceNativeAt = DateTime.MinValue;
                 s.PreVisible = new HashSet<IntPtr>(VisibleTopWindows(ic.Pid));
                 session = s;
                 try
@@ -332,7 +338,7 @@ namespace MacGlassBridge
                 RestoreMenuAnim();
                 Cover.Drop();
                 if (s == null) return;
-                ScheduleFgRestore(s);
+                if (!(s.ForceNative && s.Phase == 0)) ScheduleFgRestore(s); // 「完整菜单…」没等到菜单：别去抢前台（应用可能还在拼）
                 // 结束时还藏着、还活着的窗口：关掉并原样放回，绝不留一个看不见的窗口
                 if (s.Hidden.Count > 0)
                 {
@@ -393,27 +399,106 @@ namespace MacGlassBridge
                 EndSession(false, false);
             }
 
+            // 关掉应用的菜单。像真人一样：把前台还给原来的窗口，菜单「失去激活」自己收起来——这是所有软件本来就会处理的关法。
+            // 以前给所有菜单都发模拟的 Esc / 失去激活消息：抖音（Lynx/Flutter）收到这些会把菜单内容拆出来挂在屏幕左上角。
+            // 只有系统标准菜单（#32768）和 Qt 菜单（微信要 Esc 才收）先发 Esc；别的应用 0.35 秒后还开着才补发失去激活，1 秒后还开着才发 Esc
             static void DismissPopup(Session s)
             {
-                // 藏起来的窗口和正在原样显示的应用菜单都发 Esc。lParam 要带重复次数和扫描码：
-                // Qt（微信、UU）收到 lParam=0 的按键会忽略，以前微信的原菜单关不掉，一直挂在图标下面
                 var targets = new List<IntPtr>(s.Hidden);
                 if (s.Popup != IntPtr.Zero && !targets.Contains(s.Popup)) targets.Add(s.Popup);
+                bool std = s.PopupClass == "#32768";
+                bool qt = s.PopupClass.StartsWith("Qt");
+                // 模拟消息（失去激活 / Esc）只发给「读出过菜单项」的自绘菜单（罗技 WinUI、QQ 音乐 TXGui 只认这个）。
+                // 读不出、或第一次见的应用一律只用真实的前台切换：抖音这类菜单收到模拟消息会把内容甩到屏幕左上角
+                bool fakeOk = std || qt || s.ItemCount > 0 || Learned(s) == "layout";
+                foreach (var w in targets) ChildKeeper.Remember(w);
+                if (std || qt) PostEsc(targets);
+                if (std) PostMessageW(new IntPtr((int)s.Icon.HWnd), WM_CANCELMODE, IntPtr.Zero, IntPtr.Zero);
+                if (fakeOk) RealDeactivate(s); else RealCycle(s);
+                ChildKeeper.CheckSoon();
+                if (std || s.DismissEscalating) return;
+                s.DismissEscalating = true;
+                var popup = s.Popup;
+                int step = 0;
+                System.Threading.Timer t = null;
+                t = new System.Threading.Timer((o) =>
+                {
+                    try
+                    {
+                        step++;
+                        if (session != null && session != s && session.Icon != null && session.Icon.Pid == s.Icon.Pid) { t.Dispose(); return; } // 同一个应用又开了新菜单（它会复用同一个菜单窗口）
+                        var nw = nwIcon;
+                        if (nw != null && nw.Pid == s.Icon.Pid) { t.Dispose(); return; } // 用户点了「完整菜单…」，应用的菜单正要摆出来：别再关它
+                        var live = new List<IntPtr>();
+                        foreach (var w in targets) if (IsWindow(w) && IsWindowVisible(w)) live.Add(w);
+                        if (live.Count == 0) { t.Dispose(); return; }
+                        if (!fakeOk)
+                        {
+                            // 真实切换再试一次；还关不掉就让它留在屏幕外（看不见、不挡鼠标），绝不发模拟消息
+                            RealCycle(s);
+                            ChildKeeper.CheckSoon();
+                            if (step == 1) t.Change(650, System.Threading.Timeout.Infinite); else t.Dispose();
+                            return;
+                        }
+                        if (step == 1)
+                        {
+                            if (popup != IntPtr.Zero)
+                            {
+                                PostMessageW(popup, WM_CANCELMODE, IntPtr.Zero, IntPtr.Zero);
+                                PostMessageW(popup, 0x0006 /* WM_ACTIVATE */, IntPtr.Zero /* WA_INACTIVE */, IntPtr.Zero);
+                            }
+                            t.Change(650, System.Threading.Timeout.Infinite);
+                        }
+                        else { if (!qt) PostEsc(live); t.Dispose(); }
+                    }
+                    catch { }
+                }, null, 350, System.Threading.Timeout.Infinite);
+            }
+
+            static void PostEsc(List<IntPtr> targets)
+            {
+                // lParam 要带重复次数和扫描码：Qt（微信、UU）收到 lParam=0 的按键会忽略
                 foreach (var w in targets)
                 {
                     if (!IsWindow(w) || !IsWindowVisible(w)) continue;
                     PostMessageW(w, WM_KEYDOWN, new IntPtr(VK_ESCAPE), new IntPtr(0x00010001));
                     PostMessageW(w, WM_KEYUP, new IntPtr(VK_ESCAPE), new IntPtr(unchecked((int)0xC0010001)));
                 }
-                PostMessageW(new IntPtr((int)s.Icon.HWnd), WM_CANCELMODE, IntPtr.Zero, IntPtr.Zero);
-                if (s.PopupClass != "#32768" && s.Popup != IntPtr.Zero)
+            }
+
+            // 应用不在前台时，菜单收不到「失去激活」：先真的把前台给它的菜单（菜单在屏幕外，看不见），再真的拿回来。
+            // 和用户点一下菜单、再点别处完全一样，所有应用都会正常收起菜单
+            static void RealCycle(Session s)
+            {
+                try
                 {
-                    // WinForms / WPF 的菜单：Esc 不一定收得到（不在前台），再给它 WM_CANCELMODE
-                    PostMessageW(s.Popup, WM_CANCELMODE, IntPtr.Zero, IntPtr.Zero);
-                    // 自绘的托盘菜单（罗技 WinUI、QQ 音乐 TXGui）收不到 Esc，失去激活时才自己收起：告诉它「已失去激活」。
-                    // 以前关不掉，过一会儿被当成兜底把原菜单显示出来，Mac 样式菜单关了原菜单又冒出来
-                    PostMessageW(s.Popup, 0x0006 /* WM_ACTIVATE */, IntPtr.Zero /* WA_INACTIVE */, IntPtr.Zero);
+                    IntPtr fg = GetForegroundWindow();
+                    IntPtr popup = s.Popup;
+                    if ((fg == IntPtr.Zero || PidOf(fg) != s.Icon.Pid) && popup != IntPtr.Zero && IsWindow(popup) && IsWindowVisible(popup))
+                    {
+                        GrantForeground(s.Icon, popup);
+                        System.Threading.Thread.Sleep(30);
+                    }
                 }
+                catch { }
+                RealDeactivate(s);
+            }
+
+            // 让应用真的失去前台：还给右键前的窗口；没有就给桌面
+            static void RealDeactivate(Session s)
+            {
+                try
+                {
+                    IntPtr fg = GetForegroundWindow();
+                    if (fg != IntPtr.Zero && PidOf(fg) != s.Icon.Pid) return; // 应用已经不在前台了
+                    IntPtr target = s.PrevFg;
+                    if (target == IntPtr.Zero || !IsWindow(target) || !IsWindowVisible(target) || PidOf(target) == s.Icon.Pid)
+                        target = FindWindowW("Progman", null);
+                    if (target != IntPtr.Zero) GrantForeground(s.Icon, target);
+                    IntPtr after = GetForegroundWindow();
+                    EmitEvent(new Dictionary<string, object> { { "event", "diag" }, { "type", "tray-deactivate" }, { "fgBefore", ClassOf(fg) }, { "target", ClassOf(target) }, { "fgAfter", ClassOf(after) }, { "ok", after == target } });
+                }
+                catch { }
             }
 
             // 「退出」：给这个进程的顶层窗口发 WM_CLOSE（不强制结束）
@@ -434,6 +519,21 @@ namespace MacGlassBridge
             // ───────── 弹窗一出现就藏起来 ─────────
             static readonly System.Diagnostics.Stopwatch hideClock = System.Diagnostics.Stopwatch.StartNew();
             static long lastEventTick;
+
+            // 只挪到屏幕外，不改透明度 / 分层样式：抖音（Lynx/Flutter）的菜单一改样式，内容窗口就会脱出来挂到桌面左上角
+            static void HideMoveOnly(Session s, IntPtr w)
+            {
+                HiddenInfo info;
+                if (!s.Info.TryGetValue(w, out info))
+                {
+                    info = new HiddenInfo();
+                    info.ExStyle = GetWindowLongW(w, GWL_EXSTYLE);
+                    GetWindowRect(w, out info.Rect);
+                    s.Info[w] = info;
+                }
+                SetWindowPos(w, IntPtr.Zero, -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | (IsWinUI(ClassOf(w)) ? 0x0400u : 0u));
+                if (!s.Hidden.Contains(w)) s.Hidden.Add(w);
+            }
 
             static void HideWnd(Session s, IntPtr w)
             {
@@ -535,9 +635,162 @@ namespace MacGlassBridge
                 s.Phase = 2;
             }
 
+            // 统一风格：读不出菜单项的应用（抖音、WPS 这类自己画的菜单），不显示它自己的菜单，
+            // 让菜单栏弹 MacGlass 的菜单（打开 / 完整菜单… / 在菜单栏中隐藏 / 退出）。应用的菜单一直停在屏幕外，会话结束时关掉
+            // ───────── 「完整菜单…」：应用自己的菜单出来后摆到图标下面（不建会话、不接管） ─────────
+            static TIcon nwIcon; static int nwX, nwY, nwMoves; static DateTime nwStart; static IntPtr nwWnd;
+            static HashSet<uint> nwPids = new HashSet<uint>();
+            static HashSet<IntPtr> nwPre = new HashSet<IntPtr>();
+
+            // 同一个程序的所有进程（微信、Chrome 这类多进程应用：托盘图标属于一个进程，菜单可能由另一个进程画）
+            static HashSet<uint> SameAppPids(uint pid)
+            {
+                var set = new HashSet<uint> { pid };
+                try
+                {
+                    string path = GetProcInfo(pid).Path ?? "";
+                    string name = GetProcInfo(pid).Name ?? "";
+                    if (path.Length == 0 || name.Length == 0) return set;
+                    foreach (var p in System.Diagnostics.Process.GetProcessesByName(name))
+                    {
+                        try { if (string.Equals(GetProcInfo((uint)p.Id).Path, path, StringComparison.OrdinalIgnoreCase)) set.Add((uint)p.Id); }
+                        catch { }
+                        finally { p.Dispose(); }
+                    }
+                }
+                catch { }
+                return set;
+            }
+            delegate bool NwEnumProc(IntPtr h, IntPtr l);
+            [DllImport("user32.dll", EntryPoint = "EnumWindows")] static extern bool NwEnum(NwEnumProc cb, IntPtr l);
+
+            static void StartNativeWatch(TIcon ic, int anchorX, int anchorY)
+            {
+                nwIcon = ic; nwX = anchorX; nwY = anchorY; nwStart = DateTime.UtcNow; nwWnd = IntPtr.Zero; nwMoves = 0;
+                nwPids = SameAppPids(ic.Pid);
+                // 右键前就开着的窗口（应用的悬浮窗、通知小窗…）不是这次的菜单，别去挪它
+                var pre = new HashSet<IntPtr>();
+                NwEnum((h, l) => { if (IsWindowVisible(h) && nwPids.Contains(PidOf(h))) pre.Add(h); return true; }, IntPtr.Zero);
+                nwPre = pre;
+                SetTimer(hwnd, new IntPtr(TIMER_NATIVEWATCH), 15, IntPtr.Zero);
+            }
+
+            static void NativeWatchTick()
+            {
+                var ic = nwIcon;
+                double ms = (DateTime.UtcNow - nwStart).TotalMilliseconds;
+                if (ic == null || ms > 8000 || (nwWnd != IntPtr.Zero && (!IsWindow(nwWnd) || !IsWindowVisible(nwWnd))) || nwMoves > 40)
+                {
+                    KillTimer(hwnd, new IntPtr(TIMER_NATIVEWATCH));
+                    if (ic != null)
+                        EmitEvent(new Dictionary<string, object> { { "event", "diag" }, { "type", "tray-nativewatch" }, { "process", SafeProcName(ic.Pid) },
+                            { "pids", nwPids.Count }, { "pre", nwPre.Count }, { "found", nwWnd != IntPtr.Zero ? ClassOf(nwWnd) : "" }, { "moves", nwMoves }, { "ms", (int)ms } });
+                    nwIcon = null;
+                    return;
+                }
+                IntPtr w = nwWnd;
+                if (w == IntPtr.Zero)
+                {
+                    NwEnum((h, l) =>
+                    {
+                        if (!nwPids.Contains(PidOf(h)) || !IsWindowVisible(h) || nwPre.Contains(h)) return true;
+                        int st = GetWindowLongW(h, GWL_STYLE);
+                        if ((st & 0x40000000) != 0 || (st & WS_CAPTION) == WS_CAPTION) return true;
+                        string c = ClassOf(h);
+                        int ex = GetWindowLongW(h, -20);
+                        // 菜单的共同特征：弹出窗口、置顶或工具窗口（微信的 Qt 菜单没有 WS_POPUP，只有 置顶 + 工具窗口）
+                        if ((st & unchecked((int)WS_POPUP)) == 0 && !IsWinUI(c) && (ex & 0x88 /* TOPMOST | TOOLWINDOW */) == 0) return true;
+                        if ((ex & 0x20) != 0) return true; // 阴影跟着菜单走
+                        RECTI r;
+                        if (!GetWindowRectRaw(h, out r)) return true;
+                        int wd = r.Right - r.Left, ht = r.Bottom - r.Top;
+                        if (wd < 40 || ht < 30 || wd > 1200 || ht > 1800) return true;
+                        w = h;
+                        return false;
+                    }, IntPtr.Zero);
+                    if (w == IntPtr.Zero) return;
+                    nwWnd = w;
+                    ChildKeeper.Check();
+                    ChildKeeper.Remember(w);
+                    ChildKeeper.RefreshRepaired(w);
+                }
+                RECTI cur;
+                if (!GetWindowRectRaw(w, out cur)) return;
+                int mw = cur.Right - cur.Left;
+                int left = GetSystemMetrics(76), right = left + GetSystemMetrics(78);
+                int x = Math.Max(left, Math.Min(nwX, right - mw - 4));
+                int y = nwY + 1;
+                if (cur.Left == x && cur.Top == y) return;
+                nwMoves++;
+                int dx = x - cur.Left, dy = y - cur.Top;
+                foreach (var g in MenuGroup.Members(w))
+                {
+                    RECTI gr;
+                    if (!GetWindowRectRaw(g, out gr)) continue;
+                    SetWindowPos(g, IntPtr.Zero, gr.Left + dx, gr.Top + dy, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+            }
+
+            static IntPtr lastUnifiedPopup;
+            static uint lastUnifiedPid;
+
+            // 点了「完整菜单…」，而应用的菜单还开着（停在屏幕外）：不再转发右键（应用看到菜单已经开着就什么都不做），直接把它摆到图标下面
+            static bool AdoptOpenNativeMenu(TIcon ic, string button, int anchorX, int anchorY)
+            {
+                if (button != "right" || (DateTime.UtcNow - forceNativeAt).TotalMilliseconds >= 3000) return false;
+                IntPtr w = lastUnifiedPopup;
+                if (lastUnifiedPid != ic.Pid || w == IntPtr.Zero || !IsWindow(w) || !IsWindowVisible(w)) return false;
+                if ((GetWindowLongW(w, GWL_STYLE) & 0x40000000 /* WS_CHILD */) != 0) return false;
+                // 上一次（统一菜单）的会话还管着这个菜单：交给新会话，别让旧会话结束时把它关掉
+                var old = session;
+                List<IntPtr> hOld = null; Dictionary<IntPtr, HiddenInfo> iOld = null;
+                if (old != null && old.Icon != null && old.Icon.Pid == ic.Pid)
+                {
+                    hOld = new List<IntPtr>(old.Hidden); iOld = new Dictionary<IntPtr, HiddenInfo>(old.Info);
+                    old.Hidden.Clear(); old.Info.Clear();
+                }
+                BeginSession(ic, button, anchorX, anchorY);
+                var s = session;
+                if (s == null) return false;
+                if (hOld != null)
+                {
+                    foreach (var h in hOld) if (!s.Hidden.Contains(h)) s.Hidden.Add(h);
+                    foreach (var kv in iOld) s.Info[kv.Key] = kv.Value;
+                }
+                lastUnifiedPopup = IntPtr.Zero;
+                UseNativeSettled(s, w, ClassOf(w), "native-full");
+                return true;
+            }
+
+            static bool Unify(Session s, IntPtr w, string cls, string method)
+            {
+                if (s.ForceNative || s.Button != "right") return false;
+                if (w != IntPtr.Zero && IsWindow(w))
+                {
+                    w = MenuGroup.Main(w);
+                    int gx, gy;
+                    bool parked = Guard.TryOrig(w, out gx, out gy);
+                    RECTI cur;
+                    bool offscreen = GetWindowRectRaw(w, out cur) && (cur.Left <= -20000 || cur.Top <= -20000);
+                    if (!s.Hidden.Contains(w) && !(parked && offscreen)) HideMoveOnly(s, w);
+                    ChildKeeper.Remember(w);
+                    s.Popup = w;
+                    s.PopupClass = ClassOf(w);
+                }
+                s.Method = method + ">unified";
+                lastUnifiedPopup = s.Popup;
+                lastUnifiedPid = s.Icon.Pid;
+                s.Restore = "unified";
+                s.Phase = 2;
+                s.FallbackSent = true;
+                EmitEvent(new Dictionary<string, object> { { "event", "menu-none" }, { "id", s.Icon.Id }, { "button", s.Button } });
+                return true;
+            }
+
             // 应用自己的菜单原样留着：把之前顺手藏起的阴影放回来，告诉菜单栏「显示的是应用自己的菜单」（图标保持高亮，不出兜底菜单）
             static void UseNativeAsIs(Session s, IntPtr w, string cls, string method)
             {
+                ChildKeeper.Remember(w);
                 Guard.Disarm();
                 foreach (var h in new List<IntPtr>(s.Hidden)) UnhideWnd(s, h, 0, 0, false);
                 s.Popup = w;
@@ -552,21 +805,126 @@ namespace MacGlassBridge
                 s.Keep = again;
             }
 
+            // 应用自己的菜单原样用，但先让钩子把它停在屏幕外 140ms：抖音（Lynx）这类菜单弹出后自己还会再挪一次（挪到鼠标上方），
+            // 马上摆到图标下面的话，它挪回去的那一下会在菜单栏里露出一截没画好的黑条。等它挪完了再一次摆到图标下面
+            static void UseNativeSettled(Session s, IntPtr w, string cls, string method)
+            {
+                ChildKeeper.Remember(w);
+                w = MenuGroup.Main(w);
+                cls = ClassOf(w);
+                s.Popup = w;
+                s.PopupClass = cls;
+                s.Method = method;
+                s.Phase = 2;
+                s.FallbackSent = true;
+                s.NativeSettle = true;
+                EmitEvent(new Dictionary<string, object> { { "event", "menu" }, { "id", s.Icon.Id }, { "skinned", false }, { "popupClass", cls } });
+                // 钩子已经把它停在屏幕外了：什么都不改（改透明 / 分层样式会让抖音这种 Flutter/Lynx 菜单把内容拆出来留在左上角）。
+                // 钩子没挂上（微信这类）：自己先挪到屏幕外藏着
+                int gx0, gy0;
+                bool parkedByGuard = Guard.TryOrig(w, out gx0, out gy0);
+                if (!parkedByGuard) HideMoveOnly(s, w);
+                int step = 0;
+                System.Threading.Timer t = null;
+                t = new System.Threading.Timer((o) =>
+                {
+                    try
+                    {
+                        step++;
+                        if (!IsWindow(w) || !IsWindowVisible(w)) return;
+                        if (step == 1)
+                        {
+                            var grp = MenuGroup.Members(w);
+                            foreach (var h in new List<IntPtr>(s.Hidden)) if (!grp.Contains(h)) UnhideWnd(s, h, 0, 0, false);
+                            s.Restore = PlaceUnderIcon(s, w) ? "under-icon" : "untouched";
+                            t.Change(160, System.Threading.Timeout.Infinite);
+                        }
+                        else PlaceUnderIcon(s, w); // 万一它又挪了一次
+                    }
+                    catch { }
+                }, null, 140, System.Threading.Timeout.Infinite);
+                s.Keep = t;
+            }
+
             // 应用自己的菜单（微信、网易 UU 的 Qt 菜单，罗技的 WinUI 菜单）以为任务栏在底下，会往上弹，半截跑到屏幕外。
             // 和 macOS 一样摆到图标正下方，左边对齐图标，右边不出屏幕
+            // 应用自己的菜单摆到图标下面。菜单常常是一组窗口：WPS 的 Qt 菜单 = 真正的菜单 + 它拥有的一个点不到的阴影窗口（WS_EX_TRANSPARENT）。
+            // 以真正的菜单为准算位置，同组的窗口按原来的相对位置一起挪（以前只挪了阴影，真菜单还在屏幕外，看着像没弹出来）
             static bool PlaceUnderIcon(Session s, IntPtr w)
             {
                 Guard.Disarm();
-                RECTI r;
-                if (!GetWindowRectRaw(w, out r)) return false;
-                int width = r.Right - r.Left;
+                IntPtr main = MenuGroup.Main(w);
+                int mx, my, mw, mh;
+                if (!OrigRect(s, main, out mx, out my, out mw, out mh))
+                {
+                    // 应用还没把菜单放到屏幕上（一直停在它自己的屏幕外位置）：按菜单现在的大小直接摆到图标下面
+                    RECTI cr;
+                    if (!GetWindowRectRaw(main, out cr) || cr.Right - cr.Left < 24 || cr.Bottom - cr.Top < 16) return false;
+                    mx = cr.Left; my = cr.Top; mw = cr.Right - cr.Left; mh = cr.Bottom - cr.Top;
+                }
                 int left = GetSystemMetrics(76), right = left + GetSystemMetrics(78);
-                int x = Math.Max(left, Math.Min(s.AnchorX, right - width - 4));
+                int x = Math.Max(left, Math.Min(s.AnchorX, right - mw - 4));
                 int y = s.AnchorY + 1;
-                if (r.Left == x && r.Top == y) return true;
-                // WinUI 3 的窗口（罗技）会在 WM_WINDOWPOSCHANGING 里把横坐标改回贴屏幕右边：跳过这条消息直接挪
-                uint extra = IsWinUI(ClassOf(w)) ? 0x0400u /* SWP_NOSENDCHANGING */ : 0u;
-                return SetWindowPos(w, IntPtr.Zero, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | extra);
+                int dx = x - mx, dy = y - my;
+                var group = MenuGroup.Members(main);
+                if (!group.Contains(w)) group.Add(w);
+                // 先把每个窗口原来的位置都记下来再挪：Qt 挪菜单时会自己把阴影跟过去，挪完再读阴影的位置就成了「已经挪过的」，会被再挪一遍
+                var orig = new Dictionary<IntPtr, int[]>();
+                foreach (var g in group)
+                {
+                    int gx, gy, gw, gh;
+                    RECTI gr;
+                    if (g == main) orig[g] = new[] { mx, my };
+                    else if (OrigRect(s, g, out gx, out gy, out gw, out gh)) orig[g] = new[] { gx, gy };
+                    else if (GetWindowRectRaw(g, out gr)) orig[g] = new[] { gr.Left, gr.Top }; // 阴影包不住菜单时下面会按常见画法重摆
+                }
+                bool ok = true;
+                foreach (var g in group)
+                {
+                    int[] o;
+                    if (!orig.TryGetValue(g, out o)) continue;
+                    int gx = o[0], gy = o[1];
+                    if (g != main && MenuGroup.IsShadow(g))
+                    {
+                        // 阴影：必须把菜单包在里面。按记下的相对位置算出来包不住（应用复用窗口、位置是上一次的），
+                        // 就按阴影的常见画法摆：左右居中，多出来的高度上面占三分之一、下面占三分之二
+                        RECTI sr;
+                        if (GetWindowRectRaw(g, out sr))
+                        {
+                            int sw = sr.Right - sr.Left, sh = sr.Bottom - sr.Top;
+                            int nx = gx + dx, ny = gy + dy;
+                            if (!(nx <= x && ny <= y && nx + sw >= x + mw && ny + sh >= y + mh))
+                            {
+                                nx = x - (sw - mw) / 2; ny = y - (sh - mh) / 3;
+                                gx = nx - dx; gy = ny - dy;
+                            }
+                        }
+                    }
+                    if (s.Hidden.Contains(g) && s.Info.ContainsKey(g)) { UnhideWnd(s, g, gx + dx - s.Info[g].Rect.Left, gy + dy - s.Info[g].Rect.Top, false); continue; }
+                    RECTI cur;
+                    if (GetWindowRectRaw(g, out cur) && cur.Left == gx + dx && cur.Top == gy + dy) continue;
+                    // WinUI 3 的窗口（罗技）会在 WM_WINDOWPOSCHANGING 里把横坐标改回贴屏幕右边：跳过这条消息直接挪
+                    uint extra = IsWinUI(ClassOf(g)) ? 0x0400u /* SWP_NOSENDCHANGING */ : 0u;
+                    bool r1 = SetWindowPos(g, IntPtr.Zero, gx + dx, gy + dy, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | extra);
+                    if (g == main) ok = r1;
+                }
+                return ok;
+            }
+
+            // 窗口「本来」在哪：在屏幕上就是现在的位置；被我们藏了看藏之前的；被钩子停到屏幕外的看钩子记下的
+            static bool OrigRect(Session s, IntPtr w, out int x, out int y, out int wd, out int ht)
+            {
+                x = y = wd = ht = 0;
+                RECTI cur;
+                if (!GetWindowRectRaw(w, out cur)) return false;
+                wd = cur.Right - cur.Left; ht = cur.Bottom - cur.Top;
+                // 应用这次自己摆的位置优先（钩子 / 我们藏之前记下的）；现在的位置可能还是上一次留下的（WPS 复用阴影窗口）
+                HiddenInfo hi;
+                if (s.Info.TryGetValue(w, out hi) && hi.Rect.Left > -20000 && hi.Rect.Top > -20000) { x = hi.Rect.Left; y = hi.Rect.Top; return true; }
+                int gx, gy;
+                if (Guard.TryOrig(w, out gx, out gy) && gx > -20000 && gy > -20000) { x = gx; y = gy; return true; }
+                if (cur.Left > -20000 && cur.Top > -20000) { x = cur.Left; y = cur.Top; return true; }
+                return false;
             }
 
             static bool NearPoint(RECTI r, int x, int y, int pad)
@@ -619,6 +977,26 @@ namespace MacGlassBridge
                 }
                 catch { }
             }
+            static string LearnedPid(uint pid)
+            {
+                string p = SafeProcName(pid);
+                lock (learned) { LoadLearned(); string v; return learned.TryGetValue(p, out v) ? v : ""; }
+            }
+
+            // 已经知道读不出菜单的应用（抖音、WPS、微信…）：右键直接显示 MacGlass 的统一菜单，根本不把右键转给应用。
+            // 以前照样转发、再把应用的菜单藏起来：抖音拼一个菜单要将近 1 秒，中途失去焦点就半途而废，
+            // 菜单内容被丢在屏幕左上角（左上角的白色菜单），之后每次打开都是一圈空白框，直到重启抖音。
+            // 「完整菜单…」才真的转发（ForceNative），等应用自己拼好再摆到图标下面
+            static bool UnifiedWithoutForwarding(TIcon ic, string button)
+            {
+                if (button != "right" || (DateTime.UtcNow - forceNativeAt).TotalMilliseconds < 3000) return false;
+                if (LearnedPid(ic.Pid) != "empty") return false;
+                lastUnifiedPopup = IntPtr.Zero;
+                lastUnifiedPid = ic.Pid;
+                EmitEvent(new Dictionary<string, object> { { "event", "menu-none" }, { "id", ic.Id }, { "button", button }, { "unified", true } });
+                return true;
+            }
+
             static string Learned(Session s)
             {
                 string p = s.Icon != null ? SafeProcName(s.Icon.Pid) : "";
@@ -647,6 +1025,7 @@ namespace MacGlassBridge
 
             static void TakePopup(Session s, IntPtr w, string cls)
             {
+                ChildKeeper.Remember(w);
                 HideWnd(s, w);
                 s.Popup = w;
                 s.PopupClass = cls;
@@ -689,6 +1068,16 @@ namespace MacGlassBridge
                         int lag = unchecked((int)(GetTickCount() - time));
                         if (lag > s.ShowLag) s.ShowLag = lag;
                     }
+                    if (ev == EVENT_OBJECT_LOCATIONCHANGE && idObject == 0 && idChild == 0 && s.NativeSettle && w == s.Popup && IsWindowVisible(w))
+                    {
+                        RECTI nr;
+                        if (GetWindowRectRaw(w, out nr) && nr.Left > -20000 && nr.Top != s.AnchorY + 1 && s.Rehid < 30)
+                        {
+                            s.Rehid++;
+                            PlaceUnderIcon(s, w);
+                        }
+                        return;
+                    }
                     if (ev == EVENT_OBJECT_LOCATIONCHANGE && idObject == 0 && idChild == 0 && s.Hidden.Contains(w)
                         && s.SelectStart == DateTime.MinValue && s.Select.Length == 0 && IsWindowVisible(w))
                     {
@@ -716,7 +1105,7 @@ namespace MacGlassBridge
                             {
                                 s.SkippedWnds.Remove(w);
                                 // WinUI 的菜单（罗技）读得出来：和弹在图标旁边时一样，藏起来读成 Mac 样式；别的应用的就原样摆到图标下
-                                if (IsWinUI(c2)) TakePopup(s, w, c2); else UseNativeAsIs(s, w, c2, "native-far");
+                                if (IsWinUI(c2)) TakePopup(s, w, c2); else if (!Unify(s, w, c2, "native-far")) UseNativeAsIs(s, w, c2, "native-far");
                             }
                             return;
                         }
@@ -728,6 +1117,9 @@ namespace MacGlassBridge
                     }
                     if (ev == EVENT_OBJECT_SHOW && (idObject != 0 || idChild != 0)) return;
                     if (GetAncestor(w, 2 /* GA_ROOT */) != w) return;
+                    // 带 WS_CHILD 的「顶层」窗口是过渡状态：应用先单独显示菜单的内容层，马上再装进菜单外框（抖音的 FLUTTERVIEW → LynxContextMenu）。
+                    // 以前把它当成菜单挪到屏幕外，装进外框后内容停在外面，菜单就成了一圈白边。不碰它，等外框出现
+                    if ((GetWindowLongW(w, GWL_STYLE) & 0x40000000 /* WS_CHILD */) != 0) return;
                     if (PidOf(w) != s.Icon.Pid || s.PreVisible.Contains(w) || s.Hidden.Contains(w)) return;
                     string cls = ClassOf(w);
                     if (cls.StartsWith("tooltips") || cls == "IME" || cls == "MSCTFIME UI") return;
@@ -743,7 +1135,7 @@ namespace MacGlassBridge
                     {
                         // Qt 的菜单（UU 等）：先藏起来读（自绘控件也能按位置读出来）；读不出（微信什么都不提供）就马上原样显示应用自己的菜单，
                         // 不会再冒出我们的兜底菜单（以前两层菜单叠在一起）
-                        if (Learned(s) == "empty") { UseNativeAsIs(s, w, cls, "native-learned"); return; }
+                        if (Learned(s) == "empty") { if (!Unify(s, w, cls, "native-learned")) UseNativeSettled(s, w, cls, "native-learned"); return; }
                         TakePopup(s, w, cls);
                         return;
                     }
@@ -752,7 +1144,7 @@ namespace MacGlassBridge
                     {
                         // 像菜单、只是离图标很远：应用以为任务栏还在底下，把菜单弹到了右下角（罗技 G HUB 的 WinUI 菜单）。
                         // 以前要等 0.7~1.2 秒确认没有别的菜单才挪，这段时间它一直停在右下角。现在当场挪到图标下面
-                        if (IsWinUI(cls)) TakePopup(s, w, cls); else UseNativeAsIs(s, w, cls, "native-far");
+                        if (IsWinUI(cls)) TakePopup(s, w, cls); else if (!Unify(s, w, cls, "native-far")) UseNativeAsIs(s, w, cls, "native-far");
                         return;
                     }
                     if (!isMenu && !LooksLikeMenu(s, w, cls, s.Phase == 0 || s.Phase == 5))
@@ -768,6 +1160,13 @@ namespace MacGlassBridge
 
                     if (s.Phase == 0)
                     {
+                        // 以前读过、读不出菜单项的应用（抖音的 Lynx 菜单、WPS 云服务的 Qt 窗口…）：别再藏起来读 2 秒多，
+                        // 直接把它自己的菜单摆到图标下面（和微信一样）。Chromium 窗口不一定是菜单，不走这条
+                        if (s.Button == "right" && !isMenu && !cls.StartsWith("Chrome_WidgetWin") && Learned(s) == "empty")
+                        {
+                            if (!Unify(s, w, cls, "native-learned")) UseNativeSettled(s, w, cls, "native-learned");
+                            return;
+                        }
                         TakePopup(s, w, cls);
                         return;
                     }
@@ -1434,6 +1833,15 @@ namespace MacGlassBridge
                 }
             }
 
+            // 每种读法的失败原因都是「读到了窗口、没有菜单项」（不是超时、没找到之类偶然的失败）
+            static bool AllNoItems(string err)
+            {
+                if (string.IsNullOrEmpty(err)) return false;
+                foreach (var part in err.Split(';'))
+                    if (part.Trim().Length > 0 && part.IndexOf("no menu items", StringComparison.Ordinal) < 0) return false;
+                return true;
+            }
+
             static void OnReadDone(ReadResult res)
             {
                 var s = res.S;
@@ -1450,6 +1858,7 @@ namespace MacGlassBridge
                 }
                 if (res.Gen != s.ReadGen || s.Phase != 5) return; // 已经超时显示原菜单了，或者换成读别的窗口了
                 if (res.Method == "uia-empty") Learn(s, "empty");
+                else if (res.Items == null && AllNoItems(res.Error)) Learn(s, "empty"); // 几种读法都读到了菜单、但里面没有菜单项（自己画的菜单）
                 else if (res.Items != null && res.Method.StartsWith("uia-layout")) Learn(s, "layout");
                 s.Method = res.Method;
                 s.Tries = res.Tries;
@@ -1459,6 +1868,7 @@ namespace MacGlassBridge
                 if (res.Items == null)
                 {
                     s.Fail = res.Error;
+                    if (Unify(s, s.Popup, s.PopupClass, res.Method)) return;
                     ShowNative(s);
                     EmitEvent(new Dictionary<string, object>
                     {
@@ -1741,12 +2151,23 @@ namespace MacGlassBridge
 
                 if (s.Phase == 0)
                 {
+                    // 「完整菜单…」：应用自己拼菜单可能要 1~2 秒（抖音刚启动后第一次更慢）。这段时间什么都不做：
+                    // 不弹我们的菜单、不抢焦点（应用一失去焦点就半途放弃，菜单内容被丢在屏幕左上角）；6 秒还没出来就安静地结束
+                    if (s.ForceNative)
+                    {
+                        if (ms > 6000) EndSession(false, false);
+                        return;
+                    }
                     if (s.Button == "right" && !s.FallbackSent && ms > 350)
                     {
                         // 应用其实弹了东西（只是不像标准菜单）：那就是它自己的菜单，别再叠一层我们的
-                        foreach (var sw in s.SkippedWnds)
+                        foreach (var sw0 in s.SkippedWnds)
                         {
-                            if (IsWindow(sw) && IsWindowVisible(sw)) { UseNativeAsIs(s, sw, ClassOf(sw), "native-skipped"); return; }
+                            if (!IsWindow(sw0)) continue;
+                            // 已经被装进别的窗口里了：用它所在的顶层窗口
+                            IntPtr sw = GetAncestor(sw0, 2 /* GA_ROOT */);
+                            if (sw == IntPtr.Zero || (GetWindowLongW(sw, GWL_STYLE) & 0x40000000) != 0 || PidOf(sw) != s.Icon.Pid) continue;
+                            if (IsWindowVisible(sw)) { if (!Unify(s, sw, ClassOf(sw), "native-skipped")) UseNativeAsIs(s, sw, ClassOf(sw), "native-skipped"); return; }
                         }
                         s.FallbackSent = true;
                         EmitEvent(new Dictionary<string, object> { { "event", "menu-none" }, { "id", s.Icon.Id }, { "button", s.Button } });
@@ -1761,6 +2182,7 @@ namespace MacGlassBridge
                     if ((DateTime.UtcNow - s.ReadStart).TotalMilliseconds > s.ReadBudget + 250)
                     {
                         s.Fail = "read timeout";
+                        if (Unify(s, s.Popup, s.PopupClass, "read-timeout")) return;
                         ShowNative(s);
                         EmitEvent(new Dictionary<string, object> { { "event", "menu" }, { "id", s.Icon.Id }, { "skinned", false }, { "popupClass", s.PopupClass } });
                     }
@@ -1802,7 +2224,7 @@ namespace MacGlassBridge
                 else if (s.Phase == 6)
                 {
                     // 关不掉：显示出来交给用户，别留一个看不见的菜单
-                    if ((DateTime.UtcNow - s.CancelAt).TotalMilliseconds > 900)
+                    if ((DateTime.UtcNow - s.CancelAt).TotalMilliseconds > 1500)
                     {
                         s.Fail = "dismiss failed";
                         ShowNative(s);

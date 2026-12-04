@@ -1,8 +1,6 @@
 const dockShell = document.getElementById('dock-shell');
 const dockSlab = document.getElementById('dock-slab');
 const edgeTrigger = document.getElementById('dock-edge-trigger');
-const hotCornerBR = document.getElementById('hotcorner-br');
-const hotCornerBL = document.getElementById('hotcorner-bl');
 const winPopover = document.getElementById('dock-win-popover');
 const dlPopover = document.getElementById('dock-downloads-popover');
 const ctxMenu = document.getElementById('dock-ctx-menu');
@@ -36,6 +34,7 @@ let drag = null; // 正在拖动的固定图标
 // incoming：动画正往 Dock 飞，先让出一个格子（格子宽度从 0 长到正常）；hidden：格子里的缩略图先藏着，动画落地再亮
 // leaving：还原时，格子里的缩略图消失、格子收起
 const genieIncoming = new Map(); // hwnd -> 开始时间
+const minSince = new Map(); // 最小化格子的顺序：hwnd → 第一次看到它最小化的时间
 const genieHidden = new Set();
 const genieLeaving = new Map(); // hwnd -> 开始时间
 const genieRevealPending = new Set();
@@ -54,11 +53,11 @@ let T = BASE_TILE;
 
 const BUILTIN_ICONS = {
   finder: `<svg viewBox="0 0 64 64"><defs><linearGradient id="fg" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#56CCF2"/><stop offset="100%" stop-color="#2F80ED"/></linearGradient></defs><rect width="64" height="64" rx="14" fill="url(#fg)"/><path d="M33 8h23v48H33c-3-14-3-34 0-48z" fill="#E6F4FF" opacity="0.92"/><circle cx="22" cy="26" r="3" fill="#1E3A8A"/><circle cx="42" cy="26" r="3" fill="#1E3A8A"/><path d="M18 40c6 7 22 7 28 0" stroke="#1E3A8A" stroke-width="3.4" stroke-linecap="round" fill="none"/></svg>`,
-  launchpad: `<svg viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#f1f5f9"/><g transform="translate(13,13)"><rect x="0" y="0" width="10" height="10" rx="3" fill="#38bdf8"/><rect x="14" y="0" width="10" height="10" rx="3" fill="#34d399"/><rect x="28" y="0" width="10" height="10" rx="3" fill="#fb7185"/><rect x="0" y="14" width="10" height="10" rx="3" fill="#fbbf24"/><rect x="14" y="14" width="10" height="10" rx="3" fill="#60a5fa"/><rect x="28" y="14" width="10" height="10" rx="3" fill="#a78bfa"/><rect x="0" y="28" width="10" height="10" rx="3" fill="#f472b6"/><rect x="14" y="28" width="10" height="10" rx="3" fill="#4ade80"/><rect x="28" y="28" width="10" height="10" rx="3" fill="#f97316"/></g></svg>`,
+  launchpad: `<svg viewBox="0 0 64 64"><defs><linearGradient id="lpbg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#e9eaee"/></linearGradient></defs><rect width="64" height="64" rx="14" fill="url(#lpbg)"/><rect x="0.5" y="0.5" width="63" height="63" rx="13.5" fill="none" stroke="rgba(0,0,0,0.06)"/><rect x="11" y="11" width="42" height="9" rx="4.5" fill="#e2e3e8"/><circle cx="16.2" cy="15.3" r="2" fill="none" stroke="#9a9ca6" stroke-width="1.1"/><path d="M17.7 16.8l1.5 1.5" stroke="#9a9ca6" stroke-width="1.1" stroke-linecap="round"/><rect x="11" y="26" width="12" height="12" rx="3.4" fill="#3b8cf5"/><rect x="26" y="26" width="12" height="12" rx="3.4" fill="#34c759"/><rect x="41" y="26" width="12" height="12" rx="3.4" fill="#ff4f8b"/><rect x="11" y="41" width="12" height="12" rx="3.4" fill="#ff9f0a"/><rect x="26" y="41" width="12" height="12" rx="3.4" fill="#af52de"/><rect x="41" y="41" width="12" height="12" rx="3.4" fill="#a2a4ab"/></svg>`,
   browser: `<svg viewBox="0 0 64 64"><defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#38bdf8"/><stop offset="100%" stop-color="#2563eb"/></linearGradient></defs><rect width="64" height="64" rx="14" fill="#ffffff"/><circle cx="32" cy="32" r="24" fill="url(#bg)"/><polygon points="32,14 38,32 32,50 26,32" fill="#fff" transform="rotate(42 32 32)"/><polygon points="32,14 38,32 26,32" fill="#ef4444" transform="rotate(42 32 32)"/></svg>`,
-  terminal: `<svg viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#18181b"/><rect x="5" y="5" width="54" height="54" rx="10" fill="none" stroke="rgba(255,255,255,0.18)" stroke-width="2"/><path d="M18 24l10 8-10 8" stroke="#f8fafc" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" fill="none"/><line x1="32" y1="40" x2="46" y2="40" stroke="#34d399" stroke-width="4" stroke-linecap="round"/></svg>`,
+  terminal: `<svg viewBox="0 0 64 64"><defs><linearGradient id="tbg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2a2a2d"/><stop offset="1" stop-color="#0c0c0d"/></linearGradient></defs><rect width="64" height="64" rx="14" fill="url(#tbg)"/><rect x="0.5" y="0.5" width="63" height="63" rx="13.5" fill="none" stroke="rgba(255,255,255,0.09)"/><path d="M13 15.5l7 5-7 5" stroke="#f2f2f4" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" fill="none"/><line x1="23" y1="26.5" x2="31" y2="26.5" stroke="#f2f2f4" stroke-width="2.4" stroke-linecap="round"/></svg>`,
   notes: `<svg viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#fefce8"/><rect width="64" height="18" rx="0" fill="#facc15"/><line x1="12" y1="30" x2="52" y2="30" stroke="#cbd5e1" stroke-width="2.5" stroke-linecap="round"/><line x1="12" y1="40" x2="46" y2="40" stroke="#cbd5e1" stroke-width="2.5" stroke-linecap="round"/><line x1="12" y1="50" x2="36" y2="50" stroke="#cbd5e1" stroke-width="2.5" stroke-linecap="round"/></svg>`,
-  calc: `<svg viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#27272a"/><rect x="10" y="10" width="44" height="14" rx="4" fill="#3f3f46"/><circle cx="18" cy="34" r="5" fill="#71717a"/><circle cx="32" cy="34" r="5" fill="#71717a"/><circle cx="46" cy="34" r="5" fill="#f97316"/><circle cx="18" cy="48" r="5" fill="#71717a"/><circle cx="32" cy="48" r="5" fill="#71717a"/><circle cx="46" cy="48" r="5" fill="#f97316"/></svg>`,
+  calc: `<svg viewBox="0 0 64 64"><defs><linearGradient id="cbg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ececf0"/><stop offset="1" stop-color="#c9cad0"/></linearGradient></defs><rect width="64" height="64" rx="14" fill="url(#cbg)"/><rect x="17" y="8.5" width="30" height="48" rx="7" fill="#1f1f22"/><rect x="20.5" y="12.5" width="23" height="9.5" rx="3" fill="#48484c"/><circle cx="24.6" cy="29.0" r="2.7" fill="#a7a7ad"/><circle cx="32" cy="29.0" r="2.7" fill="#a7a7ad"/><circle cx="39.4" cy="29.0" r="2.7" fill="#ff9f0a"/><circle cx="24.6" cy="35.9" r="2.7" fill="#f2f2f4"/><circle cx="32" cy="35.9" r="2.7" fill="#f2f2f4"/><circle cx="39.4" cy="35.9" r="2.7" fill="#ff9f0a"/><circle cx="24.6" cy="42.8" r="2.7" fill="#f2f2f4"/><circle cx="32" cy="42.8" r="2.7" fill="#f2f2f4"/><circle cx="39.4" cy="42.8" r="2.7" fill="#ff9f0a"/><circle cx="24.6" cy="49.7" r="2.7" fill="#f2f2f4"/><circle cx="32" cy="49.7" r="2.7" fill="#f2f2f4"/><circle cx="39.4" cy="49.7" r="2.7" fill="#ff9f0a"/></svg>`,
   settings: settingsSvg(),
   // 废纸篓 / 下载文件夹不是方块图标（.bare），和 macOS 一样直接立在 Dock 上
   trashEmpty: trashSvg(false),
@@ -84,7 +83,25 @@ const DL_FOLDER_SVG = '<svg class="dl-ico" viewBox="0 0 64 64"><path d="M4 15.5a
 const DL_FILE_SVG = '<svg class="dl-ico" viewBox="0 0 64 64"><path d="M14 4h26l14 14v40a3 3 0 0 1-3 3H14a3 3 0 0 1-3-3V7a3 3 0 0 1 3-3z" fill="#fbfbfd" stroke="rgba(0,0,0,0.18)" stroke-width="1"/><path d="M40 4v11a3 3 0 0 0 3 3h11" fill="#e5e7eb" stroke="rgba(0,0,0,0.16)" stroke-width="1"/></svg>';
 
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
-const settingsOf = () => (appState && appState.settings) || {};
+// 设置里拖「大小」滑块时的预览值（松手保存后、或 2 秒没动静就作废）
+let dockPreviewPatch = null;
+let dockPreviewTimer = null;
+const settingsOf = () => {
+  const s = (appState && appState.settings) || {};
+  return dockPreviewPatch ? { ...s, ...dockPreviewPatch } : s;
+};
+if (window.macShell.onDockPreview) {
+  window.macShell.onDockPreview((patch) => {
+    dockPreviewPatch = { ...(dockPreviewPatch || {}), ...patch };
+    clearTimeout(dockPreviewTimer);
+    dockPreviewTimer = setTimeout(() => { dockPreviewPatch = null; applySizing(); }, 2000);
+    applySizing();
+  });
+}
+function settlePreview(st) {
+  if (!dockPreviewPatch || !st || !st.settings) return;
+  if (Math.abs((Number(st.settings.dockScale) || 1) - (Number(dockPreviewPatch.dockScale) || 0)) < 0.011) { dockPreviewPatch = null; clearTimeout(dockPreviewTimer); }
+}
 
 // ============================================================================
 // 尺寸
@@ -108,8 +125,10 @@ function magEnabled() {
 }
 
 function magMax(g) {
-  const v = settingsOf().dockMagnification;
-  const want = typeof v === 'number' && v > 1 ? v : MAG_DEFAULT;
+  const s = settingsOf();
+  const v = s.dockMagnification;
+  // 放大程度：设置里的滑块（dockMagAmount）；老版本把倍数直接存在 dockMagnification 里
+  const want = Number(s.dockMagAmount) > 1 ? Number(s.dockMagAmount) : typeof v === 'number' && v > 1 ? v : MAG_DEFAULT;
   // 放大后的图标 + 名称标签要放得进 Dock 窗口
   const room = (g ? g.tileBottom : window.innerHeight - T * 0.25) - 46;
   return clamp(want, 1, Math.max(1, room / (T * 0.92)));
@@ -288,8 +307,10 @@ function updateHover() {
   }
   if (hit && text) {
     const cx = g.shellLeft + (hit.curL + hit.curR) / 2;
-    const iconTop = g.tileBottom - T * hit.s * (hit.el.classList.contains('dock-min-item') ? 0.96 : 0.9);
-    const bottom = window.innerHeight - iconTop + 9;
+    // 按图标整块的顶边算、留一段固定间隙（macOS 的名称标签浮在图标上方）。以前按「图标顶上有 10% 透明边」算，
+    // Windows 应用图标和缩略图都是铺满整块的，标签就压在图标顶上（还盖住角标）
+    const iconTop = g.tileBottom - T * hit.s;
+    const bottom = window.innerHeight - iconTop + Math.round(T * 0.14);
     const left = clamp(cx - lay.tipW / 2, 6, window.innerWidth - lay.tipW - 6);
     tooltipEl.style.transform = `translate3d(${left.toFixed(1)}px,${(-bottom).toFixed(1)}px,0)`;
   }
@@ -330,10 +351,11 @@ function updateAutoHideState() {
   const autoHideOn = Boolean(appState && appState.settings && appState.settings.dockAutoHide === true);
   // 全屏（设置里「全屏时自动隐藏」默认开）：不管程序坞自动隐藏开没开都收起来，碰底边再出来
   const st = (appState && appState.settings) || {};
-  const fsHide = Boolean(systemInfo && systemInfo.isFullscreen) && st.fullscreenAutoHide !== false;
+  const fsHide = Boolean(systemInfo && (systemInfo.isFullscreen || systemInfo.barCoverFs)) && st.fullscreenAutoHide !== false;
   // 最大化的窗口铺满整个屏幕（设置默认开）：和全屏一样让开，鼠标碰底边再滑出来
-  const maxHide = Boolean(systemInfo && systemInfo.fgMaximized) && st.maximizeCoversMenubar !== false;
+  const maxHide = Boolean(systemInfo && (systemInfo.fgMaximized || systemInfo.barCoverMax)) && st.maximizeCoversMenubar !== false; // 底下盖着最大化窗口（前台是浮层 / 小窗时）也让开
   const shouldHide = (autoHideOn || ((fsHide || maxHide) && fgHere)) && Date.now() > genieHoldUntil && !isHoveringDock && !isHoveringPopover && !isEdgeRevealed && !ctxOpen && !winPopoverOpen && !dlPopoverOpen && !drag;
+  if (shouldHide !== dockShell.classList.contains('auto-hidden') && typeof sampleSlide === 'function') sampleSlide(shouldHide ? 'dock-down' : 'dock-up');
   dockShell.classList.toggle('auto-hidden', shouldHide);
   if (shouldHide) hideTooltip();
 }
@@ -352,8 +374,20 @@ function anyPopupOpen() {
   return ctxOpen || winPopoverOpen || dlPopoverOpen;
 }
 
+let popupFlagSent = false;
 function syncMouseIgnore() {
   setDockIgnore(!isHoveringDock && !isHoveringPopover && !anyPopupOpen() && !drag);
+  const open = anyPopupOpen();
+  if (open !== popupFlagSent && window.macShell.dockPopupOpen) { popupFlagSent = open; window.macShell.dockPopupOpen(open); }
+}
+// 点了程序坞窗口外面（桌面、别的应用）：菜单、堆栈、窗口列表都收起来
+if (window.macShell.onOutsideDown) {
+  window.macShell.onOutsideDown((m) => {
+    if (!m || m.inside) return; // 点在程序坞窗口里：页面自己的 mousedown 会处理
+    if (ctxOpen) hideContextMenu();
+    if (winPopoverOpen) hideWinPopover();
+    if (dlPopoverOpen) hideDownloadsStack();
+  });
 }
 
 function onDockEnter() {
@@ -379,6 +413,9 @@ function onDockLeave() {
 let pointerSuppressUntil = 0;
 
 function trackPointer(x, y) {
+  lay.realX = x;
+  lay.realY = y;
+  if (ctxOpen && lay.freeze) return; // 菜单开着：程序坞定住（见 showContextMenu）
   lay.x = x;
   lay.y = y;
   const inside = Boolean(drag && drag.started) || (Date.now() >= pointerSuppressUntil && hitDock(x, y));
@@ -455,6 +492,15 @@ function anchorCenterX(anchorEl) {
 // ============================================================================
 // 下载堆栈（网格）
 // ============================================================================
+function escapeHtml(t) {
+  return String(t == null ? '' : t).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+// 堆栈显示的名字：换过文件夹就用文件夹名，没换就是「下载」
+function stackName() {
+  const d = appState && appState.settings && appState.settings.dockStackDir;
+  return d ? (String(d).replace(/[\\/]+$/, '').split(/[\\/]/).pop() || '下载') : '下载';
+}
+
 async function toggleDownloadsStack(anchorEl) {
   if (dlPopoverOpen) {
     hideDownloadsStack();
@@ -464,7 +510,7 @@ async function toggleDownloadsStack(anchorEl) {
   hideWinPopover();
   const data = await window.macShell.listDownloadsStack();
   dlPopover.innerHTML = `
-    <div class="dl-head"><span>下载</span><button class="dl-open">在访达中打开</button></div>
+    <div class="dl-head"><span>${escapeHtml((data && data.name) || '下载')}</span><button class="dl-open">在访达中打开</button></div>
     <div class="dl-grid"></div>
   `;
   dlPopover.querySelector('.dl-open').addEventListener('click', (ev) => {
@@ -628,37 +674,7 @@ edgeTrigger.addEventListener('mouseleave', () => {
   }, dockHideDelayMs(450));
 });
 
-hotCornerBR.addEventListener('mouseenter', () => {
-  if (appState && appState.settings && appState.settings.hotCornersEnabled === false) return;
-  hotCornerBR.classList.add('dwelling');
-  clearTimeout(hotCornerTimer);
-  hotCornerTimer = setTimeout(() => {
-    hotCornerBR.classList.remove('dwelling');
-    window.macShell.showDesktop();
-  }, 280);
-});
-
-hotCornerBR.addEventListener('mouseleave', () => {
-  clearTimeout(hotCornerTimer);
-  hotCornerBR.classList.remove('dwelling');
-});
-
-if (hotCornerBL) {
-  let blTimer = null;
-  hotCornerBL.addEventListener('mouseenter', () => {
-    if (appState && appState.settings && appState.settings.hotCornersEnabled === false) return;
-    hotCornerBL.classList.add('dwelling');
-    clearTimeout(blTimer);
-    blTimer = setTimeout(() => {
-      hotCornerBL.classList.remove('dwelling');
-      window.macShell.toggleLaunchpad();
-    }, 280);
-  });
-  hotCornerBL.addEventListener('mouseleave', () => {
-    clearTimeout(blTimer);
-    hotCornerBL.classList.remove('dwelling');
-  });
-}
+// 触发角：在主进程里按鼠标位置判断（main.js 的 hotCornerTick）
 
 // ============================================================================
 // 右键菜单（macOS Dock 菜单：窗口列表 / 选项 ▸ / 显示所有窗口 / 隐藏 / 退出）
@@ -671,6 +687,22 @@ document.addEventListener('mousedown', (e) => {
   }
   if (dlPopoverOpen && !dlPopover.contains(e.target) && !(dlAnchor && dlAnchor.contains(e.target))) hideDownloadsStack();
   if (winPopoverOpen && !winPopover.contains(e.target)) hideWinPopover();
+}, true);
+
+document.addEventListener('mouseup', (e) => {
+  if (!ctxOpen || !ctxPress || e.button !== ctxPress.button) return;
+  const press = ctxPress;
+  ctxPress = null; // 这一按只管一次松开
+  const row = e.target.closest && e.target.closest('.ctx-item');
+  if (!row || row.classList.contains('disabled')) return;
+  // 刚按下就松开、没怎么动：不算选（菜单留着，再点）
+  const held = performance.now() - press.at > 320 || Math.hypot(e.clientX - press.x, e.clientY - press.y) > 6;
+  if (!held) return;
+  e.stopPropagation();
+  if (row._sub) { openSubmenu(row, row._sub); return; }
+  const run = row._run;
+  hideContextMenu();
+  if (run) run(e);
 }, true);
 
 document.addEventListener('keydown', (e) => {
@@ -706,6 +738,7 @@ function buildMenuRows(container, actions, isSub) {
       a.className = 'ctx-arrow';
       a.innerHTML = '<svg width="7" height="11" viewBox="0 0 7 11"><path d="M1.2 1.2 5.6 5.5 1.2 9.8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
       row.appendChild(a);
+      row._sub = act.sub;
       row.addEventListener('mouseenter', () => openSubmenu(row, act.sub));
       row.addEventListener('click', (ev) => {
         ev.stopPropagation();
@@ -713,6 +746,7 @@ function buildMenuRows(container, actions, isSub) {
       });
     } else {
       if (!isSub) row.addEventListener('mouseenter', closeSubmenu);
+      row._run = act.disabled ? null : act.run;
       row.addEventListener('click', (ev) => {
         ev.stopPropagation();
         if (act.disabled) return;
@@ -733,7 +767,7 @@ function closeSubmenu() {
 function openSubmenu(row, actions) {
   closeSubmenu();
   row.classList.add('hot');
-  buildMenuRows(ctxSub, actions, true);
+  buildMenuRows(ctxSub, typeof actions === 'function' ? actions() : actions, true);
   ctxSub.style.bottom = 'auto';
   ctxSub.style.top = '0px';
   ctxSub.style.left = '0px';
@@ -750,23 +784,43 @@ function openSubmenu(row, actions) {
   ctxSub.style.top = `${Math.round(top)}px`;
 }
 
-function showContextMenu(anchorEl, actions) {
+// 和 macOS 一样：菜单开着时程序坞定在按下那一刻的样子——被点的图标保持放大，别的图标不再跟着鼠标动；
+// 菜单浮在放大后的图标上方。press：这次菜单是不是按下（右键按下 / 左键长按）弹出来的，按住拖到某项松开就选它
+let ctxPress = null;
+let pendingPress = null; // 右键按下 / 左键长按弹菜单时记下这一按（菜单可能要等一下数据才出来）
+function notePress(ev, button) {
+  pendingPress = ev ? { button, clientX: ev.clientX, clientY: ev.clientY, t: performance.now() } : null;
+}
+function showContextMenu(anchorEl, actions, press) {
+  if (!press && pendingPress && performance.now() - pendingPress.t < 1500) press = pendingPress;
+  pendingPress = null;
   hideWinPopover();
   hideDownloadsStack();
   closeSubmenu();
   buildMenuRows(ctxMenu, actions, false);
-  const bottom = popupBottom();
+  const g = geo();
+  applyLayout(); // 换到另一个图标上右键时，先按现在的鼠标位置把放大算好再定菜单位置
+  const sl = g.slots.find((x) => x.el === anchorEl);
+  // 被点的图标一定是放得最大的那个：菜单开着时程序坞定住的样子和松开后跟鼠标的样子不一样，
+  // 在定住的程序坞上点另一个图标，按鼠标位置算出来的最大的可能是旁边那个 → 以被点的图标为中心
+  if (sl && lay.A > 0) {
+    const xr = lay.x - g.shellLeft;
+    if (!(xr >= sl.curL && xr < sl.curR)) { lay.x = g.shellLeft + sl.center; applyLayout(); }
+  }
+  const iconTop = sl ? g.tileBottom - T * (sl.s || 1) : g.shellTop;
+  const bottom = Math.max(popupBottom(), Math.round(window.innerHeight - iconTop + T * 0.14));
   ctxMenu.style.bottom = `${bottom}px`;
   ctxMenu.style.maxHeight = `${Math.max(60, window.innerHeight - bottom - 4)}px`;
   ctxMenu.style.left = '0px';
   ctxMenu.classList.add('visible');
   const w = ctxMenu.offsetWidth;
-  const cx = anchorCenterX(anchorEl);
+  const cx = sl ? g.shellLeft + (sl.curL + sl.curR) / 2 : anchorCenterX(anchorEl);
   ctxMenu.style.left = `${Math.round(clamp(cx - w / 2, 6, window.innerWidth - w - 6))}px`;
   ctxOpen = true;
+  lay.freeze = true;
+  ctxPress = press ? { button: press.button, at: performance.now(), x: press.clientX, y: press.clientY } : null;
   dockShell.classList.add('ctx-open');
   hideTooltip();
-  lay.target = 0; // 菜单出来时放大收回去
   scheduleFrame();
   syncMouseIgnore();
 }
@@ -776,8 +830,10 @@ function hideContextMenu() {
   ctxMenu.classList.remove('visible');
   closeSubmenu();
   ctxOpen = false;
+  lay.freeze = false;
+  ctxPress = null;
   dockShell.classList.remove('ctx-open');
-  trackPointer(lay.x, lay.y);
+  trackPointer(lay.realX != null ? lay.realX : lay.x, lay.realY != null ? lay.realY : lay.y); // 收菜单后跟上鼠标现在的位置
   syncMouseIgnore();
   if (pendingRender && !isHoveringDock) {
     pendingRender = false;
@@ -795,7 +851,40 @@ function isPathLike(p) {
 }
 
 // 一个应用的标准菜单
-function appMenuActions({ name, wins, pinned, onKeepToggle, revealPath, openRun, quitAll, forcePid, newWindowRun, showAllRun, altKey }) {
+// 「退出」：和 macOS 一样真的退出（抖音、微信这类点关闭只是缩到托盘，以前 Dock 里退出等于没退）
+// 「退出」：真正退出（缩到托盘的也退）。软件不理关闭、窗口又开在眼前时，像 macOS 一样问一句要不要强制退出
+async function quitDockApp(pid, wins, anchorEl, name) {
+  if (!pid || !window.macShell.quitAppFull) {
+    (wins || []).forEach((w) => window.macShell.closeWindow(w.hwnd));
+    return;
+  }
+  const r = await window.macShell.quitAppFull(pid).catch(() => null);
+  // 系统进程（比如商店应用被系统收掉后只剩外框）不能整个结束：只关它的窗口
+  if (r && r.error === 'protected') { (wins || []).forEach((w) => window.macShell.closeWindow(w.hwnd)); return; }
+  if (r && r.stubborn && anchorEl && anchorEl.isConnected) {
+    showContextMenu(anchorEl, [
+      { label: `「${truncate(name || '应用', 20)}」没有响应退出`, disabled: true },
+      { sep: true },
+      { label: '强制退出', run: () => window.macShell.quitAppFull(pid, true) },
+      { label: '取消', run: () => { } },
+    ]);
+  }
+}
+
+// 「登录时打开」的勾：开着的开机启动程序（主进程读 Windows 的 Run / 启动文件夹，缓存着）；固定的快捷方式先换成 exe
+let loginExes = new Set();
+const loginExeOf = new Map(); // 快捷方式 → exe
+function prefetchLogin(target) {
+  window.macShell.loginItems().then((l) => { loginExes = new Set(l || []); }).catch(() => { });
+  const t = String(target || '');
+  if (t && /\.lnk$/i.test(t) && !loginExeOf.has(t)) window.macShell.loginExe(t).then((e) => loginExeOf.set(t, e || '')).catch(() => { });
+}
+function loginExeFor(target) {
+  const t = String(target || '');
+  return /\.lnk$/i.test(t) ? (loginExeOf.get(t) || '') : (/\.exe$/i.test(t) ? t : '');
+}
+
+function appMenuActions({ name, wins, pinned, onKeepToggle, revealPath, loginTarget, openRun, quitAll, forcePid, newWindowRun, newWindowTarget, showAllRun, altKey }) {
   const actions = [];
   const sorted = (wins || []).slice(0, 12);
   if (sorted.length) {
@@ -809,24 +898,39 @@ function appMenuActions({ name, wins, pinned, onKeepToggle, revealPath, openRun,
     });
     actions.push({ sep: true });
   }
+  // 新建窗口（浏览器还有无痕 / 隐私窗口）：认得出这个应用怎么开新窗口才显示
+  const nw = !newWindowRun && newWindowTarget && window.macShell.newWindowSpec ? window.macShell.newWindowSpec(newWindowTarget) : null;
   if (newWindowRun) {
     actions.push({ label: '新建窗口', run: newWindowRun });
     actions.push({ sep: true });
+  } else if (nw && nw.ok) {
+    actions.push({ label: '新建窗口', run: () => window.macShell.newAppWindow(newWindowTarget, false) });
+    if (nw.priv) actions.push({ label: nw.priv, run: () => window.macShell.newAppWindow(newWindowTarget, true) });
+    actions.push({ sep: true });
   }
-  const opts = [];
-  if (onKeepToggle) opts.push({ label: '在程序坞中保留', checked: pinned, run: onKeepToggle });
-  if (revealPath) opts.push({ label: '在访达中显示', run: () => window.macShell.revealInExplorer(revealPath) });
-  if (opts.length) {
+  // 选项 ▸（和 macOS 一样：在程序坞中保留 / 登录时打开 / 在…中显示）。子菜单打开时才生成，勾是最新的
+  if (loginTarget) prefetchLogin(loginTarget);
+  const opts = () => {
+    const o = [];
+    if (onKeepToggle) o.push({ label: '在程序坞中保留', checked: pinned, run: onKeepToggle });
+    const exe = loginTarget ? loginExeFor(loginTarget) : '';
+    if (exe) {
+      const on = loginExes.has(exe.toLowerCase());
+      o.push({ label: '登录时打开', checked: on, run: () => window.macShell.setLoginItem(exe, !on, name).then((r) => { if (r && r.ok) prefetchLogin(''); }) });
+    }
+    if (revealPath) o.push({ label: '在资源管理器中显示', run: () => window.macShell.revealInExplorer(revealPath) });
+    return o;
+  };
+  if (onKeepToggle || revealPath || loginTarget) {
     actions.push({ label: '选项', sub: opts });
     actions.push({ sep: true });
   }
   if (sorted.length) {
     if (showAllRun && sorted.length > 1) actions.push({ label: '显示所有窗口', run: showAllRun });
-    const visible = sorted.filter((w) => !w.isMinimized);
+    // macOS 的「隐藏」：这个应用的窗口全部收起来（不进右边的最小化区、不播动画），点一下图标就都回来
     actions.push({
       label: '隐藏',
-      disabled: visible.length === 0,
-      run: () => visible.forEach((w) => window.macShell.minimizeWindow(w.hwnd)),
+      run: () => window.macShell.hideAppWindows(sorted.map((w) => String(w.hwnd))),
     });
     if (altKey && forcePid) actions.push({ label: '强制退出', run: () => window.macShell.killPid(forcePid) });
     else if (quitAll) actions.push({ label: '退出', run: quitAll });
@@ -890,7 +994,15 @@ function computeModel() {
     .map((e) => e[1])
     .slice(0, 14);
 
-  const minimizedWins = openWindows.filter((w) => w.isMinimized && w.dockMin !== false).slice(0, 8);
+  // 最小化的格子按「什么时候最小化的」排，新的接在最右边（下载堆栈左边），和 macOS 一样，也和神奇效果的落点一致。
+  // 以前按系统窗口层次排，刚最小化的窗口排到最前面：动画落在右边、格子却出现在左边，整排再挪一下（1.0.13 修）
+  // 正在飞进来的窗口也算：窗口列表可能还没报「已最小化」（慢的电脑上要等好一会儿），格子要和动画同时长出来
+  const minAll = openWindows.filter((w) => (w.isMinimized && w.dockMin !== false) || genieIncoming.has(String(w.hwnd)) || genieHidden.has(String(w.hwnd)));
+  for (const k of [...genieThumb.keys()]) if (!minAll.some((w) => String(w.hwnd) === k)) genieThumb.delete(k);
+  const minLive = new Set(minAll.map((w) => String(w.hwnd)));
+  for (const k of [...minSince.keys()]) if (!minLive.has(k) && !genieIncoming.has(k)) minSince.delete(k);
+  minAll.forEach((w, i) => { const k = String(w.hwnd); if (!minSince.has(k)) minSince.set(k, genieIncoming.get(k) || (performance.timeOrigin + performance.now() + i * 0.001)); });
+  const minimizedWins = minAll.slice().sort((a, b) => minSince.get(String(a.hwnd)) - minSince.get(String(b.hwnd))).slice(-8);
   const trashCount = systemInfo.recycleCount || 0;
 
   const fingerprint = JSON.stringify({
@@ -898,6 +1010,7 @@ function computeModel() {
     r: recentGroups.map((grp) => [grp[0].processName, grp[0].appName || '', grp.map((w) => `${w.hwnd}:${w.isMinimized ? 1 : 0}`).join(',')]),
     m: minimizedWins.map((w) => [w.hwnd, w.iconPath, w.thumbPath || '']),
     t: trashCount > 0 ? 1 : 0,
+    sd: stackName(),
     tc: trashCount,
     g: [[...genieIncoming.keys()], [...genieHidden], [...genieLeaving.keys()]],
   });
@@ -1019,6 +1132,7 @@ function onRightPress(el, fn) {
     ev.preventDefault();
     ev.stopPropagation();
     el._rightPressAt = performance.now();
+    notePress(ev, 2);
     fn(ev);
   });
   el.addEventListener('contextmenu', (ev) => {
@@ -1038,10 +1152,12 @@ function attachPress(el, onLongPress) {
     el._longPressed = false;
     clearTimeout(timer);
     if (onLongPress) {
+      const at = { clientX: ev.clientX, clientY: ev.clientY };
       timer = setTimeout(() => {
         if (drag && drag.started) return;
         el._longPressed = true;
         el.classList.remove('pressed');
+        notePress(at, 0); // 还按着左键：拖到某项松开就选它（和 macOS 一样）
         onLongPress(el);
       }, 480);
     }
@@ -1178,7 +1294,18 @@ function addMinBadge(tile, iconSrc) {
   tile.appendChild(badge);
 }
 
-function fillMinFallback(tile, iconSrc) {
+// 没有画面的最小化窗口（MacGlass 启动前就最小化了 / 截出来是黑的）：先放应用图标，同时请主进程补截一张，
+// 补好了换成窗口画面（和 macOS 一样，程序坞右边是窗口缩略图）
+const minSnapThumb = new Map(); // hwnd -> { path, at }
+if (window.macShell.onMinSnapDone) {
+  window.macShell.onMinSnapDone((m) => {
+    if (!m || !m.hwnd || !m.path) return;
+    minSnapThumb.set(String(m.hwnd), { path: m.path, at: Date.now() });
+    renderDock();
+  });
+}
+function fillMinFallback(tile, iconSrc, hwnd) {
+  if (hwnd && window.macShell.requestMinSnap && !minSnapThumb.has(String(hwnd))) window.macShell.requestMinSnap(hwnd);
   tile.innerHTML = '';
   tile.classList.add('fallback');
   if (iconSrc) {
@@ -1288,6 +1415,7 @@ function renderDock(force = false) {
           pinned: true,
           onKeepToggle: removable ? () => window.macShell.unpinApp(app.id) : null,
           revealPath: app.id === 'finder' || app.id === 'launchpad' ? '' : exe,
+          loginTarget: app.id === 'finder' || app.id === 'launchpad' ? '' : (exe || app.target),
           openRun: () => {
             if (matchingTray && app.target !== '__spotlight__') window.macShell.wakeApp(matchingTray.pid, matchingTray.name, matchingTray.exePath, matchingTray.hwnd);
             else {
@@ -1296,9 +1424,10 @@ function renderDock(force = false) {
             }
           },
           // 访达不能退出（和 macOS 一样）
-          quitAll: app.id === 'finder' ? null : () => matchingWins.forEach((w) => window.macShell.closeWindow(w.hwnd)),
+          quitAll: app.id === 'finder' ? null : () => quitDockApp(((matchingWin && matchingWin.pid) || (matchingTray && matchingTray.pid) || 0), matchingWins, anchorEl, app.name),
           forcePid: app.id === 'finder' ? 0 : ((matchingWin && matchingWin.pid) || (matchingTray && matchingTray.pid) || 0),
           newWindowRun: app.id === 'finder' ? () => window.macShell.launchTarget(app.target) : null,
+          newWindowTarget: app.target === '__spotlight__' ? '' : (exe || app.target),
           showAllRun: () => showWinPopover(anchorEl, matchingWins),
           altKey: Boolean(ev && ev.altKey),
         });
@@ -1360,8 +1489,10 @@ function renderDock(force = false) {
             iconDataUrl: w.iconDataUrl,
           }),
           revealPath: isPathLike(w.exePath) ? w.exePath : '',
-          quitAll: () => grp.forEach((gw) => window.macShell.closeWindow(gw.hwnd)),
+          loginTarget: isPathLike(w.exePath) ? w.exePath : '',
+          quitAll: () => quitDockApp(w.pid || 0, grp, anchorEl, appName),
           forcePid: w.pid || 0,
+          newWindowTarget: w.exePath || '',
           showAllRun: () => showWinPopover(anchorEl, grp),
           altKey: Boolean(ev && ev.altKey),
         });
@@ -1416,11 +1547,14 @@ function renderDock(force = false) {
     const tile = document.createElement('div');
     tile.className = 'dock-min-tile';
     const iconSrc = w.iconDataUrl || (w.iconPath ? toFileUrl(w.iconPath) : '');
-    if (w.thumbPath) {
+    const snapped = minSnapThumb.get(key);
+    const thumbPath = genieThumb.get(key) || (snapped && snapped.path) || w.thumbPath;
+    if (thumbPath) {
       if (!minimizedSince.has(key)) minimizedSince.set(key, Date.now());
-      const src = toFileUrl(w.thumbPath, minimizedSince.get(key));
+      const bust = genieThumb.has(key) ? genieIncoming.get(key) || minSince.get(key) : snapped ? snapped.at : minimizedSince.get(key);
+      const src = toFileUrl(thumbPath, bust);
       if (blankThumbs.has(src)) {
-        fillMinFallback(tile, iconSrc);
+        fillMinFallback(tile, iconSrc, key);
       } else {
         const img = document.createElement('img');
         img.className = 'dock-min-thumb loading';
@@ -1430,21 +1564,21 @@ function renderDock(force = false) {
         img.addEventListener('load', () => {
           if (thumbLooksBlank(img)) {
             blankThumbs.add(src);
-            fillMinFallback(tile, iconSrc);
+            fillMinFallback(tile, iconSrc, key);
             return;
           }
           fitMinThumb(img);
         }, { once: true });
         img.addEventListener('error', () => {
           blankThumbs.add(src);
-          fillMinFallback(tile, iconSrc);
+          fillMinFallback(tile, iconSrc, key);
         }, { once: true });
         img.src = src;
         tile.appendChild(img);
         addMinBadge(tile, iconSrc);
       }
     } else {
-      fillMinFallback(tile, iconSrc);
+      fillMinFallback(tile, iconSrc, key);
     }
     scale.appendChild(tile);
     attachPress(el, null);
@@ -1476,23 +1610,26 @@ function renderDock(force = false) {
   // 下载堆栈（macOS 默认就在废纸篓左边）
   const dlItem = createDockItem({
     key: 'downloads',
-    name: '下载',
+    name: stackName(),
     iconHtml: BUILTIN_ICONS.downloads,
     bare: true,
     isRunning: true, // 不弹跳、不显示运行点
     onClick: () => toggleDownloadsStack(dlItem),
-    onContextMenu: (anchorEl) => {
-      showContextMenu(anchorEl, [
+    // 和 macOS 的堆栈一样：排序方式、打开文件夹；Windows 上多一个「选择文件夹…」（macOS 是把文件夹拖进程序坞）
+    onContextMenu: async (anchorEl) => {
+      const data = await window.macShell.listDownloadsStack().catch(() => null);
+      const name = (data && data.name) || '下载';
+      const sort = (data && data.sort) || 'added';
+      const sortItem = (val, label) => ({ label, checked: sort === val, run: () => window.macShell.setStackOption('sort', val) });
+      const items = [
         { label: '打开堆栈', run: () => toggleDownloadsStack(dlItem) },
         { sep: true },
-        {
-          label: '打开“下载”',
-          run: async () => {
-            const data = await window.macShell.listDownloadsStack();
-            if (data && data.dir) window.macShell.openPath(data.dir);
-          },
-        },
-      ]);
+        { label: '排序方式', sub: [sortItem('name', '名称'), sortItem('added', '添加日期'), sortItem('modified', '修改日期'), sortItem('kind', '种类')] },
+        { label: '选择文件夹…', run: () => window.macShell.chooseStackDir() },
+      ];
+      if (data && data.custom) items.push({ label: '恢复为“下载”', run: () => window.macShell.setStackOption('reset') });
+      items.push({ sep: true }, { label: `打开“${name}”`, run: () => { if (data && data.dir) window.macShell.openPath(data.dir); } });
+      showContextMenu(anchorEl, items);
     },
   });
   dlItem.classList.remove('running');
@@ -1509,7 +1646,18 @@ function renderDock(force = false) {
       showContextMenu(anchorEl, [
         { label: '打开', run: () => window.macShell.openRecycleBin() },
         { sep: true },
-        { label: '清倒废纸篓', disabled: model.trashCount <= 0, run: () => window.macShell.emptyRecycleBin() },
+        {
+          label: '清倒废纸篓…',
+          disabled: model.trashCount <= 0,
+          // 和 macOS 一样先问一句（永久删除，不能撤销）：就在 Dock 菜单里确认，不弹别的窗口
+          run: () => setTimeout(() => showContextMenu(anchorEl, [
+            { label: `要永久抹掉废纸篓中的 ${model.trashCount} 个项目吗？`, disabled: true },
+            { label: '此操作无法撤销。', disabled: true },
+            { sep: true },
+            { label: '清倒废纸篓', run: () => window.macShell.emptyRecycleBin() },
+            { label: '取消', run: () => { } },
+          ]), 140),
+        },
       ]);
     },
   });
@@ -1706,6 +1854,24 @@ dockShell.addEventListener('drop', (e) => {
 // ============================================================================
 // 告诉主进程：下一个最小化格子在哪、每个最小化窗口的格子在哪（Dock 窗口内坐标，x 是格子中心，
 // 都按不放大的静止尺寸算——offsetLeft 不受放大/自动隐藏的 transform 影响）
+// 排查卡顿用：滑入滑出期间逐帧记时（帧数、最长间隔、超过 25ms 的帧数），远程读 window.__slidePerf
+function sampleSlide(tag) {
+  const start = performance.now();
+  let last = start, n = 0, maxGap = 0, slow = 0;
+  const tick = (t) => {
+    const g = t - last; last = t; n++;
+    if (g > maxGap) maxGap = g;
+    if (g > 25) slow++;
+    if (t - start < 600) requestAnimationFrame(tick);
+    else {
+      window.__slidePerf = window.__slidePerf || [];
+      window.__slidePerf.push({ tag, frames: n, maxGap: Math.round(maxGap), slow });
+      if (window.__slidePerf.length > 20) window.__slidePerf.shift();
+    }
+  };
+  requestAnimationFrame(tick);
+}
+
 function reportDockMetrics() {
   const g = measureGeo();
   if (!lay.geo) lay.geo = g;
@@ -1719,7 +1885,8 @@ function reportDockMetrics() {
     tiles: {},
   };
   g.slots.forEach((s) => {
-    if (!s.el.classList.contains('dock-min-item') || !s.el.dataset.hwnd || s.w < 4) return;
+    // 还在长出来的格子不报（宽度还没到位，报了动画就落偏）；长完会再报一次
+    if (!s.el.classList.contains('dock-min-item') || !s.el.dataset.hwnd || s.w < T * 0.98) return;
     const bw = s.w - inset * 2;
     metrics.tiles[s.el.dataset.hwnd] = { x: g.shellLeft + s.left + s.w / 2, y: g.tileBottom - s.w + inset, w: bw, h: bw };
   });
@@ -1744,11 +1911,18 @@ function afterDockLayout() {
   }
 }
 
-function onGenieDock({ hwnd, phase }) {
+// 最小化动画用的那张截图：Dock 格子里也用它（和动画最后一帧完全一样；系统另截的缩略图是窗口还原后的样子，最大化的窗口比例都不对）
+const genieThumb = new Map(); // hwnd -> 截图路径
+function onGenieDock({ hwnd, phase, thumb }) {
   const key = String(hwnd);
   const now = Date.now();
+  if (phase === 'incoming' && thumb) {
+    genieThumb.set(key, thumb);
+    try { const im = new Image(); im.src = toFileUrl(thumb, now); if (im.decode) im.decode().catch(() => { }); } catch { }
+  }
   if (phase === 'incoming') {
     genieIncoming.set(key, now);
+    minSince.set(key, now); // 排到最右边，正是动画要落的地方
     genieHidden.add(key);
     genieLeaving.delete(key);
     genieHoldUntil = now + 1800;
@@ -1818,6 +1992,7 @@ async function init() {
 
   window.macShell.onStateUpdate((st) => {
     appState = st;
+    settlePreview(st);
     applySizing();
     if (!magEnabled()) lay.target = 0;
     updateAutoHideState();
@@ -1832,6 +2007,12 @@ async function init() {
     renderDock(genieRevealPending.size > 0 || genieIncoming.size > 0);
   });
   window.macShell.onGenieDock(onGenieDock);
+  // 图标进出场（宽度 0 ↔ 一格）播完再量一次格子位置：以前只在开始时量，刚打开 / 关掉一个应用后马上最小化，落点差半格
+  dockShell.addEventListener('animationend', (e) => {
+    if (!/^(dockSlotIn|dockSlotOut|dockDivIn|dockDivOut|genie-slot-grow|genie-slot-shrink)$/.test(e.animationName)) return;
+    invalidateGeo();
+    requestAnimationFrame(reportDockMetrics);
+  });
   window.addEventListener('resize', () => {
     applySizing();
     invalidateGeo();

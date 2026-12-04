@@ -70,6 +70,31 @@
     }
     body.theme-light .cc-root { box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.9), 0 0 0 0.5px var(--cc-panel-edge), 0 3px 8px rgba(0, 0, 0, 0.12); }
     .cc-root.opening { animation: ccDrop 0.32s var(--spring); }
+    /* macOS 控制中心里指针一直是箭头，不变小手（以前箭头、小手来回切，看着像在闪） */
+    .cc-root, .cc-root * { cursor: default !important; }
+
+    /* ---------- 背景模糊（macOS 材质）：弹出前截下背后那一块，模糊 + 提饱和度垫在最底下 ----------
+       有了真模糊，面板底色就可以透很多（和 macOS 一样能隐约看见后面的颜色，但图标、文字都糊掉了） */
+    .cc-bd {
+      position: absolute; inset: -40px; z-index: 0; pointer-events: none;
+      background-repeat: no-repeat;
+      filter: blur(26px) saturate(1.9) brightness(0.92);
+      opacity: 0; transition: opacity 0.12s linear;
+    }
+    body.has-bd .cc-bd { opacity: 1; }
+    body.theme-light .cc-bd { filter: blur(26px) saturate(1.7) brightness(1.08); }
+    .cc-root > .cc-main, .cc-root > .cc-detail { position: relative; z-index: 1; }
+    body.has-bd { --cc-panel: rgba(36, 36, 40, 0.5); --cc-mod: rgba(255, 255, 255, 0.1); }
+    body.has-bd.theme-light { --cc-panel: rgba(246, 246, 249, 0.55); --cc-mod: rgba(255, 255, 255, 0.55); }
+    /* Liquid Glass：边缘一圈左上亮、右下淡的高光，像玻璃边缘折射的光 */
+    .cc-root::after {
+      content: ''; position: absolute; inset: 0; border-radius: inherit; pointer-events: none; z-index: 2;
+      padding: 1px;
+      background: linear-gradient(145deg, rgba(255, 255, 255, 0.42), rgba(255, 255, 255, 0.06) 38%, rgba(255, 255, 255, 0.02) 62%, rgba(255, 255, 255, 0.18));
+      -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+      -webkit-mask-composite: xor; mask-composite: exclude;
+    }
+    body.theme-light .cc-root::after { background: linear-gradient(145deg, rgba(255, 255, 255, 0.95), rgba(255, 255, 255, 0.35) 40%, rgba(255, 255, 255, 0.2) 65%, rgba(255, 255, 255, 0.7)); }
     @keyframes ccDrop {
       from { opacity: 0; transform: translate3d(0, -8px, 0) scale(0.96); }
       to { opacity: 1; transform: none; }
@@ -317,6 +342,7 @@
 </head>
 <body>
   <div id="cc-root" class="cc-root opening">
+    <div class="cc-bd" id="cc-bd"></div>
     <div class="cc-main">
       <div class="cc-grid">
         <!-- 网络：Windows 没给 Wi-Fi/蓝牙开关的接口，点了打开对应的 Windows 设置 -->
@@ -383,7 +409,7 @@
         <div id="btn-autohide" class="mod tile press"><div class="circle" data-icon="dock"></div><div class="label">Dock 避让</div></div>
         <div id="btn-hotcorners" class="mod tile press"><div class="circle" data-icon="corners"></div><div class="label">触发角</div></div>
 
-        <div id="btn-traffic" class="mod tile press"><div class="circle" data-icon="traffic"></div><div class="label">红黄绿按钮</div></div>
+        <div id="btn-traffic" class="mod tile press" title="在每个窗口左上角加 macOS 的红黄绿按钮：红 = 关闭，黄 = 最小化，绿 = 放大（停在绿色上可分屏）"><div class="circle" data-icon="traffic"></div><div class="label">红黄绿按钮</div></div>
         <div id="btn-widgets" class="mod tile press"><div class="circle" data-icon="widgets"></div><div class="label">桌面小组件</div></div>
         <div id="btn-autostart" class="mod tile press"><div class="circle" data-icon="power"></div><div class="label">开机自启</div></div>
         <div id="btn-screenshot" class="mod tile press"><div class="circle" data-icon="screenshot"></div><div class="label">截屏</div></div>

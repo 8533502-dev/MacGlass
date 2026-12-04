@@ -275,6 +275,7 @@ async function play(payload) {
   raf = 0;
   const id = payload && payload.id;
   currentId = id;
+  window.__genieRecvAt = Date.now();
   const done = () => window.macShell.genieDone(id);
   try {
     if (!initGl() || !payload || !payload.rect || !payload.target || (!payload.card && !payload.dataUrl && !payload.imgPath)) throw new Error('bad payload');
@@ -292,15 +293,18 @@ async function play(payload) {
     const r = payload.rect;
     const win = { x: r.left, y: r.top, w: Math.max(40, r.right - r.left), h: Math.max(40, r.bottom - r.top) };
     const thumb = thumbBox(win, payload.target);
+    // 排查落点用（远程调试时读 window.__genieLast）：这次动画的起点、终点（页面坐标）和页面在屏幕上的位置
+    window.__genieLast = { recvAt: window.__genieRecvAt, at: Date.now(), dir: payload.direction, win, thumb, target: payload.target, sx: window.screenX, sy: window.screenY, card: Boolean(payload.card), img: payload.imgPath || "" };
     const effect = payload.effect === 'scale' ? 'scale' : 'genie';
     const anim = { win, thumb, effect, radius: payload.radius || 0 };
+    currentAnim = { id, anim, out: payload.direction === 'out' };
     const out = payload.direction === 'out';
     const duration = payload.duration || (effect === 'scale' ? (out ? 300 : 320) : (out ? 470 : 540));
 
     // 先画第一帧，告诉主进程可以真正最小化 / 还原窗口了（避免窗口先消失、动画后出来的空档）
     drawFrame(anim, out ? 1 : 0);
     // 等这一帧真的上了屏（两次刷新）再让主进程动窗口，不会出现窗口没了、动画还没出来的空框
-    requestAnimationFrame(() => requestAnimationFrame(() => { if (currentId === id) window.macShell.genieReady(id); }));
+    requestAnimationFrame(() => requestAnimationFrame(() => { if (window.__genieLast) window.__genieLast.readyAt = Date.now(); if (currentId === id) window.macShell.genieReady(id); }));
 
     let startTs = 0;
     const step = (now) => {
@@ -320,6 +324,7 @@ async function play(payload) {
         raf = requestAnimationFrame(step);
       } else {
         raf = 0;
+        if (window.__genieLast) window.__genieLast.doneAt = Date.now();
         done(); // 最后一帧留着，等主进程 genie-clear（Dock 格子已经出现 / 窗口已经还原）再清
       }
     };
@@ -329,6 +334,18 @@ async function play(payload) {
     window.macShell.genieReady(id);
     done();
   }
+}
+
+// 飞向 Dock 途中格子挪了位置：换成新终点（已经停在最后一帧的也挪过去）
+let currentAnim = null;
+if (window.macShell.onGenieRetarget) {
+  window.macShell.onGenieRetarget((m) => {
+    if (!m || !m.target || !currentAnim || currentAnim.id !== m.id || currentAnim.out || currentId !== m.id) return;
+    const a = currentAnim.anim;
+    a.thumb = thumbBox(a.win, m.target);
+    if (window.__genieLast) window.__genieLast.thumb = a.thumb;
+    if (!raf) drawFrame(a, 1);
+  });
 }
 
 const syncStart = new Map();
@@ -341,6 +358,7 @@ if (window.macShell.onGenieStart) {
   });
 }
 window.macShell.onGenieClear(() => {
+  if (window.__genieLast && !window.__genieLast.clearAt) window.__genieLast.clearAt = Date.now();
   if (raf) cancelAnimationFrame(raf);
   raf = 0;
   currentId = 0;

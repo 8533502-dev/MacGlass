@@ -230,6 +230,8 @@ namespace MacGlassBridge
 
         [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
         private static extern int SHQueryRecycleBin(string pszRootPath, ref SHQUERYRBINFO pSHQueryRBInfo);
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode, EntryPoint = "SHQueryRecycleBinW")]
+        private static extern int SHQueryRecycleBin64(string pszRootPath, ref SHQUERYRBINFO64 pSHQueryRBInfo);
 
         [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
         private static extern uint SHEmptyRecycleBin(IntPtr hwnd, string pszRootPath, uint dwFlags);
@@ -289,6 +291,45 @@ namespace MacGlassBridge
             public int cbSize;
             public long i64Size;
             public long i64NumItems;
+        }
+        // 64 位进程里这个结构按 8 字节对齐（24 字节）：按 4 字节对齐传 20 字节进去，系统直接拒绝，废纸篓永远是 0 个
+        [StructLayout(LayoutKind.Sequential, Pack = 8)]
+        private struct SHQUERYRBINFO64
+        {
+            public int cbSize;
+            public long i64Size;
+            public long i64NumItems;
+        }
+        static long recycleCountCache = -1;
+        static DateTime recycleCountAt = DateTime.MinValue;
+        static long RecycleBinCount()
+        {
+            try
+            {
+                if (IntPtr.Size == 8)
+                {
+                    var r = new SHQUERYRBINFO64();
+                    r.cbSize = Marshal.SizeOf(typeof(SHQUERYRBINFO64));
+                    if (SHQueryRecycleBin64(null, ref r) == 0) return r.i64NumItems;
+                }
+                else
+                {
+                    var r = new SHQUERYRBINFO();
+                    r.cbSize = Marshal.SizeOf(typeof(SHQUERYRBINFO));
+                    if (SHQueryRecycleBin(null, ref r) == 0) return r.i64NumItems;
+                }
+            }
+            catch { }
+            // 系统接口不行：数回收站文件夹（慢一点，10 秒数一次）
+            if ((DateTime.UtcNow - recycleCountAt).TotalSeconds < 10 && recycleCountCache >= 0) return recycleCountCache;
+            try
+            {
+                dynamic sh = Activator.CreateInstance(Type.GetTypeFromProgID("Shell.Application"));
+                recycleCountCache = (long)(int)sh.NameSpace(10).Items().Count;
+            }
+            catch { recycleCountCache = 0; }
+            recycleCountAt = DateTime.UtcNow;
+            return recycleCountCache;
         }
 
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]
@@ -374,13 +415,13 @@ namespace MacGlassBridge
                 {
                     var argList = Json.Deserialize<List<string>>(line);
                     string c = argList.Count > 0 ? argList[0] : "";
-                    if (c == "system-info" || c == "windows" || c == "wallpaper" || c == "desktop-clear-top" || c == "window-shift" || c == "desktop-win-fix" ||
+                    if (c == "system-info" || c == "windows" || c == "wallpaper" || c == "desktop-clear-top" || c == "window-shift" || c == "desktop-win-fix" || c == "desktop-workareas-set" || c == "bar-luma" ||
                         c == "focus" || c == "minimize" || c == "maximize-toggle" || c == "capture-window" || c == "close" || c == "window-normal-rect" ||
                         c == "window-rects" || c == "capture-many" || c == "wake-app" || c == "reveal-desktop" ||
                         c == "media" || c == "volume-get" || c == "volume-set" || c == "volume-mute-toggle" || c == "brightness-get" ||
                         c == "brightness-set" || c == "tile-window" || c == "kill-pid" || c == "show-desktop" || c == "space-left" ||
                         c == "space-right" || c == "z-bottom" || c == "lock" || c == "desktop-mac-layout" ||
-                        c == "hub-perf" || c == "hub-bt" || c == "hub-clipseq")
+                        c == "hub-perf" || c == "hub-bt" || c == "hub-clipseq" || c == "screen-rect")
                     {
                         var buf = new StringWriter();
                         Console.SetOut(buf);
@@ -620,7 +661,7 @@ namespace MacGlassBridge
                             if (m == "on") n = RevealDesktop.On();
                             else if (m == "off") n = RevealDesktop.Off();
                             else n = RevealDesktop.IsOn() ? -RevealDesktop.Off() : RevealDesktop.On();
-                            Console.WriteLine("{\"ok\":true,\"moved\":" + n + ",\"on\":" + (RevealDesktop.IsOn() ? "true" : "false") + "}");
+                            Console.WriteLine("{\"ok\":true,\"moved\":" + n + ",\"on\":" + (RevealDesktop.IsOn() ? "true" : "false") + RevealDesktop.LastStats + "}");
                         }
                         break;
                     case "show-desktop":
@@ -1131,6 +1172,9 @@ namespace MacGlassBridge
             return (conv.ToInt64() & 1) != 0 ? "zh" : "en";
         }
 
+        static volatile bool qlFollow = false;
+        static volatile string qlFollowLast = "";
+        static readonly Dictionary<long, string> qlBase = new Dictionary<long, string>();
         static void RunQuickLookDaemon(int parentPid)
         {
             if (parentPid > 0)
@@ -1151,9 +1195,11 @@ namespace MacGlassBridge
                 foreach (var _ in qlQueue.GetConsumingEnumerable())
                 {
                     string filePath = "";
+                    IntPtr trigFg = GetForegroundWindow();
                     try { filePath = GetSelectedExplorerOrDesktopFile(); } catch { }
                     if (!string.IsNullOrEmpty(filePath) && (File.Exists(filePath) || Directory.Exists(filePath)))
                     {
+                        lock (qlBase) { qlBase.Clear(); qlBase[trigFg.ToInt64()] = filePath; }
                         lock (Console.Out)
                         {
                             var evt = new Dictionary<string, object> { { "event", "quicklook" }, { "path", filePath } };
@@ -1171,6 +1217,59 @@ namespace MacGlassBridge
             }) { IsBackground = true };
             qlWorker.SetApartmentState(ApartmentState.STA);
             qlWorker.Start();
+
+            // 快速查看开着时跟着选中走（和 macOS 一样：预览开着，在资源管理器 / 桌面上点别的文件，预览直接换过去）
+            // 主进程从标准输入发「follow 1 <当前文件>」/「follow 0」
+            new Thread(() =>
+            {
+                try
+                {
+                    string line;
+                    while ((line = Console.In.ReadLine()) != null)
+                    {
+                        if (line.StartsWith("follow 1"))
+                        {
+                            qlFollowLast = line.Length > 9 ? line.Substring(9) : "";
+                            qlFollow = true;
+                        }
+                        else if (line.StartsWith("follow 0")) { qlFollow = false; lock (qlBase) qlBase.Clear(); }
+                    }
+                }
+                catch { }
+            }) { IsBackground = true }.Start();
+            var qlFollowThread = new Thread(() =>
+            {
+                while (true)
+                {
+                    Thread.Sleep(180);
+                    if (!qlFollow) continue;
+                    string p = null;
+                    long fgKey = GetForegroundWindow().ToInt64();
+                    try { p = GetSelectedExplorerOrDesktopFile(); } catch { }
+                    if (string.IsNullOrEmpty(p) || !qlFollow) continue;
+                    // 只认「同一个窗口里选中变了」：窗口刚到前台（比如关掉资源管理器后落到桌面）只记下它现在选的，不换预览。
+                    // 第一次见到的资源管理器窗口选的和预览不一样，算用户在里面点了别的文件
+                    bool isDesk = false;
+                    try { string fc = GetWindowClassName(new IntPtr(fgKey)); isDesk = fc == "Progman" || fc == "WorkerW"; } catch { }
+                    string prev;
+                    bool seen;
+                    lock (qlBase) { seen = qlBase.TryGetValue(fgKey, out prev); qlBase[fgKey] = p; }
+                    if (!seen && isDesk) continue;
+                    if (seen && string.Equals(p, prev, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (string.Equals(p, qlFollowLast, StringComparison.OrdinalIgnoreCase)) continue;
+                    qlFollowLast = p;
+                    if (!File.Exists(p) && !Directory.Exists(p)) continue;
+                    lock (Console.Out)
+                    {
+                        var evt = new Dictionary<string, object> { { "event", "ql-select" }, { "path", p } };
+                        try { var o = GetQuickLookOrigin(); if (o != null) evt["origin"] = o; } catch { }
+                        Console.WriteLine(Json.Serialize(evt));
+                        Console.Out.Flush();
+                    }
+                }
+            }) { IsBackground = true };
+            qlFollowThread.SetApartmentState(ApartmentState.STA);
+            qlFollowThread.Start();
 
             // 大写锁定 / 输入法中英文切换：按键松开后过一会儿读状态，变了才报给灵动岛
             var keyStateTimer = new System.Windows.Forms.Timer { Interval = 90 };
@@ -1271,6 +1370,7 @@ namespace MacGlassBridge
                 try
                 {
                     if (hwnd == IntPtr.Zero || idObj != 0) return;
+                    if (IsMinSnapping(hwnd)) return; // 程序坞在给它补截图（屏幕外还原又最小化），不是用户点的
                     uint pid;
                     GetWindowThreadProcessId(hwnd, out pid);
                     if (parentPid > 0 && pid == (uint)parentPid) return;
@@ -1431,6 +1531,9 @@ namespace MacGlassBridge
         [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "SystemParametersInfoW")]
         private static extern bool SystemParametersInfoStr(uint action, uint param, StringBuilder buf, uint winIni);
 
+        [DllImport("user32.dll", EntryPoint = "GetSysColor")]
+        private static extern uint GetSysColorWp(int index);
+
         static void PrintWallpaper()
         {
             string p = "";
@@ -1440,6 +1543,26 @@ namespace MacGlassBridge
                 if (SystemParametersInfoStr(0x0073 /* SPI_GETDESKWALLPAPER */, (uint)sb.Capacity, sb, 0)) p = sb.ToString();
             }
             catch { }
+            // 背景类型（设置 → 个性化 → 背景）：0 图片 / 1 纯色 / 2 幻灯片 / 3 Windows 聚焦。
+            // 纯色时 Windows 给的路径是空的，而 TranscodedWallpaper 还是上一张图片：不能用它（以前拿旧的亮壁纸算，纯黑背景上菜单栏变成黑字）
+            int bgType = -1;
+            try
+            {
+                using (var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Explorer\Wallpapers"))
+                {
+                    object v = k == null ? null : k.GetValue("BackgroundType");
+                    if (v is int) bgType = (int)v;
+                }
+            }
+            catch { }
+            bool solid = bgType == 1 || (string.IsNullOrEmpty(p) && bgType != 2 && bgType != 3);
+            if (solid)
+            {
+                uint c = GetSysColorWp(1 /* COLOR_DESKTOP */);
+                int r = (int)(c & 0xFF), g = (int)((c >> 8) & 0xFF), b = (int)((c >> 16) & 0xFF);
+                Console.WriteLine(Json.Serialize(new Dictionary<string, object> { { "path", "" }, { "solid", r + "," + g + "," + b }, { "mtime", "0" } }));
+                return;
+            }
             if (string.IsNullOrEmpty(p) || !File.Exists(p))
             {
                 string t = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), @"Microsoft\Windows\Themes\TranscodedWallpaper");
@@ -1620,6 +1743,7 @@ namespace MacGlassBridge
                 }
             }
             catch { }
+            AppendExtraApps(results); // .url 快捷方式、桌面快捷方式、Steam 库、已安装的应用（见 win32-bridge-appsextra.cs）
             Console.WriteLine(Json.Serialize(results));
         }
 
@@ -1700,8 +1824,15 @@ namespace MacGlassBridge
                 if (cpid != 0 && cpid != pid) { found = cpid; return false; }
                 return true;
             }, IntPtr.Zero);
-            if (found == 0) return pid;
+            if (found == 0)
+            {
+                // 最小化 / 挂起的商店应用：外框里没有 CoreWindow，按 AppUserModelID 找（win32-bridge-uwpframe.cs）
+                uint upid; ProcInfo uinfo;
+                if (ResolveUwpFrameByAumid(hWnd, out upid, out uinfo)) { info = uinfo; return upid != 0 ? upid : pid; }
+                return pid;
+            }
             info = GetProcInfo(found);
+            RememberUwpFrame(hWnd, info);
             return found;
         }
 
@@ -2441,7 +2572,8 @@ namespace MacGlassBridge
         {
             RECT vis;
             string outPath = Path.Combine(ThumbCacheDir, "genie-" + hWnd.ToInt64().ToString() + ".jpg");
-            if (!CaptureVisibleToFile(hWnd, outPath, 3840, out vis))
+            // 4K 屏截 3840 宽太慢（截图 + 压缩 + 页面解码都翻几倍，慢电脑上最小化会顿一下），2560 看不出差别
+            if (!CaptureVisibleToFile(hWnd, outPath, 2560, out vis))
             {
                 Console.WriteLine("{\"ok\":false}");
                 return;
@@ -3213,13 +3345,12 @@ namespace MacGlassBridge
             var mem = new MEMORYSTATUSEX();
             GlobalMemoryStatusEx(mem);
 
-            var rb = new SHQUERYRBINFO();
-            rb.cbSize = Marshal.SizeOf(typeof(SHQUERYRBINFO));
-            SHQueryRecycleBin(null, ref rb);
+            long recycleItems = RecycleBinCount();
 
             try { RefreshNetState(); } catch { }
             string fgApp = "访达";
             string fgProcess = "explorer";
+            string fgPath = "";
             string fgTitle = "";
             string fgHwnd = "";
             string fgSnap = "";
@@ -3227,6 +3358,7 @@ namespace MacGlassBridge
             bool isFullscreen = false;
             bool isOverlay = false;
             bool fgMaximized = false;
+            bool fgSelf = false; // 前台是 MacGlass 自己的窗口（菜单栏、灵动岛、Dock…）
             int fgLeft = 0, fgTop = 0, fgRight = 0, fgBottom = 0;
 
             try
@@ -3241,12 +3373,14 @@ namespace MacGlassBridge
                     ProcInfo fgInfo = GetProcInfo(pid);
                     bool fgUwp = fgInfo.Name.Equals("ApplicationFrameHost", StringComparison.OrdinalIgnoreCase);
                     pid = ResolveAppPid(fg, pid, ref fgInfo);
+                    fgSelf = excludePid > 0 && pid == (uint)excludePid;
                     {
                         // "Minimize all" leaves the foreground on a minimized window: treat that as the desktop (Finder), like macOS
                         if (!fgInfo.Name.Equals("electron", StringComparison.OrdinalIgnoreCase) && (excludePid <= 0 || pid != (uint)excludePid) && !IsIconic(fg))
                         {
                             fgApp = fgUwp ? GetWindowTitleText(fg) : fgInfo.AppName;
                             fgProcess = fgInfo.Name;
+                            fgPath = fgInfo.Path ?? "";
                             fgHwnd = fg.ToInt64().ToString();
                             fgMaximized = IsZoomed(fg);
                             // 前台是对话框 / 弹出窗口（「打开文件」、设置小窗、右键菜单…）：看它属于的那个主窗口。
@@ -3300,15 +3434,41 @@ namespace MacGlassBridge
             POINT pt;
             GetCursorPos(out pt);
 
+            // 菜单栏底下实际盖着的窗口（见 win32-bridge-topcover.cs）：前台是浮层 / 桌面 / MacGlass 自己时，靠它判断要不要收起菜单栏和程序坞
+            bool barCoverMax = false, barCoverFs = false;
+            string barCoverHwnd = "";
+            int bcL = 0, bcT = 0, bcR = 0, bcB = 0;
+            try
+            {
+                IntPtr fgw = GetForegroundWindow();
+                string fc = fgw == IntPtr.Zero ? "" : GetWindowClassName(fgw);
+                IntPtr mon = fgw != IntPtr.Zero && fc != "Progman" && fc != "WorkerW" && !fgSelf ? MonitorFromWindow(fgw, MONITOR_DEFAULTTONEAREST) : TcMonFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+                IntPtr cov = TopWindowUnderBar(mon, excludePid);
+                if (cov != IntPtr.Zero)
+                {
+                    barCoverMax = IsZoomed(cov);
+                    barCoverFs = !barCoverMax && IsForegroundFullscreen(cov, excludePid);
+                    barCoverHwnd = cov.ToInt64().ToString();
+                    RECT cvis, cwin;
+                    if (GetVisibleRect(cov, out cvis, out cwin)) { bcL = cvis.Left; bcT = cvis.Top; bcR = cvis.Right; bcB = cvis.Bottom; }
+                }
+            }
+            catch { }
+
             var info = new Dictionary<string, object>
             {
+                { "barCoverMax", barCoverMax },
+                { "barCoverHwnd", barCoverHwnd },
+                { "barCoverRect", new Dictionary<string, object> { { "left", bcL }, { "top", bcT }, { "right", bcR }, { "bottom", bcB } } },
+                { "barCoverFs", barCoverFs },
                 { "batteryPercent", batteryPct },
                 { "isCharging", isCharging },
                 { "hasBattery", hasBattery },
                 { "memoryLoad", mem.dwMemoryLoad },
-                { "recycleCount", rb.i64NumItems },
+                { "recycleCount", recycleItems },
                 { "foregroundApp", fgApp },
                 { "foregroundProcess", fgProcess },
+                { "foregroundPath", fgPath },
                 { "isOverlay", isOverlay },
                 { "hasWifi", netHasWifi },
                 { "wifi", netWifiOn },
@@ -3320,6 +3480,7 @@ namespace MacGlassBridge
                 { "fgRect", new Dictionary<string, int> { { "left", fgLeft }, { "top", fgTop }, { "right", fgRight }, { "bottom", fgBottom } } },
                 { "isFullscreen", isFullscreen },
                 { "fgMaximized", fgMaximized },
+                { "fgSelf", fgSelf },
                 { "fgSnap", fgSnap },
                 { "fgClass", fgClass },
                 { "cursorX", pt.X },

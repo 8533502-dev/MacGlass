@@ -28,7 +28,8 @@ function fill(container, list, level) {
     row._item = it;
     row._level = level;
     row.addEventListener('mouseenter', () => onHover(row));
-    row.addEventListener('mouseup', (e) => { if (e.button === 0 || e.button === 2) choose(row); });
+    // 刚弹出来时松开右键（正好落在第一项上）不算选
+    row.addEventListener('mouseup', (e) => { if (performance.now() - shownAt < 250) return; if (e.button === 0 || e.button === 2) choose(row); });
     container.appendChild(row);
   });
 }
@@ -115,7 +116,9 @@ function measure() {
   return { mw, mh, sw, sh, rowY };
 }
 
+let shownAt = 0;
 window.macShell.onDesktopMenuOpen(async (payload) => {
+  shownAt = performance.now();
   closing = false;
   closeSub();
   menuEl.classList.remove('fade-out', 'anim-in', 'visible');

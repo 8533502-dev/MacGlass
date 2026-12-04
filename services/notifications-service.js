@@ -252,11 +252,32 @@ function create(opts) {
     });
   }
 
+  // 图标文件的边长（PNG 读文件头，ICO 取里面最大的一张）；读不出来返回 0
+  function iconSide(file) {
+    try {
+      const fd = fs.openSync(file, 'r');
+      try {
+        const b = Buffer.alloc(4096);
+        const n = fs.readSync(fd, b, 0, 4096, 0);
+        if (n >= 24 && b.readUInt32BE(0) === 0x89504e47) return b.readUInt32BE(16);
+        if (n >= 6 && b.readUInt16LE(0) === 0 && b.readUInt16LE(2) === 1) {
+          let best = 0;
+          const cnt = b.readUInt16LE(4);
+          for (let i = 0; i < cnt && 6 + i * 16 + 16 <= n; i++) best = Math.max(best, b[6 + i * 16] || 256);
+          return best;
+        }
+      } finally { fs.closeSync(fd); }
+    } catch { }
+    return 0;
+  }
+  // 太小的图标（有的软件给系统通知只注册了 16×16，比如 Logitech G HUB）放到 36px 会糊
+  const iconTooSmall = (file) => { const sd = iconSide(file); return sd > 0 && sd < 64; };
+
   async function resolveApps(items) {
     // items: [{ aumid, scheme }]
     const need = items.filter((it) => {
       const c = apps[it.aumid];
-      return !c || Date.now() - (c.at || 0) > 7 * 24 * 3600 * 1000 || (c.iconPath && !fileOk(c.iconPath));
+      return !c || Date.now() - (c.at || 0) > 7 * 24 * 3600 * 1000 || (c.iconPath && !fileOk(c.iconPath)) || (c.iconPath && !c.iconV && iconTooSmall(c.iconPath));
     }).filter((it) => !resolving.has(it.aumid));
     if (!need.length) return Promise.all(items.map((it) => resolving.get(it.aumid)).filter(Boolean));
     const job = (async () => {
@@ -272,7 +293,9 @@ function create(opts) {
         const name = regName || r.startName || (inst && inst.name) || r.protoDesc || ''; // 查不到就留空，用通知里的标题头或猜的名字
         let iconPath = '';
         const regIcon = String(r.regIcon || '');
-        if (/\.(png|ico|jpe?g|bmp)$/i.test(regIcon) && fileOk(regIcon)) iconPath = regIcon;
+        // 注册的图标够大才直接用；太小的先从程序本身取大图标（256），取不到再退回小的
+        const regOk = /\.(png|ico|jpe?g|bmp)$/i.test(regIcon) && fileOk(regIcon);
+        if (regOk && !iconTooSmall(regIcon)) iconPath = regIcon;
         const tryIcon = async (target) => {
           if (iconPath || !target || !win32 || !win32.extractIcon) return;
           try { const ico = await win32.extractIcon(target); if (ico && fileOk(ico.iconPath)) iconPath = ico.iconPath; } catch { }
@@ -281,7 +304,8 @@ function create(opts) {
         await tryIcon(exe);
         if (r.startName && !aumid.includes('\\')) await tryIcon(`shell:AppsFolder\\${aumid}`);
         if (inst) await tryIcon(inst.path || inst.target);
-        apps[aumid] = { name: name || '', iconPath, exe, appsFolder: Boolean(r.startName) || aumid.includes('!'), instPath: (inst && inst.path) || '', at: Date.now() };
+        if (!iconPath && regOk) iconPath = regIcon;
+        apps[aumid] = { name: name || '', iconPath, exe, appsFolder: Boolean(r.startName) || aumid.includes('!'), instPath: (inst && inst.path) || '', at: Date.now(), iconV: 2 };
       }
       writeJson(APPS_CACHE, apps);
       log('win-notif-apps', { resolved: need.map((it) => it.aumid) });
@@ -529,7 +553,7 @@ function create(opts) {
     ipcMain.handle('win-notif-activate', (_e, id) => activate(String(id || '')));
   }
 
-  return { start, stop, shutdown, syncNativeBanners, refresh: () => schedule(0), _test: { parseToast, readDb } };
+  return { start, stop, shutdown, syncNativeBanners, refresh: () => schedule(0), _test: { parseToast, readDb, resolveApps, apps: () => apps } };
 }
 
 module.exports = { create, parseToast };

@@ -178,6 +178,19 @@ function setSel(i) {
   if (tiles[selIdx]) tiles[selIdx].el.classList.add('sel');
 }
 
+// 预热：页面一加载就悄悄排一行和窗口标签同字体的中英文（看不见），中文字体在开机时就加载好。
+// 以前第一次打开时才去找中文字体，动画头上卡 80 毫秒左右（之后就不卡）
+(() => {
+  const warm = document.createElement('div');
+  warm.className = 'mc-label';
+  warm.textContent = '微信 设置 文件 资源管理器 Google Chrome 记事本 终端 0123456789';
+  warm.style.cssText = 'position:fixed;left:-9999px;top:-9999px;opacity:0;pointer-events:none';
+  document.body.appendChild(warm);
+  void warm.offsetWidth;
+  if (document.fonts && document.fonts.load) document.fonts.load('600 12px "Microsoft YaHei UI"', '微信设置').catch(() => { });
+  setTimeout(() => warm.remove(), 3000);
+})();
+
 // ---------- 打开 ----------
 function open(p) {
   clearAnimTimer();
@@ -210,6 +223,8 @@ function open(p) {
     el.style.zIndex = String(1000 - i);
     el.style.transition = 'none';
     el.style.transform = transformTo(slot, it.real);
+    // 提前告诉浏览器要动：图层和截图贴图在等解码的那几帧里就建好，第一次打开动画头上不再卡一下
+    el.style.willChange = 'transform';
     el.dataset.idx = String(i);
     stage.appendChild(el);
     return { hwnd: String(it.data.hwnd), el, img: t.img, frame: t.frame, real: it.real, slot, data: it.data };
@@ -218,7 +233,9 @@ function open(p) {
   if (shell.missionControlReady) shell.missionControlReady(seq);
 
   const mySeq = seq;
-  requestAnimationFrame(() => requestAnimationFrame(() => {
+  // 先在后台把窗口截图解码好再飞（最多等 150 毫秒）：以前一开始就在第一帧里同步解码好几张大图，动画头上卡一下（实测 92ms）
+  const decodes = tiles.map((t) => (t.img && t.img.decode ? t.img.decode().catch(() => { }) : null)).filter(Boolean);
+  Promise.race([Promise.all(decodes), new Promise((r) => setTimeout(r, 150))]).then(() => requestAnimationFrame(() => requestAnimationFrame(() => {
     if (seq !== mySeq || state !== 'opening') return;
     document.body.classList.add('mc-open');
     for (const t of tiles) {
@@ -234,7 +251,7 @@ function open(p) {
       const hov = stage.querySelector('.mc-win:hover');
       if (hov) setSel(Number(hov.dataset.idx));
     }, dur() + 20);
-  }));
+  })));
 }
 
 // 截不到画面的窗口：卡片停稳以后，让主进程在卡片位置盖系统实时缩略图（关的时候先收掉）

@@ -263,7 +263,45 @@ function create({ app, safeStorage, net }) {
   async function fetchCal(src, pass, cal, from, to) {
     const body = `<?xml version="1.0" encoding="utf-8"?><c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><c:calendar-data/></d:prop><c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VEVENT"><c:time-range start="${icsUtc(from)}" end="${icsUtc(to)}"/></c:comp-filter></c:comp-filter></c:filter></c:calendar-query>`;
     const r = await req('REPORT', cal.href, { user: src.user, pass, body, depth: 1 });
-    return tagAll(r.text, 'calendar-data').map(xmlUnesc).join('\n');
+    const have = [];
+    const missing = [];
+    for (const resp of tagAll(r.text, 'response')) {
+      const data = tag1(resp, 'calendar-data');
+      const href = xmlUnesc((tag1(resp, 'href') || '').trim());
+      if (data && /BEGIN:VCALENDAR/i.test(xmlUnesc(data))) have.push(xmlUnesc(data));
+      else if (href && !/\/$/.test(href)) missing.push(new URL(href, cal.href).toString());
+    }
+    // 飞书这类服务器：查询只回日程地址，正文要再取（calendar-multiget 一次取一批；不支持就一个个下载）
+    if (missing.length) have.push(...(await fetchMissing(src, pass, cal, missing.slice(0, 800))));
+    return have.join('\n');
+  }
+  async function fetchMissing(src, pass, cal, hrefs) {
+    const out = [];
+    let multigetOk = true;
+    for (let i = 0; i < hrefs.length && multigetOk; i += 50) {
+      const part = hrefs.slice(i, i + 50);
+      const body = `<?xml version="1.0" encoding="utf-8"?><c:calendar-multiget xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><d:getetag/><c:calendar-data/></d:prop>${part.map((h) => `<d:href>${new URL(h).pathname.replace(/&/g, '&amp;').replace(/</g, '&lt;')}</d:href>`).join('')}</c:calendar-multiget>`;
+      let got = 0;
+      try {
+        const r = await req('REPORT', cal.href, { user: src.user, pass, body, depth: 1 });
+        for (const d of tagAll(r.text, 'calendar-data')) { const t = xmlUnesc(d); if (/BEGIN:VCALENDAR/i.test(t)) { out.push(t); got++; } }
+      } catch { }
+      if (!got) multigetOk = false; // 这一批一个都没拿到：服务器不支持，改成逐个下载
+    }
+    if (multigetOk) return out;
+    // 逐个 GET（同时 6 个）
+    const rest = hrefs.slice();
+    const worker = async () => {
+      while (rest.length) {
+        const h = rest.shift();
+        try {
+          const r = await req('GET', h, { user: src.user, pass, accept: 'text/calendar, */*' });
+          if (/BEGIN:VCALENDAR/i.test(r.text)) out.push(r.text);
+        } catch { }
+      }
+    };
+    await Promise.all(Array.from({ length: 6 }, worker));
+    return out;
   }
   function windowRange() {
     const n = new Date();

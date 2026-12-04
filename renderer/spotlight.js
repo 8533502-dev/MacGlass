@@ -276,6 +276,15 @@ function iconFor(item) {
     box.innerHTML = GLYPH[item.action.glyph] || GLYPH.actions;
   } else if (item.kind === 'file') {
     box.innerHTML = fileIconHtml(item.file);
+    // 图片、视频、PDF：先画图标，缩略图到了再换上（macOS 聚焦搜索也是显示内容缩略图）
+    if (!item.file.isDir && window.macShell.fileThumb && item.file.path) {
+      const want = item.file.path;
+      box.dataset.thumbFor = want;
+      window.macShell.fileThumb(want, 96).then((t) => {
+        if (!t || box.dataset.thumbFor !== want) return;
+        box.innerHTML = `<img class="file-thumb" src="${t}" alt="" draggable="false" />`;
+      }).catch(() => { });
+    }
   } else if (item.kind === 'clip') {
     box.classList.add('tile');
     box.innerHTML = item.isUrl ? GLYPH.link : GLYPH.text;

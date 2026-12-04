@@ -76,6 +76,7 @@ namespace MacGlassBridge
             [DllImport("user32.dll")] static extern IntPtr SetTimer(IntPtr hWnd, IntPtr id, uint ms, IntPtr fn);
             [DllImport("user32.dll")] static extern bool KillTimer(IntPtr hWnd, IntPtr id);
             [DllImport("user32.dll")] static extern bool IsWindow(IntPtr hWnd);
+            [DllImport("user32.dll", EntryPoint = "SetCursorPos")] static extern bool TraySetCursorPos(int x, int y);
             [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
             [DllImport("user32.dll")] static extern bool AllowSetForegroundWindow(uint pid);
             [DllImport("user32.dll")] static extern bool ChangeWindowMessageFilterEx(IntPtr hWnd, uint msg, uint action, IntPtr info);
@@ -96,7 +97,7 @@ namespace MacGlassBridge
             const uint WS_EX_TOPMOST = 0x8, WS_EX_TRANSPARENT = 0x20, WS_EX_TOOLWINDOW = 0x80, WS_EX_LAYERED = 0x80000, WS_EX_NOACTIVATE = 0x08000000;
             static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
             static readonly IntPtr HWND_BROADCAST = new IntPtr(0xffff);
-            const int TIMER_TOPMOST = 1, TIMER_FLUSH = 2, TIMER_HOUSEKEEP = 3, TIMER_REBROADCAST = 4, TIMER_SESSION = 5, TIMER_PARKED = 6;
+            const int TIMER_TOPMOST = 1, TIMER_FLUSH = 2, TIMER_HOUSEKEEP = 3, TIMER_REBROADCAST = 4, TIMER_SESSION = 5, TIMER_PARKED = 6, TIMER_NATIVEWATCH = 7;
 
             class TIcon
             {
@@ -169,7 +170,7 @@ namespace MacGlassBridge
                 }
                 catch (Exception ex) { msgShellHook = 0; Emit("{\"event\":\"shellhook\",\"ok\":false,\"ex\":\"" + ex.GetType().Name + "\"}"); }
                 MakeTopmost();
-                SetTimer(hwnd, new IntPtr(TIMER_TOPMOST), 2000, IntPtr.Zero);
+                SetTimer(hwnd, new IntPtr(TIMER_TOPMOST), 500, IntPtr.Zero);
                 SetTimer(hwnd, new IntPtr(TIMER_HOUSEKEEP), 3000, IntPtr.Zero);
 
                 StartWatchers(parentPid);
@@ -368,6 +369,11 @@ namespace MacGlassBridge
                     SessionTick();
                     return;
                 }
+                if (id == TIMER_NATIVEWATCH)
+                {
+                    NativeWatchTick();
+                    return;
+                }
                 if (id == TIMER_PARKED)
                 {
                     ParkedTick();
@@ -381,7 +387,13 @@ namespace MacGlassBridge
                 }
                 else if (id == TIMER_TOPMOST)
                 {
-                    if (FindWindowW("Shell_TrayWnd", null) != hwnd) MakeTopmost();
+                    // 资源管理器的任务栏跑到了我们上面：这段时间里新加的托盘图标会登记到它那里（菜单栏上看不见）。
+                    // 抢回最上层；被抢过就让所有程序重新登记一次图标（最多 20 秒一次，已有的图标重复登记不会多出来）
+                    if (FindWindowW("Shell_TrayWnd", null) != hwnd)
+                    {
+                        MakeTopmost();
+                        if ((DateTime.UtcNow - lastBroadcast).TotalSeconds > 20) SetTimer(hwnd, new IntPtr(TIMER_REBROADCAST), 800, IntPtr.Zero);
+                    }
                 }
                 else if (id == TIMER_REBROADCAST)
                 {
@@ -396,6 +408,14 @@ namespace MacGlassBridge
                     foreach (var kv in icons) if (!IsWindow(new IntPtr((int)kv.Value.HWnd))) dead.Add(kv.Key);
                     foreach (var k in dead) icons.Remove(k);
                     if (dead.Count > 0) ScheduleFlush();
+                    try
+                    {
+                        var withIcon = new HashSet<uint>();
+                        foreach (var kv in icons) withIcon.Add(kv.Value.Pid);
+                        NewProcNudge.Tick(withIcon, msgTaskbarCreated);
+                    }
+                    catch { }
+                    try { ChildKeeper.Check(); } catch { }
                     // 资源管理器重启后任务栏窗口换了：重新抢最上层并广播
                     IntPtr ex = FindExplorerTray(hwnd);
                     if (ex != IntPtr.Zero && ex != lastExplorerTray)
@@ -648,6 +668,20 @@ namespace MacGlassBridge
                     TIcon ic;
                     if (icons.TryGetValue(id, out ic)) Click(ic, button, x, y, ax);
                 }
+                else if (c == "prune")
+                {
+                    // 应用刚被退出：马上去掉它留下的图标（不等 3 秒一次的例行检查），和 macOS 一样退出即消失
+                    var dead = new List<string>();
+                    foreach (var kv in icons)
+                        if (!IsWindow(new IntPtr((int)kv.Value.HWnd)) || (kv.Value.Pid != 0 && !PidAlive(kv.Value.Pid))) dead.Add(kv.Key);
+                    foreach (var k in dead) icons.Remove(k);
+                    if (dead.Count > 0) ScheduleFlush();
+                }
+                else if (c == "native-next")
+                {
+                    // 下一次右键显示应用自己的菜单（MacGlass 菜单里点了「完整菜单…」）
+                    forceNativeAt = DateTime.UtcNow;
+                }
                 else if (c == "menu-cancel")
                 {
                     CancelSession();
@@ -692,6 +726,7 @@ namespace MacGlassBridge
 
             // 和资源管理器点托盘图标时发的消息一样（参照 ManagedShell NotifyIcon）
             static bool menuSkinEnabled = false;
+            static DateTime forceNativeAt = DateTime.MinValue;
 
             // 切换菜单时旧应用的菜单还没真正关掉：先等它关掉（最多 150ms）再点新图标。
             // 旧菜单还在收的时候就去点，新应用（QQ 音乐）的白色原菜单会在原位露一帧（8 次里 6 次），直接点从来不会
@@ -733,6 +768,23 @@ namespace MacGlassBridge
                 if (!IsWindow(target) || ic.Callback == 0)
                 {
                     Emit(Json.Serialize(new Dictionary<string, object> { { "event", "menu-none" }, { "id", ic.Id }, { "button", button } }));
+                    return;
+                }
+                if (menuSkinEnabled && AdoptOpenNativeMenu(ic, button, anchorLeft, y)) return;
+                if (menuSkinEnabled && UnifiedWithoutForwarding(ic, button)) return;
+                // 「完整菜单…」：像没有 MacGlass 时一样原样转发右键，什么都不接管（不挂钩子、不盖遮罩、不读、不抢焦点）。
+                // 抖音第一次拼菜单要 1 秒多，接管流程里任何一点打扰都会让它半途放弃、把内容丢在屏幕左上角；
+                // 原样转发时它能拼好。菜单出来以后再挪到图标下面（应用以为任务栏在底下，会把菜单摆到屏幕上边外面）
+                if (menuSkinEnabled && button == "right" && (DateTime.UtcNow - forceNativeAt).TotalMilliseconds < 3000)
+                {
+                    forceNativeAt = DateTime.MinValue;
+                    ChildKeeper.Check(); // 以前被甩出去的菜单内容先装回去，应用才会拼出完整的菜单
+                    StartNativeWatch(ic, anchorLeft, y);
+                    GrantForeground(ic, target);
+                    x = anchorLeft;
+                    Send(ic, WM_RBUTTONDOWN, x, y);
+                    Send(ic, WM_RBUTTONUP, x, y);
+                    if (ic.Version >= 3) Send(ic, WM_CONTEXTMENU, x, y);
                     return;
                 }
                 // 菜单换皮只在新版菜单栏发过 menu-skin 之后才开（旧界面不会画我们的菜单，开了反而看不见原生菜单）

@@ -28,9 +28,15 @@ namespace MacGlassBridge
             {
                 if (!IsWindow(h)) return "gone";
                 if (!IsZoomed(h)) return "not-max";
-                R r; if (!GetWindowRect(h, out r)) return "rect";
-                int fromY = r.T, toY = r.T + dy;
                 if (dy == 0) return "same";
+                // 按这个窗口自己的坐标模式来挪（不然跨在缩放不同的两块屏上的老程序会往旁边跳），平移量也换成它的单位
+                double ppu = DpiCtx.PhysPerUnit(h); // 先在我们自己的（真实 DPI）模式下算比例：切到老程序的模式后系统给的 DPI 也是假的
+                IntPtr oldCtx = DpiCtx.Enter(h);
+                try
+                {
+                R r; if (!GetWindowRect(h, out r)) return "rect";
+                dy = (int)Math.Round(dy / ppu);
+                int fromY = r.T, toY = r.T + dy;
                 timeBeginPeriod(1);
                 try
                 {
@@ -47,6 +53,8 @@ namespace MacGlassBridge
                 }
                 finally { timeEndPeriod(1); }
                 return "ok";
+                }
+                finally { DpiCtx.Leave(oldCtx); }
             }
         }
 
@@ -79,7 +87,7 @@ namespace MacGlassBridge
 
             const uint SWP_NOSIZE = 0x1, SWP_NOZORDER = 0x4, SWP_NOACTIVATE = 0x10, SWP_ASYNC = 0x4000, SWP_NOOWNERZORDER = 0x200;
 
-            class Item { public IntPtr H; public int X, Y, ToX, ToY; }
+            class Item { public IntPtr H; public int X, Y, ToX, ToY; public int UX, UY, UToX, UToY; }
 
             static string StateFile() { return Path.Combine(Path.GetTempPath(), "macglass-reveal.txt"); }
 
@@ -243,30 +251,89 @@ namespace MacGlassBridge
             }
 
             // 去：缓入缓出；回：先快后慢（macOS 窗口滑回来时是减速停下的）。约 300ms，每 ~8ms 一帧
+            [DllImport("dwmapi.dll")] static extern int DwmFlush();
+            [DllImport("user32.dll")] static extern IntPtr BeginDeferWindowPos(int n);
+            [DllImport("user32.dll")] static extern IntPtr DeferWindowPos(IntPtr hdwp, IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint f);
+            [DllImport("user32.dll")] static extern bool EndDeferWindowPos(IntPtr hdwp);
+            [DllImport("user32.dll")] static extern bool IsHungAppWindow(IntPtr h);
+            [DllImport("user32.dll")] static extern IntPtr GetWindowDpiAwarenessContext(IntPtr h);
+            [DllImport("user32.dll")] static extern int GetAwarenessFromDpiAwarenessContext(IntPtr c);
+
+            public static string LastStats = "";
+
+            // 逐帧挪窗口：
+            // · 每一帧等系统合成完一帧（DwmFlush）再挪下一步，和屏幕刷新对齐（以前睡 8ms，和 60/144/240Hz 都对不上，步子忽大忽小）
+            // · 同一种 DPI 模式的窗口一帧里一次性一起挪（DeferWindowPos），不是一个一个投递给各自的线程（各程序处理快慢不一，窗口到位参差不齐）
+            // · 每个窗口按它自己的 DPI 坐标模式挪（老程序跨在缩放不同的屏上不会往旁边跳）
+            // · 卡住（未响应）的窗口不参与动画，最后直接放到位，不拖累别的窗口
             static void Animate(List<Item> items, bool goingOut)
             {
                 const int durMs = 300;
+                // 换成每个窗口自己的坐标单位，按 DPI 模式分组
+                var groups = new Dictionary<int, List<Item>>();
+                var hung = new List<Item>();
+                foreach (var it in items)
+                {
+                    if (IsHungAppWindow(it.H)) { hung.Add(it); continue; }
+                    double ppu = DpiCtx.PhysPerUnit(it.H);
+                    int aw = 2;
+                    try { aw = GetAwarenessFromDpiAwarenessContext(GetWindowDpiAwarenessContext(it.H)); } catch { }
+                    IntPtr old = DpiCtx.Enter(it.H);
+                    try
+                    {
+                        R r;
+                        if (GetWindowRect(it.H, out r))
+                        {
+                            int dx = (int)Math.Round((it.ToX - it.X) / ppu), dy = (int)Math.Round((it.ToY - it.Y) / ppu);
+                            it.UX = r.L; it.UY = r.T; it.UToX = r.L + dx; it.UToY = r.T + dy;
+                        }
+                        else { it.UX = it.X; it.UY = it.Y; it.UToX = it.ToX; it.UToY = it.ToY; }
+                    }
+                    finally { DpiCtx.Leave(old); }
+                    List<Item> g;
+                    if (!groups.TryGetValue(aw, out g)) { g = new List<Item>(); groups[aw] = g; }
+                    g.Add(it);
+                }
+                int frames = 0; double maxGap = 0, last = 0;
                 timeBeginPeriod(1);
                 try
                 {
                     var sw = Stopwatch.StartNew();
                     while (true)
                     {
-                        double t = Math.Min(1.0, sw.Elapsed.TotalMilliseconds / durMs);
+                        double now = sw.Elapsed.TotalMilliseconds;
+                        if (frames > 0 && now - last > maxGap) maxGap = now - last;
+                        last = now;
+                        frames++;
+                        double t = Math.Min(1.0, now / durMs);
                         double e = goingOut
                             ? (t < 0.5 ? 4 * t * t * t : 1 - Math.Pow(-2 * t + 2, 3) / 2)
                             : 1 - Math.Pow(1 - t, 3);
-                        foreach (var it in items)
+                        foreach (var kv in groups)
                         {
-                            int x = (int)Math.Round(it.X + (it.ToX - it.X) * e);
-                            int y = (int)Math.Round(it.Y + (it.ToY - it.Y) * e);
-                            SetWindowPos(it.H, IntPtr.Zero, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNC | SWP_NOOWNERZORDER);
+                            IntPtr old = DpiCtx.Enter(kv.Value[0].H);
+                            try
+                            {
+                                IntPtr hdwp = BeginDeferWindowPos(kv.Value.Count);
+                                foreach (var it in kv.Value)
+                                {
+                                    int x = (int)Math.Round(it.UX + (it.UToX - it.UX) * e);
+                                    int y = (int)Math.Round(it.UY + (it.UToY - it.UY) * e);
+                                    if (hdwp != IntPtr.Zero) hdwp = DeferWindowPos(hdwp, it.H, IntPtr.Zero, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+                                    if (hdwp == IntPtr.Zero) SetWindowPos(it.H, IntPtr.Zero, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNC | SWP_NOOWNERZORDER);
+                                }
+                                if (hdwp != IntPtr.Zero) EndDeferWindowPos(hdwp);
+                            }
+                            finally { DpiCtx.Leave(old); }
                         }
                         if (t >= 1.0) break;
-                        Thread.Sleep(8);
+                        if (DwmFlush() != 0) Thread.Sleep(7); // 合成没开（极少见）：退回定时
                     }
                 }
                 finally { timeEndPeriod(1); }
+                // 卡住的窗口：直接放到位（异步，不等它）
+                foreach (var it in hung) SetWindowPos(it.H, IntPtr.Zero, it.ToX, it.ToY, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNC | SWP_NOOWNERZORDER);
+                LastStats = ",\"frames\":" + frames + ",\"maxGapMs\":" + Math.Round(maxGap, 1) + ",\"windows\":" + items.Count + ",\"hung\":" + hung.Count;
             }
         }
     }

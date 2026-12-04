@@ -144,4 +144,30 @@ async function exportTo(ctx, filePath, opts = {}) {
 
 function enabled() { return Boolean(UPLOAD); }
 
-module.exports = { log, count, send, exportTo, start, machineId, setLiveFile, enabled };
+// ── 用户反馈（设置 / 苹果菜单「反馈问题…」）：和诊断信息走同一个上传通道，放在 <机器>/feedback-<时间>/ 下 ──
+// 一个文件边读边传（视频也不整个读进内存），onProgress(已传字节)
+// range：{ start, end }（含 end）只传这一段——服务器一次最多收 8 MB 左右，大文件分段传
+function putFile(name, filePath, onProgress, range) {
+  if (!UPLOAD) return Promise.resolve(0);
+  return new Promise((resolve) => {
+    let size = 0;
+    try { size = fs.statSync(filePath).size; } catch { resolve(0); return; }
+    if (range) size = range.end - range.start + 1;
+    const req = http.request({
+      host: UPLOAD.host, port: 80, method: 'PUT', path: encodeURI(UPLOAD.base + machineId() + '/' + name),
+      headers: { 'Content-Type': 'application/octet-stream', 'Content-Length': size, Authorization: 'Basic ' + Buffer.from(UPLOAD.user + ':' + UPLOAD.pass).toString('base64') },
+      timeout: 120000,
+    }, (res) => { res.resume(); resolve(res.statusCode); });
+    req.on('error', () => resolve(0));
+    req.on('timeout', () => { req.destroy(); resolve(0); });
+    const rs = range ? fs.createReadStream(filePath, { start: range.start, end: range.end }) : fs.createReadStream(filePath);
+    let sent = 0;
+    rs.on('data', (chunk) => { sent += chunk.length; if (onProgress) onProgress(sent); });
+    rs.on('error', () => { req.destroy(); resolve(0); });
+    rs.pipe(req);
+  });
+}
+function putText(name, text) { return put(name, text); }
+const report = (ctx, opts) => buildReport(ctx, opts);
+
+module.exports = { log, count, send, exportTo, start, machineId, setLiveFile, enabled, putFile, putText, report };

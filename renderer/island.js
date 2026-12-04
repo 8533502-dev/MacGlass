@@ -91,9 +91,45 @@ function islFmt(sec) {
   const s = String(sec % 60).padStart(2, '0');
   return m >= 60 ? `${Math.floor(m / 60)}:${String(m % 60).padStart(2, '0')}:${s}` : `${m}:${s}`;
 }
+// 音乐（网易云、QQ 音乐、Spotify…）才有封面卡片、歌词、展开的播放页；抖音、B 站、浏览器视频这类不算（主进程给 np.kind）
 function islHasMusic() {
   const np = lastNowPlaying;
-  return Boolean(np && np.hasSession && np.title);
+  return Boolean(np && np.hasSession && np.title && np.kind !== 'video');
+}
+// 视频来源：在前台（正在看）时灵动岛什么都不显示；切到后台还在出声时只显示应用图标 + 一条细声波，点一下回到它（和 iPhone 一样）
+function islMediaSrcWin() {
+  const np = lastNowPlaying || {};
+  const base = String(np.srcBase || '');
+  if (!base) return null;
+  const norm = (x) => String(x || '').replace(/^.*[\\/]/, '').replace(/\.exe$/i, '').toLowerCase();
+  const wins = typeof openWindows !== 'undefined' ? openWindows : [];
+  return wins.find((w) => norm(w.processName) === base || norm(w.exePath) === base) || null;
+}
+function islSrcFront() {
+  const np = lastNowPlaying || {};
+  const base = String(np.srcBase || '');
+  if (!base) return false;
+  const norm = (x) => String(x || '').replace(/^.*[\\/]/, '').replace(/\.exe$/i, '').toLowerCase();
+  const wins = typeof openWindows !== 'undefined' ? openWindows : [];
+  const fw = wins.find((w) => w.isForeground);
+  const fgPath = typeof lastSysInfo !== 'undefined' && lastSysInfo ? lastSysInfo.foregroundPath : '';
+  return norm(fgPath) === base || Boolean(fw && (norm(fw.processName) === base || norm(fw.exePath) === base));
+}
+function islVideoBg() {
+  const np = lastNowPlaying || {};
+  return Boolean(np.hasSession && np.kind === 'video' && np.isPlaying && !islSrcFront());
+}
+function islFocusMediaSrc() {
+  const w = islMediaSrcWin();
+  if (w && w.hwnd) { window.macShell.focusWindow(w.hwnd); return; }
+  const np = lastNowPlaying || {};
+  const t = (typeof trayApps !== 'undefined' ? trayApps : []).find((a) => String(a.name || '').replace(/\.exe$/i, '').toLowerCase() === np.srcBase);
+  if (t) window.macShell.wakeApp(t.pid, t.name, t.exePath, t.hwnd);
+}
+function islMediaIconHtml(size) {
+  const w = islMediaSrcWin();
+  const src = w ? (w.iconDataUrl || (w.iconPath ? window.macShell.fileUrl(w.iconPath) : '')) : '';
+  return src ? `<img class="ic-appicon" src="${src}" style="width:${size}px;height:${size}px" alt="" />` : `<span class="ic-glyph">${icon('play', size - 3, 2.1)}</span>`;
 }
 function islNpPos() {
   const np = lastNowPlaying || {};
@@ -120,6 +156,7 @@ function islComputeActs() {
   const music = islHasMusic();
   const playing = music && lastNowPlaying.isPlaying;
   if (playing) acts.push({ kind: 'music', view: 'music' });
+  else if (islVideoBg()) acts.push({ kind: 'media', view: 'home' });
   if (islPomoActive()) acts.push({ kind: 'timer', view: 'timer' });
   // 微信 / QQ 等有新消息（island-hub.js 判断）：排在暂停的音乐前面
   const unread = window.Hub && Hub.unread ? Hub.unread() : [];
@@ -147,7 +184,7 @@ function islTarget(mode) {
       const r = { music: 38, timer: 34, home: 40 }[ISL.view] || 36;
       return { w, h: ISL.viewH[ISL.view] || 180, r };
     }
-    case 'alert': return { w: 380, h: 64, r: 24 };
+    case 'alert': return ISL.alert && ISL.alert.multi ? { w: 400, h: 84, r: 28 } : { w: 380, h: 64, r: 24 }; // multi：正文两行（每日简报这类）
     case 'hud': return { w: 320, h: bar + 8, r: 16 };
     case 'drag': return { w: 400, h: 108, r: 30 };
     case 'compact': g = { w: 268 + dot, h: bar, r: 11 }; break;
@@ -209,7 +246,7 @@ function islRender(reason) {
   $isl('isl-dot').classList.toggle('cam', ISL.privacy.cam);
   // 全屏时菜单栏收着：提示 / 展开时灵动岛自己垂下来
   islandAnchor.classList.toggle('peek', mode === 'alert' || mode === 'hud' || mode === 'expanded' || mode === 'drag');
-  islandAnchor.classList.toggle('np-playing', Boolean(islHasMusic() && lastNowPlaying.isPlaying));
+  islandAnchor.classList.toggle('np-playing', Boolean((islHasMusic() || islVideoBg()) && lastNowPlaying.isPlaying));
 
   islRenderCompact();
   islRenderMinimal(mode === 'compact' ? ISL.acts[1] : null);
@@ -244,10 +281,17 @@ function islArtHtml(cls, size) {
   return `<span class="${cls} ph">${icon('music', size, 2)}</span>`;
 }
 const WAVE_HTML = '<span class="isl-wave"><i></i><i></i><i></i><i></i><i></i></span>';
+// 有未读消息的应用（同一个应用多开只算一个），最新的在前
+function islMsgApps() {
+  const list = window.Hub && Hub.unread ? Hub.unread() : [];
+  const out = [];
+  for (const u of [...list].reverse()) if (!out.some((x) => x.app.key === u.app.key)) out.push(u);
+  return out;
+}
 function islRenderCompact() {
   const a = ISL.acts[0];
   const np = lastNowPlaying || {};
-  const key = a ? `${a.kind}|${a.kind === 'music' ? np.thumbnailPath : ''}|${a.kind === 'shelf' ? islShelfCount() : ''}|${a.kind === 'msg' ? `${a.n}:${a.first.key}` : ''}` : '';
+  const key = a ? `${a.kind}|${a.kind === 'music' ? np.thumbnailPath : ''}|${a.kind === 'media' ? np.srcBase : ''}|${a.kind === 'shelf' ? islShelfCount() : ''}|${a.kind === 'msg' ? `${a.n}:${a.first.key}:${islMsgApps().map((u) => u.key).join(',')}` : ''}` : '';
   if (key !== ISL.compactKey) {
     ISL.compactKey = key;
     const lead = $isl('ic-lead');
@@ -256,12 +300,17 @@ function islRenderCompact() {
     else if (a.kind === 'music') {
       lead.innerHTML = islArtHtml('ic-art', 11);
       trail.innerHTML = WAVE_HTML;
+    } else if (a.kind === 'media') {
+      lead.innerHTML = islMediaIconHtml(18);
+      trail.innerHTML = WAVE_HTML.replace('isl-wave', 'isl-wave thin');
     } else if (a.kind === 'timer') {
       lead.innerHTML = `<span class="ic-glyph orange">${icon('timer', 15, 2.1)}</span>`;
       trail.innerHTML = '<span class="ic-time" id="ic-time"></span>';
     } else if (a.kind === 'msg') {
-      lead.innerHTML = `<span class="ic-glyph ic-msg">${Hub.msgIcon(a.first, 16)}</span>`;
-      trail.innerHTML = `<span class="ic-msgtxt">${escapeHtml(Hub.msgLabel(a.first))}<i>${a.n > 1 ? a.n : ''}</i></span>`;
+      // 有未读的应用各一个小图标（微信、QQ、飞书…，最新的在最前，最多 3 个）；右边是最新那个的名字
+      const apps = islMsgApps();
+      lead.innerHTML = `<span class="ic-msgstack">${apps.slice(0, 3).map((u, i) => `<span class="ic-msgic" style="z-index:${3 - i}">${Hub.msgIcon(u, 16)}</span>`).join('')}</span>`;
+      trail.innerHTML = `<span class="ic-msgtxt">${escapeHtml(Hub.msgLabel(a.first))}<i>${apps.length > 1 ? apps.length : ''}</i></span>`;
     } else {
       lead.innerHTML = `<span class="ic-glyph">${icon('tray', 15, 1.9)}</span>`;
       trail.innerHTML = `<span class="ic-badge">${islShelfCount()}</span>`;
@@ -287,6 +336,7 @@ function islRenderMinimal(a) {
     ISL.minimalKey = key;
     if (!a) el.innerHTML = '';
     else if (a.kind === 'music') el.innerHTML = np.thumbnailPath ? islArtHtml('', 11) : `<span style="color:rgb(var(--art-rgb))">${icon('music', 12, 2.1)}</span>`;
+    else if (a.kind === 'media') el.innerHTML = islMediaIconHtml(14);
     else if (a.kind === 'timer') el.innerHTML = `<svg class="ring" viewBox="0 0 20 20"><circle cx="10" cy="10" r="8.4" fill="none" stroke="rgba(255,159,10,0.28)" stroke-width="2.2"/><circle id="min-ring" cx="10" cy="10" r="8.4" fill="none" stroke="#ff9f0a" stroke-width="2.2" stroke-linecap="round" stroke-dasharray="52.8" stroke-dashoffset="0"/></svg><span style="color:#ff9f0a;display:grid">${icon('timer', 10, 2.4)}</span>`;
     else if (a.kind === 'msg') el.innerHTML = `<span class="min-msg">${Hub.msgIcon(a.first, 14)}<i></i></span>`;
     else el.innerHTML = `<span class="min-badge">${islShelfCount()}</span>`;
@@ -514,11 +564,19 @@ function islShowAlert(a) {
     if (ISL.queue.length > 6) ISL.queue.shift();
     return;
   }
+  // 要两行的提示：正文一行放得下就还是普通高度，不留一大块空
+  if (a.multi && a.body && islTextW(a.body, '400 11.5px') <= 400 - 13 - 18 - 40 - 11 - 4) a.multi = false;
   ISL.alert = a;
   a.shownAt = Date.now();
   islFillAlert(a);
   islRender();
-  islArmAlert(ISL.queue.length > 1 ? 2400 : 3600);
+  islArmAlert(a.ms || (a.multi ? 7000 : ISL.queue.length > 1 ? 2400 : 3600));
+}
+let islMeasureCtx = null;
+function islTextW(text, font) {
+  if (!islMeasureCtx) islMeasureCtx = document.createElement('canvas').getContext('2d');
+  islMeasureCtx.font = `${font} ${getComputedStyle(document.body).fontFamily}`;
+  return islMeasureCtx.measureText(String(text)).width;
 }
 function islArmAlert(ms) {
   clearTimeout(ISL.alertTimer);
@@ -552,11 +610,12 @@ function islFillAlert(a) {
   }
   $isl('ia-title').textContent = String(a.title || '新提醒').replace(/[\u{1F300}-\u{1FAFF}☀-➿]/gu, '').trim();
   $isl('ia-sub').textContent = a.body || '';
+  island.classList.toggle('alert-multi', Boolean(a.multi));
   $isl('ia-sub').hidden = !a.body;
   const src = a.kind === 'download' ? '点按显示' : a.kind === 'clipboard' ? '' : (a.source && !/^(inbox|system)$/i.test(a.source) ? a.source : '');
   const acc = $isl('ia-acc');
   if (a.kind === 'track') acc.innerHTML = WAVE_HTML; // 和 Mac 一样：右边一串跟着节奏跳的音浪
-  else acc.textContent = a.acc != null ? a.acc : src;
+  else acc.textContent = a.acc != null ? a.acc : a.multi || src === String(a.title || '').trim() ? '' : src; // 两行的提示（简报）正文要整宽，右边不放来源；来源和标题一样就不重复
   acc.style.color = a.accColor || '';
 }
 function islFillHud(a) {
@@ -824,6 +883,8 @@ function islandSetup() {
       // 紧凑态是「有新消息」：直接打开那个应用（和 iPhone 点灵动岛回到 App 一样）
       const a = ISL.acts[0];
       if (ISL.mode === 'compact' && a && a.kind === 'msg' && window.Hub) { Hub.openMsg(a.first); return; }
+      // 后台在放视频：回到那个应用（不展开）
+      if (ISL.mode === 'compact' && a && a.kind === 'media') { islFocusMediaSrc(); return; }
       setExpanded(true);
     }
   });
@@ -831,6 +892,7 @@ function islandSetup() {
     e.stopPropagation();
     const a = ISL.acts[1];
     if (a && a.kind === 'msg' && window.Hub) Hub.openMsg(a.first);
+    else if (a && a.kind === 'media') islFocusMediaSrc();
     else if (a) setExpanded(true, a.view);
   });
   $isl('btn-collapse-island').addEventListener('click', (e) => {

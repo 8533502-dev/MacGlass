@@ -41,8 +41,14 @@
       transition: transform 0.32s var(--spring), filter 0.2s ease;
     }
     .stage-card.enter { animation: stageIn 0.42s var(--smooth) both; }
-    .stage-card:hover { transform: rotateY(9deg) scale(1.02) translateX(4px); }
-    .stage-card:active { transform: rotateY(9deg) scale(0.98) translateX(4px); transition-duration: 0.1s; }
+    /* 悬停只动里面的画面（卡片本身的感应区域不变）：以前整张卡片转动缩放，鼠标停在边上会进出循环、指针来回闪 */
+    .stage-inner { position: absolute; inset: 0; transform-style: preserve-3d; transform-origin: 0% 50%; transition: transform 0.32s var(--spring); }
+    .stage-card:hover .stage-inner { transform: rotateY(-11deg) scale(1.06) translateX(6px); }
+    .stage-card:active .stage-inner { transform: rotateY(-11deg) scale(1.0) translateX(6px); transition-duration: 0.1s; }
+    .stage-card.leaving { opacity: 0; transition: opacity 0.18s ease; }
+    /* 前台窗口压到这一列：整列滑到屏幕左边外面（鼠标碰到屏幕左边缘时主程序让它滑回来） */
+    #stage-list { transition: transform 0.36s var(--smooth), opacity 0.3s ease; }
+    body.covered #stage-list { transform: translateX(-120%); opacity: 0; }
     @keyframes stageIn {
       from { opacity: 0; translate: -60px 0; }
       to { opacity: 1; translate: 0 0; }

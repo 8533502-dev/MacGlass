@@ -203,6 +203,8 @@
     }
     .sp-row.top .sp-ico { width: 36px; height: 36px; }
     .sp-ico > img { width: 100%; height: 100%; object-fit: contain; display: block; }
+    /* 文件的内容缩略图：保持原比例、细白边加淡阴影（macOS 访达 / 聚焦搜索的样子） */
+    .sp-ico > img.file-thumb { width: auto; height: auto; max-width: 92%; max-height: 92%; margin: auto; border: 1.5px solid #fff; border-radius: 2px; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.4), 0 0 0 0.5px rgba(0, 0, 0, 0.2); background: #fff; }
     .sp-ico > svg { width: 100%; height: 100%; display: block; }
     /* Windows 的 exe 图标只有 32px、形状不一：垫一块 macOS 式的圆角方块（和 macOS 图标一样四周留白约 9%） */
     .sp-ico.plate::before {

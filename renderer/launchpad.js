@@ -38,7 +38,12 @@ const collator = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base'
 
 let installedApps = []; // 不含 hidden
 let mainApps = []; // app + system，已排序
-let utilityApps = []; // 收进「其他」文件夹的
+let utilityApps = []; // 收进「Windows」文件夹的
+// 自动整理的文件夹（app-catalog.js 的 group）：开发环境的零碎入口、硬件驱动工具
+// 自动整理的文件夹（顺序 = 启动台里的顺序）。第一页只放自己装的应用，工具类、Windows 自带的都分类收好
+const GROUP_FOLDERS = [['dev', '开发工具'], ['hw', '硬件与驱动'], ['accessory', 'Windows 附件'], ['msapps', '微软应用'], ['systool', '系统工具'], ['access', '辅助功能'], ['other', '其他']];
+const SYSTEM_GROUPS = new Set(['accessory', 'msapps', 'systool', 'access']);
+let groupApps = {};
 let filtered = []; // 当前网格里的条目：应用对象，或 { isFolder, name, apps }
 let currentPage = 0;
 let totalPages = 1;
@@ -69,8 +74,14 @@ function setCatalog(list) {
   items.sort(byKindThenName);
   installedApps = items;
   // 外面只放自己装的应用；Windows 自带的（计算器、设置、Edge……）和管理工具一起收进一个文件夹
-  mainApps = items.filter((a) => a.kind === 'app');
-  utilityApps = items.filter((a) => a.kind !== 'app');
+  // 默认排法：同类型的挨在一起顺着排（不收文件夹）——社交、办公、设计、开发、浏览器、影音、游戏、工具、其他；同类按名字。
+  // 用户在编辑模式里自己排过就按用户的（见 allEntries）
+  const CAT_ORDER = ['social', 'office', 'creative', 'dev', 'net', 'media', 'game', 'tools', 'other', 'system'];
+  const catRank = (a) => { const i = CAT_ORDER.indexOf(a.category); return i < 0 ? CAT_ORDER.length : i; };
+  mainApps = items.filter((a) => a.kind === 'app' && !a.group && !isLpHidden(a)).sort((a, b) => catRank(a) - catRank(b) || collator.compare(a.name || '', b.name || ''));
+  utilityApps = items.filter((a) => a.kind !== 'app' && !a.group && !isLpHidden(a));
+  groupApps = {};
+  for (const [g] of GROUP_FOLDERS) groupApps[g] = items.filter((a) => a.group === g && !isLpHidden(a));
   renderCats();
 }
 
@@ -172,7 +183,7 @@ function iconUrlFor(app, fresh = false) {
     iconCache.set(app.path, url);
     return Promise.resolve(url);
   }
-  const p = window.macShell.extractIcon(app.path)
+  const p = window.macShell.extractIcon(app.iconFrom || app.path) // Steam 这类 steam:// 地址取不到图标：从游戏本身的程序取
     .then((res) => {
       const url = (res && res.iconPath ? window.macShell.fileUrl(res.iconPath) : '') || (res && res.iconDataUrl) || '';
       if (res && res.iconPath) storeIcon(app.path, res.iconPath);
@@ -194,7 +205,8 @@ function setBitmap(box, url, app) {
     iconCache.delete(app.path);
     iconUrlFor(app, true).then((u) => u && box.isConnected && setBitmap(box, u, null));
   };
-  img.onload = () => {
+  const attach = () => {
+    if (!img.naturalWidth) return;
     box.classList.remove('letter', 'blank');
     box.textContent = '';
     // Windows 的老 exe 图标小、形状不一：垫一块 macOS 式的浅色圆角方块
@@ -202,6 +214,9 @@ function setBitmap(box, url, app) {
     box.appendChild(img);
   };
   img.src = url;
+  // 先在后台解码好再挂上去：第一次打开启动台时不用在画面里同步解几十张图标（实测会顿 30 多毫秒）
+  if (img.decode) img.decode().then(attach, () => { img.onload = attach; });
+  else img.onload = attach;
 }
 
 function hydrateIcon(app, box) {
@@ -251,6 +266,71 @@ function hydrateNear(page) {
 function makeFolderEntry() {
   return { isFolder: true, name: FOLDER_NAME, apps: utilityApps };
 }
+function groupFolderEntries() {
+  return GROUP_FOLDERS.filter(([g]) => groupApps[g] && groupApps[g].length).map(([g, name]) => ({ isFolder: true, name, group: g, apps: groupApps[g] }));
+}
+
+// ---------- 用户的排列（编辑模式里拖出来的顺序和文件夹），存在本机 ----------
+const LAYOUT_KEY = 'mgLaunchpadLayout:v1';
+function appKey(a) { return String((a && (a.path || a.target || a.name)) || '').toLowerCase(); }
+// 右键「从启动台隐藏」的应用：网格里不放，搜索还能搜到（右键「在启动台中显示」放回来）
+const HIDDEN_KEY = 'mgLaunchpadHidden:v1';
+let lpHidden = new Set();
+try { lpHidden = new Set(JSON.parse(localStorage.getItem(HIDDEN_KEY) || '[]')); } catch { }
+function isLpHidden(a) { return lpHidden.has(appKey(a)); }
+function setLpHidden(a, on) {
+  const k = appKey(a);
+  if (on) lpHidden.add(k); else lpHidden.delete(k);
+  try { localStorage.setItem(HIDDEN_KEY, JSON.stringify([...lpHidden])); } catch { }
+  setCatalog(installedApps);
+  renderGrid();
+}
+function loadLayout() {
+  try { const j = JSON.parse(localStorage.getItem(LAYOUT_KEY) || 'null'); return j && Array.isArray(j.items) ? j : null; } catch { return null; }
+}
+let savedLayout = loadLayout();
+function saveLayout(entries) {
+  savedLayout = {
+    items: entries.map((e) => (e.isFolder ? { f: e.id, name: e.name, group: e.group || '', apps: e.apps.map(appKey) } : { a: appKey(e) })),
+  };
+  try { localStorage.setItem(LAYOUT_KEY, JSON.stringify(savedLayout)); } catch { }
+}
+// 自动整理时的条目（没排过时就是这样）：自己装的应用 → 各分类文件夹 → Windows 文件夹
+function defaultEntries() {
+  const out = mainApps.slice();
+  for (const f of groupFolderEntries()) out.push({ ...f, id: 'g:' + f.group, apps: f.apps.slice() });
+  if (utilityApps.length) out.push({ isFolder: true, id: 'g:windows', group: 'windows', name: FOLDER_NAME, apps: utilityApps.slice() });
+  return out;
+}
+function allEntries() {
+  if (!savedLayout) return defaultEntries();
+  const byKey = new Map(installedApps.map((a) => [appKey(a), a]));
+  const used = new Set();
+  const take = (k) => { const a = byKey.get(k); if (!a || used.has(k) || isLpHidden(a)) return null; used.add(k); return a; };
+  const out = [];
+  for (const it of savedLayout.items) {
+    if (it.a) { const a = take(it.a); if (a) out.push(a); continue; }
+    if (it.f) {
+      const apps = (it.apps || []).map(take).filter(Boolean);
+      out.push({ isFolder: true, id: it.f, name: it.name || '文件夹', group: it.group || '', apps });
+    }
+  }
+  // 新装的应用：有分类的放进对应的自动文件夹（没有就建一个放最后），Windows 自带的进 Windows 文件夹，自己装的排到最后
+  const folderOf = (group, name) => {
+    let f = out.find((e) => e.isFolder && e.group === group);
+    if (!f) { f = { isFolder: true, id: 'g:' + group, group, name, apps: [] }; out.push(f); }
+    return f;
+  };
+  for (const a of installedApps) {
+    const k = appKey(a);
+    if (used.has(k) || isLpHidden(a)) continue;
+    used.add(k);
+    if (a.group) folderOf(a.group, (GROUP_FOLDERS.find(([g]) => g === a.group) || [0, '其他'])[1]).apps.push(a);
+    else if (a.kind !== 'app') folderOf('windows', FOLDER_NAME).apps.push(a);
+    else out.push(a);
+  }
+  return out.filter((e) => !e.isFolder || e.apps.length > 0);
+}
 
 function getFilteredEntries() {
   const q = searchEl.value.trim();
@@ -262,10 +342,16 @@ function getFilteredEntries() {
     return hits.sort((a, b) => starts(a) - starts(b) || byKindThenName(a, b));
   }
   if (currentCategory === 'all') {
-    return utilityApps.length ? mainApps.concat([makeFolderEntry()]) : mainApps.slice();
+    // 外面：自己装的应用；后面跟着自动整理的文件夹（开发工具、硬件与驱动、Windows）。
+    // 用户在编辑模式里排过、建过文件夹的，按用户的来（新装的应用自动放进对应文件夹或排到最后）
+    return allEntries();
   }
-  const list = mainApps.filter((a) => a.category === currentCategory);
-  if (currentCategory === 'system' && utilityApps.length) list.push(makeFolderEntry());
+  // 按分类看时不收文件夹，开发工具分类里能直接看到 Python、Git…
+  const list = installedApps.filter((a) => a.kind === 'app' && a.category === currentCategory && !isLpHidden(a));
+  if (currentCategory === 'system') {
+    list.push(...groupFolderEntries().filter((f) => SYSTEM_GROUPS.has(f.group)));
+    if (utilityApps.length) list.push(makeFolderEntry());
+  }
   return list;
 }
 
@@ -302,16 +388,14 @@ function buildAppCard(app, idx, onClick) {
   name.textContent = app.name;
   card.appendChild(icon);
   card.appendChild(name);
+  card._entry = app;
   card.addEventListener('click', (e) => {
     e.stopPropagation();
-    if (drag.moved) return;
+    if (drag.moved || edit.suppressClick) return;
+    if (edit.on) return; // 编辑模式（图标在抖）：点应用不打开，和 macOS 一样
     onClick(app);
   });
-  card.addEventListener('contextmenu', (e) => {
-    e.preventDefault();
-    e.stopPropagation();
-    pinToDock(app);
-  });
+  card.addEventListener('contextmenu', (e) => { e.preventDefault(); e.stopPropagation(); });
   return card;
 }
 
@@ -334,9 +418,10 @@ function buildFolderCard(entry, idx) {
   name.textContent = entry.name;
   card.appendChild(icon);
   card.appendChild(name);
+  card._entry = entry;
   card.addEventListener('click', (e) => {
     e.stopPropagation();
-    if (drag.moved) return;
+    if (drag.moved || edit.suppressClick) return;
     openFolder(entry, tile);
   });
   card.addEventListener('contextmenu', (e) => { e.preventDefault(); e.stopPropagation(); });
@@ -351,6 +436,7 @@ function renderGrid() {
   if (kbdIdx >= filtered.length) kbdIdx = filtered.length - 1;
 
   trackEl.innerHTML = '';
+  cardOf = new Map();
   for (let p = 0; p < totalPages; p++) {
     const page = document.createElement('div');
     page.className = 'lp-page';
@@ -364,6 +450,8 @@ function renderGrid() {
     slice.forEach((entry, i) => {
       const idx = p * PAGE_SIZE + i;
       const card = entry.isFolder ? buildFolderCard(entry, idx) : buildAppCard(entry, idx, launchApp);
+      cardOf.set(entry, card);
+      if (itemDrag && itemDrag.entry === entry && !itemDrag.inFolder) card.classList.add('lp-src');
       if (idx === kbdIdx) card.classList.add('kbd');
       page.appendChild(card);
     });
@@ -449,8 +537,8 @@ function activateEntry(entry) {
 
 // ---------- 分类（只显示有应用的分类） ----------
 function renderCats() {
-  const has = new Set(mainApps.map((a) => a.category));
-  if (utilityApps.length) has.add('system');
+  const has = new Set(installedApps.filter((a) => a.kind === 'app').map((a) => a.category));
+  if (utilityApps.length || installedApps.some((a) => SYSTEM_GROUPS.has(a.group))) has.add('system');
   const cats = CATEGORIES.filter(([id]) => id === 'all' || has.has(id));
   if (!cats.some(([id]) => id === currentCategory)) currentCategory = 'all';
   catsEl.innerHTML = '';
@@ -463,6 +551,7 @@ function renderCats() {
     chip.addEventListener('click', (e) => {
       e.stopPropagation();
       currentCategory = id;
+      if (id !== 'all') exitEdit();
       catsEl.querySelectorAll('.lp-cat').forEach((c) => c.classList.toggle('active', c === chip));
       // 搜索框有字时选分类：清掉搜索，直接看这个分类
       if (searchEl.value) {
@@ -494,12 +583,16 @@ function renderFolder() {
   folderEl.style.setProperty('--lp-fcols', String(FCOLS));
   folderEl.style.setProperty('--lp-frows', String(rows));
   folderTitleEl.textContent = folder.entry.name;
+  folderTitleEl.contentEditable = edit.on && currentCategory === 'all' && !searchEl.value.trim() ? 'true' : 'false';
   folderTrack.innerHTML = '';
+  fcardOf = new Map();
   for (let p = 0; p < folder.pages; p++) {
     const page = document.createElement('div');
     page.className = 'lp-fpage';
     apps.slice(p * size, (p + 1) * size).forEach((app, i) => {
       const card = buildAppCard(app, p * size + i, launchApp);
+      fcardOf.set(app, card);
+      if (itemDrag && itemDrag.entry === app && itemDrag.inFolder) card.classList.add('lp-src');
       page.appendChild(card);
     });
     folderTrack.appendChild(page);
@@ -553,6 +646,7 @@ function openFolder(entry, fromTile) {
 
 function closeFolder(immediate = false) {
   if (!folderOpen()) return;
+  lpTrace('closeFolder drag=' + Boolean(itemDrag));
   folder.entry = null;
   document.body.classList.remove('folder-open');
   clearTimeout(folder.closeTimer);
@@ -573,9 +667,334 @@ folderEl.addEventListener('click', (e) => {
 });
 folderEl.addEventListener('mousedown', (e) => e.stopPropagation());
 
+
+// ---------- 编辑模式（和 macOS 启动台一样：长按图标 → 图标抖动，可以拖动排列、叠成文件夹、拖进拖出文件夹） ----------
+const edit = { on: false, suppressClick: false, pressTimer: null, pressCard: null, pressX: 0, pressY: 0 };
+let cardOf = new Map(); // 网格条目 → 卡片
+let fcardOf = new Map(); // 打开的文件夹里：应用 → 卡片
+let itemDrag = null; // 正在拖的图标
+window.__lpTrace = [];
+function lpTrace(m) { window.__lpTrace.push(Math.round(performance.now()) + ' ' + m); if (window.__lpTrace.length > 60) window.__lpTrace.shift(); }
+const LONG_PRESS_MS = 550;
+
+function editAllowed() { return currentCategory === 'all' && !searchEl.value.trim(); }
+function enterEdit() {
+  if (edit.on || !editAllowed()) return;
+  edit.on = true;
+  document.body.classList.add('lp-editing');
+  if (folderOpen()) folderTitleEl.contentEditable = 'true';
+}
+function exitEdit() {
+  if (!edit.on) return;
+  edit.on = false;
+  document.body.classList.remove('lp-editing');
+  folderTitleEl.contentEditable = 'false';
+  folderTitleEl.blur();
+}
+function suppressNextClick() {
+  edit.suppressClick = true;
+  setTimeout(() => { edit.suppressClick = false; }, 0);
+}
+
+// 列表重新分到各页（沿用原来的卡片节点，图标不会重新加载闪一下），能看见的卡片从旧位置平滑挪到新位置
+function relayout(list, map, track, perPage, pageClass, animate) {
+  const before = new Map();
+  if (animate) for (const e of list) { const c = map.get(e); if (c) before.set(c, c.getBoundingClientRect()); }
+  const pages = Math.max(1, Math.ceil(list.length / perPage));
+  while (track.children.length < pages) { const pg = document.createElement('div'); pg.className = pageClass; track.appendChild(pg); }
+  list.forEach((e, i) => {
+    const c = map.get(e);
+    if (!c) return;
+    c.dataset.idx = String(i);
+    const pg = track.children[Math.floor(i / perPage)];
+    if (c.parentElement !== pg || pg.children[i % perPage] !== c) pg.insertBefore(c, pg.children[i % perPage] || null);
+  });
+  while (track.children.length > pages) track.lastElementChild.remove();
+  if (!animate) return pages;
+  const vw = window.innerWidth;
+  const moves = [];
+  for (const [c, b] of before) {
+    const a = c.getBoundingClientRect();
+    const dx = b.left - a.left, dy = b.top - a.top;
+    if ((dx || dy) && a.right > 0 && a.left < vw && b.right > 0 && b.left < vw) moves.push([c, dx, dy]);
+  }
+  for (const [c, dx, dy] of moves) { c.style.transition = 'none'; c.style.transform = `translate(${dx}px,${dy}px)`; }
+  if (moves.length) void track.offsetWidth;
+  for (const [c] of moves) { c.style.transition = 'transform 0.26s cubic-bezier(0.2, 0.8, 0.2, 1)'; c.style.transform = ''; }
+  return pages;
+}
+function relayoutGrid(animate = true) {
+  totalPages = relayout(filtered, cardOf, trackEl, PAGE_SIZE, 'lp-page', animate);
+  if (currentPage >= totalPages) currentPage = totalPages - 1;
+  renderDots(dotsEl, totalPages, currentPage, (i) => goToPage(i));
+}
+function relayoutFolder(animate = true) {
+  const pages = relayout(folder.entry.apps, fcardOf, folderTrack, folder.size, 'lp-fpage', animate);
+  folder.pages = pages;
+  renderDots(folderDots, folder.pages, folder.page, (i) => goFolderPage(i));
+}
+
+// 鼠标下面是第几格（网格或打开的文件夹），以及是不是正压在那个图标中间（压住一会儿就叠成文件夹 / 放进文件夹）
+function cellAt(x, y, inFolder) {
+  const track = inFolder ? folderTrack : trackEl;
+  const page = track.children[inFolder ? folder.page : currentPage];
+  if (!page) return null;
+  const r = page.getBoundingClientRect();
+  const cs = getComputedStyle(page);
+  const pl = parseFloat(cs.paddingLeft) || 0, pr = parseFloat(cs.paddingRight) || 0, pt = parseFloat(cs.paddingTop) || 0, pb = parseFloat(cs.paddingBottom) || 0;
+  const cols = inFolder ? FCOLS : COLS, rows = inFolder ? folder.rows : ROWS, per = inFolder ? folder.size : PAGE_SIZE;
+  const cw = (r.width - pl - pr) / cols, ch = (r.height - pt - pb) / rows;
+  const col = Math.max(0, Math.min(cols - 1, Math.floor((x - r.left - pl) / cw)));
+  const row = Math.max(0, Math.min(rows - 1, Math.floor((y - r.top - pt) / ch)));
+  const list = inFolder ? folder.entry.apps : filtered;
+  const idx = Math.min(list.length - 1, (inFolder ? folder.page : currentPage) * per + row * cols + col);
+  const target = list[idx];
+  let over = false, onIcon = false;
+  const card = target ? (inFolder ? fcardOf : cardOf).get(target) : null;
+  if (card) {
+    const ir = card.querySelector('.lp-icon').getBoundingClientRect();
+    const m = ir.width * 0.22;
+    onIcon = x > ir.left && x < ir.right && y > ir.top && y < ir.bottom;
+    over = x > ir.left + m && x < ir.right - m && y > ir.top + m && y < ir.bottom - m;
+  }
+  return { idx, target, card, over, onIcon };
+}
+
+function startItemDrag(card, x, y) {
+  const entry = card._entry;
+  lpTrace('start ' + (entry && entry.name) + ' inFolder=' + Boolean(card.closest('#lp-folder-track')));
+  const inFolder = Boolean(card.closest('#lp-folder-track'));
+  const icon = card.querySelector('.lp-icon');
+  const ir = icon.getBoundingClientRect();
+  const ghost = document.createElement('div');
+  ghost.className = 'lp-drag-ghost';
+  ghost.appendChild(icon.cloneNode(true));
+  document.body.appendChild(ghost);
+  itemDrag = { entry, inFolder, ghost, offX: x - ir.left, offY: y - ir.top, lastIdx: -1, dwell: null, mergeT: null, merge: null, edgeT: null, edgeDir: 0, outT: null };
+  card.classList.add('lp-src');
+  moveGhost(x, y);
+}
+function moveGhost(x, y) {
+  itemDrag.ghost.style.transform = `translate3d(${x - itemDrag.offX}px, ${y - itemDrag.offY}px, 0)`;
+}
+function clearMerge() {
+  const d = itemDrag;
+  clearTimeout(d.mergeT); d.mergeT = null;
+  if (d.merge) { const c = (d.inFolder ? fcardOf : cardOf).get(d.merge); if (c) c.classList.remove('lp-merge'); d.merge = null; }
+}
+function onItemDragMove(x, y) {
+  const d = itemDrag;
+  moveGhost(x, y);
+  // 文件夹里拖到面板外面：文件夹收起，图标回到外面的网格接着拖
+  if (d.inFolder) {
+    const pr = folderPanel.getBoundingClientRect();
+    const out = x < pr.left - 24 || x > pr.right + 24 || y < pr.top - 24 || y > pr.bottom + 24;
+    if (out && !d.outT) d.outT = setTimeout(() => dragOutOfFolder(), 260);
+    if (!out && d.outT) { clearTimeout(d.outT); d.outT = null; }
+    if (out) return;
+  }
+  // 贴着左右边停一会儿：翻页
+  const vr = (d.inFolder ? folderViewport : viewportEl).getBoundingClientRect();
+  const dir = x < vr.left + 36 ? -1 : x > vr.right - 36 ? 1 : 0;
+  if (dir !== d.edgeDir) {
+    clearTimeout(d.edgeT); d.edgeT = null; d.edgeDir = dir;
+    if (dir) d.edgeT = setTimeout(() => edgeFlip(dir), 600);
+  }
+  if (dir) return;
+  const hit = cellAt(x, y, d.inFolder);
+  if (!hit || !hit.target) return;
+  const canMerge = !d.inFolder && !d.entry.isFolder && hit.target !== d.entry;
+  if (canMerge && hit.over) {
+    clearTimeout(d.dwell); d.dwell = null;
+    if (d.merge !== hit.target && !d.mergeT) {
+      clearMerge();
+      const t = hit.target;
+      d.mergeT = setTimeout(() => {
+        d.mergeT = null;
+        d.merge = t;
+        const c = cardOf.get(t);
+        if (c) c.classList.add('lp-merge');
+      }, 380);
+    }
+    return;
+  }
+  clearMerge();
+  // 和 macOS 一样按「手停下来」判断让位：拖着划过一排图标不会挤走任何一个；
+  // 在图标之间停 0.12 秒就让位，压在别的图标上（还没到正中间）要停 0.3 秒，免得正要叠上去合成文件夹时把它挤走
+  const moved = !d.anchor || Math.hypot(x - d.anchor[0], y - d.anchor[1]) > 5;
+  if (!moved) return;
+  d.anchor = [x, y];
+  clearTimeout(d.dwell);
+  const wait = hit.onIcon && hit.target !== d.entry && !d.entry.isFolder && !d.inFolder ? 300 : 120;
+  d.dwell = setTimeout(() => {
+    d.dwell = null;
+    if (itemDrag !== d) return;
+    const h = cellAt(d.anchor[0], d.anchor[1], d.inFolder);
+    if (!h || !h.target || h.target === d.entry || (h.over && !d.inFolder && !d.entry.isFolder)) return;
+    const list = d.inFolder ? folder.entry.apps : filtered;
+    const from = list.indexOf(d.entry);
+    if (from < 0 || from === h.idx) return;
+    list.splice(from, 1);
+    list.splice(Math.min(h.idx, list.length), 0, d.entry);
+    if (d.inFolder) relayoutFolder(true); else relayoutGrid(true);
+  }, wait);
+}
+function edgeFlip(dir) {
+  const d = itemDrag;
+  if (!d) return;
+  d.edgeT = null;
+  if (d.inFolder) {
+    goFolderPage(folder.page + dir);
+  } else if (dir > 0 && currentPage === totalPages - 1) {
+    // 最后一页再往右：放到最后（最后一页满了就多出一页）
+    const from = filtered.indexOf(d.entry);
+    if (from !== filtered.length - 1 || filtered.length % PAGE_SIZE === 1) {
+      filtered.splice(from, 1);
+      filtered.push(d.entry);
+      if (filtered.length > totalPages * PAGE_SIZE || from === filtered.length - 1) {
+        // 需要新的一页
+      }
+      relayoutGrid(false);
+    }
+    goToPage(totalPages - 1);
+  } else {
+    goToPage(currentPage + dir);
+  }
+  d.lastIdx = -1;
+  d.edgeDir = 0;
+}
+function dragOutOfFolder() {
+  const d = itemDrag;
+  lpTrace('dragOut d=' + Boolean(d) + ' inFolder=' + Boolean(d && d.inFolder));
+  if (!d || !d.inFolder) return;
+  d.outT = null;
+  const f = folder.entry;
+  const at = filtered.indexOf(f);
+  f.apps.splice(f.apps.indexOf(d.entry), 1);
+  // 只剩一个应用：文件夹解散，剩下的应用留在原位（和 macOS 一样）
+  if (f.apps.length <= 1) filtered.splice(at, 1, ...f.apps);
+  filtered.splice(Math.min(filtered.length, at + 1), 0, d.entry);
+  d.inFolder = false;
+  d.lastIdx = -1;
+  d.anchor = null;
+  saveLayout(filtered); // 先存：重画网格是按存下的排列生成的，不存的话刚才的改动会被盖掉
+  closeFolder();
+  renderGrid();
+  goToPage(Math.floor(filtered.indexOf(d.entry) / PAGE_SIZE), false);
+}
+function categoryName(a) {
+  const c = CATEGORIES.find(([id]) => id === a.category);
+  return c && c[0] !== 'all' ? c[1] : '文件夹';
+}
+function endItemDrag() {
+  const d = itemDrag;
+  lpTrace('end inFolder=' + Boolean(d && d.inFolder));
+  if (!d) return;
+  clearTimeout(d.dwell); clearTimeout(d.edgeT); clearTimeout(d.outT); clearTimeout(d.mergeT);
+  const merge = d.merge;
+  itemDrag = null;
+  if (merge && !d.inFolder) {
+    filtered.splice(filtered.indexOf(d.entry), 1);
+    if (merge.isFolder) {
+      merge.apps.push(d.entry);
+    } else {
+      const f = { isFolder: true, id: 'u:' + Date.now().toString(36), group: '', name: categoryName(merge), apps: [merge, d.entry] };
+      filtered.splice(filtered.indexOf(merge), 1, f);
+    }
+  }
+  // 图标落回格子：影子飞到格子的位置再撤掉
+  const card = (d.inFolder ? fcardOf : cardOf).get(d.entry);
+  const ghost = d.ghost;
+  saveLayout(filtered);
+  if (merge && !d.inFolder) {
+    ghost.remove();
+    renderGrid();
+    goToPage(currentPage, false);
+    return;
+  }
+  if (card) {
+    const ir = card.querySelector('.lp-icon').getBoundingClientRect();
+    ghost.style.transition = 'transform 0.22s cubic-bezier(0.2, 0.8, 0.2, 1)';
+    ghost.style.transform = `translate3d(${ir.left}px, ${ir.top}px, 0)`;
+    ghost.classList.add('landing');
+    setTimeout(() => { card.classList.remove('lp-src'); ghost.remove(); }, 230);
+  } else {
+    ghost.remove();
+  }
+}
+
+// 长按进入编辑模式；编辑模式里按住图标拖动
+function onCardDown(e) {
+  if (e.button !== 0) return false;
+  const card = e.target.closest('.lp-app');
+  lpTrace('down card=' + Boolean(card) + ' edit=' + edit.on + ' target=' + (e.target.className || e.target.id));
+  if (!card || !card._entry || !editAllowed()) return false;
+  edit.pressCard = card;
+  edit.pressX = e.clientX;
+  edit.pressY = e.clientY;
+  clearTimeout(edit.pressTimer);
+  if (!edit.on) {
+    edit.pressTimer = setTimeout(() => {
+      edit.pressTimer = null;
+      enterEdit();
+      drag.x = null; // 不再算翻页拖动
+      drag.active = false;
+      suppressNextClick();
+      edit.pressArmed = true;
+    }, LONG_PRESS_MS);
+    return false;
+  }
+  edit.pressArmed = true;
+  return true;
+}
+document.addEventListener('mousedown', (e) => {
+  if (onCardDown(e)) e.stopImmediatePropagation();
+}, true);
+folderPanel.addEventListener('mousedown', (e) => { if (edit.on) onCardDown(e); });
+document.addEventListener('mousemove', (e) => {
+  if (itemDrag) { onItemDragMove(e.clientX, e.clientY); return; }
+  if (!edit.pressCard) return;
+  const moved = Math.hypot(e.clientX - edit.pressX, e.clientY - edit.pressY) > 6;
+  if (!moved) return;
+  if (edit.pressTimer) { clearTimeout(edit.pressTimer); edit.pressTimer = null; edit.pressCard = null; return; } // 长按前就动了：当翻页拖动
+  if (edit.on && edit.pressArmed) {
+    const card = edit.pressCard;
+    edit.pressCard = null;
+    edit.pressArmed = false;
+    startItemDrag(card, e.clientX, e.clientY);
+  }
+}, true);
+document.addEventListener('mouseup', () => {
+  clearTimeout(edit.pressTimer);
+  edit.pressTimer = null;
+  edit.pressCard = null;
+  edit.pressArmed = false;
+  if (itemDrag) { endItemDrag(); suppressNextClick(); }
+}, true);
+
+// 文件夹改名：编辑模式里点标题就能改，回车或点别处保存
+folderTitleEl.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' || e.key === 'Escape') { e.preventDefault(); folderTitleEl.blur(); }
+  e.stopPropagation();
+});
+folderTitleEl.addEventListener('blur', () => {
+  if (!folder.entry || folderTitleEl.contentEditable !== 'true') return;
+  const name = folderTitleEl.textContent.trim().slice(0, 40);
+  if (name && name !== folder.entry.name) {
+    folder.entry.name = name;
+    saveLayout(filtered);
+    const c = cardOf.get(folder.entry);
+    if (c) c.querySelector('.lp-name').textContent = name;
+  } else {
+    folderTitleEl.textContent = folder.entry.name;
+  }
+});
+folderTitleEl.addEventListener('mousedown', (e) => e.stopPropagation());
+
 // ---------- 搜索 ----------
 searchEl.addEventListener('input', () => {
   searchWrap.classList.toggle('has-text', searchEl.value.length > 0);
+  if (searchEl.value.trim()) exitEdit();
   if (folderOpen()) closeFolder();
   currentPage = 0;
   kbdIdx = searchEl.value.trim() ? 0 : -1;
@@ -627,8 +1046,9 @@ document.addEventListener('mouseup', (e) => {
 
 // 点空白处收起（拖动结束的那次 click 不算）
 document.addEventListener('click', (e) => {
-  if (drag.moved || folderOpen()) return;
+  if (drag.moved || folderOpen() || edit.suppressClick) return;
   if (e.target.closest('.lp-app') || e.target.closest('.lp-search-wrap') || e.target.closest('.lp-cats') || e.target.closest('#lp-dots')) return;
+  if (edit.on) { exitEdit(); return; } // 编辑模式：点空白处只是结束编辑（和 macOS 一样）
   closeLaunchpad();
 });
 
@@ -699,6 +1119,7 @@ function folderKeydown(e) {
 document.addEventListener('keydown', (e) => {
   if (e.isComposing) return;
   if (folderOpen() && folderKeydown(e)) return;
+  if (e.key === 'Escape' && edit.on) { e.preventDefault(); exitEdit(); return; }
   if (e.key === 'Escape') {
     e.preventDefault();
     if (searchEl.value) {
@@ -765,6 +1186,8 @@ function closeLaunchpad() {
   if (closing) return;
   sampleFrames(200, (f) => { if (window.macShell.diagLog) window.macShell.diagLog('lp-close', f); });
   closing = true;
+  if (window.__lpMenu) window.__lpMenu.hide();
+  exitEdit();
   document.body.classList.add('closing');
   document.body.classList.remove('open');
   if (folderOpen()) closeFolder();
@@ -822,6 +1245,13 @@ async function init() {
     window.macShell.getWallpaper().then((w) => { if (w) setWallpaper(w); else if (!wallImg) drawBackdrop(); }).catch(() => { });
   }
   if (window.macShell.onLaunchpadClose) window.macShell.onLaunchpadClose(() => closeLaunchpad());
+  // 后台重读出新清单（刚装了软件）：马上换上；正在拖图标时等拖完再换
+  if (window.macShell.onInstalledAppsUpdate) {
+    window.macShell.onInstalledAppsUpdate((apps) => {
+      const apply = () => { if (itemDrag) { setTimeout(apply, 400); return; } setCatalog(apps); renderGrid(); if (folderOpen()) closeFolder(true); };
+      apply();
+    });
+  }
   window.macShell.onLaunchpadFocus(async () => {
     const t0 = performance.now();
     layout();

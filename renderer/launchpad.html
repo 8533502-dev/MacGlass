@@ -15,6 +15,38 @@
       color: #fff;
     }
     body.theme-light { color: #fff; }
+
+    /* 右键菜单：和程序坞、桌面的菜单同一套 macOS 样式（跟系统深浅色） */
+    .lp-menu {
+      --m-bg: rgba(40, 40, 44, 0.94); --m-edge: rgba(255, 255, 255, 0.14); --m-text: rgba(255, 255, 255, 0.92);
+      --m-dim: rgba(255, 255, 255, 0.34); --m-sep: rgba(255, 255, 255, 0.12); --m-hi: #0a64d8;
+      position: fixed; left: 0; top: 0; z-index: 900;
+      min-width: 168px; max-width: 320px; max-height: calc(100vh - 12px); overflow-y: auto;
+      padding: 5px; border-radius: 12px;
+      display: none; flex-direction: column;
+      background: var(--m-bg); color: var(--m-text);
+      border: 0.5px solid var(--m-edge);
+      box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.10), 0 0 0 0.5px rgba(0, 0, 0, 0.30), 0 10px 32px rgba(0, 0, 0, 0.34);
+      backdrop-filter: blur(30px) saturate(1.8);
+      font-size: 13px; text-shadow: none; cursor: default; user-select: none;
+    }
+    body.theme-light .lp-menu {
+      --m-bg: rgba(246, 246, 248, 0.95); --m-edge: rgba(0, 0, 0, 0.10); --m-text: rgba(0, 0, 0, 0.86);
+      --m-dim: rgba(0, 0, 0, 0.30); --m-sep: rgba(0, 0, 0, 0.10);
+    }
+    .lp-menu::-webkit-scrollbar { width: 0; }
+    .lp-menu.visible { display: flex; animation: lpMenuIn 0.12s ease-out; }
+    #lp-ctx-sub { z-index: 901; }
+    @keyframes lpMenuIn { from { opacity: 0; } to { opacity: 1; } }
+    .lp-menu-item {
+      position: relative; flex-shrink: 0; height: 22px; line-height: 22px; padding: 0 22px;
+      border-radius: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .lp-menu-check { position: absolute; left: 7px; top: 0; font-size: 11px; }
+    .lp-menu-arrow { position: absolute; right: 8px; top: 0; height: 22px; display: flex; align-items: center; opacity: 0.7; }
+    .lp-menu-item.hot, .lp-menu-item:not(.disabled):hover { background: var(--m-hi); color: #fff; }
+    .lp-menu-item.disabled { color: var(--m-dim); }
+    .lp-menu-sep { flex-shrink: 0; height: 1px; margin: 4px 9px; background: var(--m-sep); }
     .lp-veil {
       position: absolute;
       inset: 0;
@@ -253,6 +285,24 @@
     .lp-mini.blank { background: rgba(255, 255, 255, 0.28); }
     .lp-app:active .lp-foldertile { filter: brightness(0.75); }
 
+    /* ---------- 编辑模式：图标抖动、拖动、叠成文件夹（和 macOS 启动台一样） ---------- */
+    @keyframes lpJiggle { 0% { transform: rotate(-1.5deg); } 50% { transform: rotate(1.5deg); } 100% { transform: rotate(-1.5deg); } }
+    .lp-editing .lp-app .lp-icon { animation: lpJiggle 0.27s ease-in-out infinite; will-change: transform; }
+    .lp-editing .lp-app:nth-child(2n) .lp-icon { animation-duration: 0.29s; animation-delay: -0.14s; }
+    .lp-editing .lp-app:nth-child(3n) .lp-icon { animation-duration: 0.31s; animation-delay: -0.07s; }
+    .lp-editing .lp-app:active .lp-icon, .lp-editing .lp-app:active .lp-foldertile { filter: none; }
+    .lp-app.lp-src { opacity: 0; }
+    .lp-app.lp-merge .lp-icon { animation: none; transform: scale(1.16); transition: transform 0.18s ease; }
+    .lp-app.lp-merge .lp-icon::after {
+      content: ''; position: absolute; inset: 4%; border-radius: 24%;
+      background: rgba(255, 255, 255, 0.26); box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.35);
+    }
+    .lp-drag-ghost { position: fixed; left: 0; top: 0; z-index: 200; pointer-events: none; will-change: transform; }
+    .lp-drag-ghost .lp-icon { transform: scale(1.12); filter: drop-shadow(0 10px 18px rgba(0, 0, 0, 0.4)); transition: transform 0.18s ease; }
+    .lp-drag-ghost.landing .lp-icon { transform: scale(1); }
+    .lp-folder-title[contenteditable="true"] { cursor: text; outline: none; border-radius: 10px; padding: 0 12px; background: rgba(255, 255, 255, 0.12); }
+    .lp-folder-title[contenteditable="true"]:focus { background: rgba(255, 255, 255, 0.22); }
+
     /* ---------- 打开的文件夹 ---------- */
     .lp-folder {
       position: absolute;
@@ -412,6 +462,7 @@
   </div>
   <div id="lp-toast"></div>
   <script src="../services/pinyin-lite.js"></script>
+  <script src="./launchpad-menu.js"></script>
   <script src="./launchpad.js"></script>
 </body>
 </html>

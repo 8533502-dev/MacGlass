@@ -32,6 +32,19 @@
     return e;
   }
   function save(key) { try { window.macShell.hub('save', key, H.data[key]); } catch { } }
+  // 表单草稿：边打边记。收起灵动岛去网页里复制授权码再回来，填过的都还在；
+  // 邮箱、用户名、地址这些存在本机（重开也在），密码 / 授权码 / Key 只放在内存里，不落盘
+  const DRAFT_SECRET = new Set(['pass', 'key']);
+  function loadDraft(name, base) { try { return { ...base, ...JSON.parse(localStorage.getItem(`mg-draft-${name}`) || '{}') }; } catch { return { ...base }; } }
+  function saveDraft(name, f) {
+    const o = {};
+    for (const [k, v] of Object.entries(f)) if (!DRAFT_SECRET.has(k)) o[k] = v;
+    try { localStorage.setItem(`mg-draft-${name}`, JSON.stringify(o)); } catch { }
+  }
+  function clearDraft(name) { try { localStorage.removeItem(`mg-draft-${name}`); } catch { } }
+  function bindDraft(form, name, f) {
+    form.querySelectorAll('input[data-k]').forEach((i) => i.addEventListener('input', () => { f[i.dataset.k] = i.value; saveDraft(name, f); }));
+  }
   function visible(tab) { return H.ready && expanded && typeof ISL !== 'undefined' && ISL.view === 'home' && H.tab === tab; }
   let toastTimer = 0;
   function toast(msg) {
@@ -105,6 +118,7 @@
     { id: 'cal', name: '日程', ic: 'cal' },
     { id: 'todo', name: '待办', ic: 'checklist' },
     { id: 'mail', name: '邮件', ic: 'envelope' },
+    { id: 'msg', name: '消息', ic: 'chat' },
     { id: 'focus', name: '专注', ic: 'timer' },
     { id: 'weather', name: '天气', ic: 'cloud' },
     { id: 'sys', name: '系统', ic: 'gauge' },
@@ -143,7 +157,40 @@
     if (prev !== tab || !H.pages[tab].dataset.built) render(tab);
     else render(tab);
     syncPolling();
+    fitHeight();
     try { const pr = H.data.prefs || {}; if (pr.lastTab !== tab) { H.data.prefs = { ...pr, lastTab: tab }; save('prefs'); } } catch { }
+  }
+  // 灵动岛跟着内容长高、变矮（和 iPhone 一样）：内容少的页（消息、系统、AI）不再留一大块空；
+  // 内容多的页（日程、邮件、文件这类）最高 470，里面自己滚动
+  const FIT_TABS = new Set(['msg', 'sys', 'ai', 'todo', 'mail', 'files']);
+  const HUB_MAX = 470, HUB_MIN = 150;
+  let fitTimer = null, fitObs = null, lastHubH = HUB_MAX;
+  function fitHeight() {
+    const home = document.getElementById('isl-home');
+    const pg = H.pages[H.tab];
+    if (!home || !pg) return;
+    let h = HUB_MAX;
+    if (FIT_TABS.has(H.tab)) {
+      // 量页面的自然高度：临时让它按内容排（不撑满），量完放回
+      const old = pg.style.cssText;
+      pg.style.cssText = `${old};position:absolute;top:0;left:0;right:0;bottom:auto;height:auto`;
+      const natural = pg.scrollHeight;
+      pg.style.cssText = old;
+      const top = home.querySelector('.hub-top');
+      const chrome = 8 + 14 + 10 + (top ? top.offsetHeight : 30); // 上下内边距 + 间距 + 顶栏
+      h = Math.max(HUB_MIN, Math.min(HUB_MAX, Math.ceil(chrome + natural)));
+    }
+    if (h !== lastHubH) {
+      lastHubH = h;
+      home.style.setProperty('--hub-h', `${h}px`);
+      if (typeof ISL !== 'undefined' && ISL.mode === 'expanded' && ISL.view === 'home' && typeof islRender === 'function') islRender();
+    }
+    // 这一页内容变了（来了新消息、数据加载完）：重新量
+    if (fitObs) fitObs.disconnect();
+    if (FIT_TABS.has(H.tab) && typeof MutationObserver === 'function') {
+      fitObs = new MutationObserver(() => { clearTimeout(fitTimer); fitTimer = setTimeout(fitHeight, 120); });
+      fitObs.observe(pg, { childList: true, subtree: true, characterData: true });
+    }
   }
   function render(tab) {
     const p = H.pages[tab];
@@ -158,6 +205,7 @@
     else if (tab === 'files') renderFiles();
     else if (tab === 'mail') renderMail();
     else if (tab === 'ai') renderAi();
+    else if (tab === 'msg') renderMsgBoard();
   }
   function renderBadges() {
     const set = (tab, n) => {
@@ -169,8 +217,11 @@
         b.textContent = n > 99 ? '99+' : String(n);
       } else if (b) b.remove();
     };
-    set('todo', todoOpenToday().length);
+    const nowHm = `${p2(new Date().getHours())}:${p2(new Date().getMinutes())}`;
+    const evLeft = todayAgenda().filter((x) => !x.done && (x.ev.allDay || (x.ev.end || x.ev.start || '99') > nowHm)).length;
+    set('todo', todoOpenToday().length + evLeft);
     set('mail', (MAIL.data.mails || []).filter((m) => !m.read).length);
+    set('msg', [...MB.byApp.values()].reduce((a, g) => a + (g.unseen || 0), 0));
   }
   function renderNp() {
     const np = document.getElementById('hub-np');
@@ -207,11 +258,13 @@
     }
   }
   // 订阅来的日历（CalDAV / .ics 链接）：主进程已经把重复日程展开成具体日期，只读
-  const CALSUB = { sources: [], events: [], presets: [], adding: false, busy: false, err: '', form: { kind: 'icloud' } };
+  const CALSUB = { sources: [], events: [], presets: [], adding: false, busy: false, err: '', form: loadDraft('calsub', { kind: 'icloud' }) };
   function calOnSync(st) {
     if (!st) return;
     CALSUB.sources = st.sources || [];
     CALSUB.events = st.events || [];
+    renderBadges();
+    if (visible('todo') && !(document.activeElement && document.activeElement.id === 'td-quick')) renderTodo();
     if (visible('cal') && !(document.activeElement && document.activeElement.closest && document.activeElement.closest('.mail-form'))) renderCal();
   }
   function eventsOn(d) {
@@ -360,24 +413,25 @@
     form.innerHTML = `<select class="hin" data-k="kind">${CALSUB.presets.map((x) => `<option value="${x.key}"${x.key === f.kind ? ' selected' : ''}>${esc(x.name)}</option>`).join('')}</select>
       <div class="hlab" style="white-space:normal;line-height:1.5">${esc(pv.help || '')}</div>
       ${isIcs || !pv.url ? `<input class="hin" data-k="url" placeholder="${isIcs ? 'webcal://… 或 https://…' : 'https://服务器地址/'}" value="${esc(f.url || '')}" />` : ''}
-      ${isIcs ? '' : `<div class="hrow"><input class="hin" data-k="user" placeholder="用户名" value="${esc(f.user || '')}" style="flex:1" /><input class="hin" data-k="pass" type="password" placeholder="密码" style="flex:1" /></div>`}
+      ${isIcs ? '' : `<div class="hrow"><input class="hin" data-k="user" placeholder="用户名" value="${esc(f.user || '')}" style="flex:1" /><input class="hin" data-k="pass" type="password" placeholder="密码" value="${esc(f.pass || '')}" style="flex:1" /></div>`}
       <input class="hin" data-k="name" placeholder="名字（可选）" value="${esc(f.name || '')}" />
       ${CALSUB.err ? `<div class="mail-err">${esc(CALSUB.err)}</div>` : ''}
       <div class="hrow">${CALSUB.sources.length ? '<button class="hb" data-a="cancel">取消</button>' : ''}<span style="flex:1"></span><button class="hb blue" data-a="ok"${CALSUB.busy ? ' disabled' : ''}>${CALSUB.busy ? '正在连接…' : '添加'}</button></div>`;
     const v = (k) => { const i = form.querySelector(`[data-k="${k}"]`); return i ? i.value.trim() : ''; };
-    form.querySelector('[data-k="kind"]').onchange = (e) => { CALSUB.form = { kind: e.target.value, user: v('user'), name: v('name') }; CALSUB.err = ''; renderCal(); };
+    bindDraft(form, 'calsub', f);
+    form.querySelector('[data-k="kind"]').onchange = (e) => { CALSUB.form = { ...f, kind: e.target.value }; saveDraft('calsub', CALSUB.form); CALSUB.err = ''; renderCal(); };
     const c = form.querySelector('[data-a="cancel"]');
     if (c) c.onclick = () => { CALSUB.adding = false; CALSUB.err = ''; renderCal(); };
     const ok = async () => {
       if (CALSUB.busy) return;
       const pi = form.querySelector('[data-k="pass"]');
       const cfg = { kind: f.kind, url: v('url'), user: v('user'), pass: pi ? pi.value : '', name: v('name') };
-      CALSUB.form = { kind: f.kind, url: cfg.url, user: cfg.user, name: cfg.name };
+      CALSUB.form = { ...f, kind: f.kind, url: cfg.url, user: cfg.user, name: cfg.name, pass: cfg.pass };
       CALSUB.busy = true; CALSUB.err = '';
       renderCal();
       const r = await window.macShell.hub('cal-add', cfg).catch((e) => ({ ok: false, error: String(e) }));
       CALSUB.busy = false;
-      if (r && r.ok) { CALSUB.adding = false; CALSUB.form = { kind: f.kind }; toast('已添加，正在同步'); }
+      if (r && r.ok) { CALSUB.adding = false; CALSUB.form = { kind: f.kind }; clearDraft('calsub'); toast('已添加，正在同步'); }
       else CALSUB.err = (r && r.error) || '添加失败';
       renderCal();
     };
@@ -579,6 +633,38 @@
     if (rl) out.tags.push(rl);
     return out;
   }
+  // 今天的日程（自己建的 + 订阅的飞书 / iCloud…）也算今天的待办：在「今天」里列出来，可以勾掉（只记在本机，不改日历）
+  function evDone() { return H.data.evDone && typeof H.data.evDone === 'object' ? H.data.evDone : (H.data.evDone = {}); }
+  function evKey(ev, ds) { return `${ev.id}@${ds}`; }
+  function todayAgenda() {
+    const ds = ymd(new Date());
+    const done = evDone();
+    return eventsOn(today()).map((ev) => ({ ev, ds, key: evKey(ev, ds), done: !!done[evKey(ev, ds)] }));
+  }
+  function setEvDone(key, on) {
+    const d = evDone();
+    if (on) d[key] = Date.now(); else delete d[key];
+    const cut = Date.now() - 14 * 86400000;
+    for (const k of Object.keys(d)) if (d[k] < cut) delete d[k];
+    save('evDone');
+  }
+  function agendaRow(a) {
+    const { ev } = a;
+    const nowHm = `${p2(new Date().getHours())}:${p2(new Date().getMinutes())}`;
+    const over = !ev.allDay && (ev.end ? ev.end <= nowHm : ev.start && ev.start < nowHm);
+    const live = !ev.allDay && !over && ev.start && ev.start <= nowHm;
+    const time = ev.allDay ? '全天' : `${ev.start || ''}${ev.end ? ` – ${ev.end}` : ''}`;
+    const meta = [`<span class="${live ? 'today' : ''}">${icon('clock', 11, 2)}${time}${live ? ' · 进行中' : over && !a.done ? ' · 已结束' : ''}</span>`];
+    if (ev.location) meta.push(`<span style="max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${icon('mappin', 11, 2)}${esc(ev.location)}</span>`);
+    if (ev.calName) meta.push(`<span>${esc(ev.calName)}</span>`);
+    const row = el('div', `td-row td-ev${a.done ? ' done' : ''}${over && !a.done ? ' over' : ''}`,
+      `<div class="td-check" style="--pc:${ev.color || '#0a84ff'}">${icon('check', 10, 3)}</div>
+       <span class="td-evbar" style="background:${ev.color || '#0a84ff'}"></span>
+       <div class="td-body"><div class="td-title">${esc(ev.title || '（无标题）')}</div><div class="td-meta">${meta.join('')}</div></div>`);
+    row.querySelector('.td-check').onclick = (e) => { e.stopPropagation(); setEvDone(a.key, !a.done); renderTodo(); renderBadges(); };
+    row.onclick = () => { const d = today(); H.cal.sel = ymd(d); H.cal.y = d.getFullYear(); H.cal.m = d.getMonth(); select('cal'); };
+    return row;
+  }
   function todoLists() {
     const t = ymd(new Date());
     const w = ymd(addDays(today(), 7));
@@ -594,13 +680,15 @@
     const p = H.pages.todo;
     const L = todoLists();
     const cur = L[H.todo.list] ? H.todo.list : 'today';
+    const agenda = todayAgenda();
     const keepFocus = document.activeElement && document.activeElement.id === 'td-quick';
     const keepVal = keepFocus ? document.activeElement.value : '';
     p.innerHTML = '';
     p.className = 'hub-page on todo-wrap';
     const side = el('div', 'hub-card todo-side');
     for (const [k, l] of Object.entries(L)) {
-      const n = el('div', `todo-nav${k === cur ? ' on' : ''}`, `<span class="ic" style="background:${l.c}">${icon(l.ic, 12, 2.2)}</span><span>${l.name}</span><span class="ct">${k === 'done' ? '' : l.items.length || ''}</span>`);
+      const cnt = l.items.length + (k === 'today' ? agenda.filter((a) => !a.done).length : 0);
+      const n = el('div', `todo-nav${k === cur ? ' on' : ''}`, `<span class="ic" style="background:${l.c}">${icon(l.ic, 12, 2.2)}</span><span>${l.name}</span><span class="ct">${k === 'done' ? '' : cnt || ''}</span>`);
       n.onclick = () => { H.todo.list = k; H.todo.open = ''; renderTodo(); };
       side.appendChild(n);
     }
@@ -610,7 +698,8 @@
     p.appendChild(side);
     const main = el('div', 'hub-card todo-main');
     const l = L[cur];
-    main.innerHTML = `<div class="hub-h">${l.name}<span class="sub">${cur === 'done' ? `${l.items.length} 项` : `${l.items.length} 项待完成`}</span><span class="sp"></span>${cur === 'done' && l.items.length ? '<button class="hb ghost" data-a="clear">清空</button>' : ''}</div>`;
+    const evLeft = cur === 'today' ? agenda.filter((a) => !a.done).length : 0;
+    main.innerHTML = `<div class="hub-h">${l.name}<span class="sub">${cur === 'done' ? `${l.items.length} 项` : `${l.items.length + evLeft} 项待完成`}</span><span class="sp"></span>${cur === 'done' && l.items.length ? '<button class="hb ghost" data-a="clear">清空</button>' : ''}</div>`;
     if (cur !== 'done') {
       const add = el('div', 'todo-add', `<input id="td-quick" class="hin" placeholder="添加任务，回车保存，例如「明天下午3点 交周报 !!」" maxlength="120" /><button class="hb blue icon" title="添加">${icon('plus', 13, 2.6)}</button>`);
       const chips = el('div', 'todo-chips');
@@ -645,7 +734,13 @@
       if (keepFocus) setTimeout(() => { inp.focus(); upd(); }, 0);
     }
     const list = el('div', 'hub-scroll');
-    if (!l.items.length) list.innerHTML = `<div class="hub-empty">${cur === 'done' ? '还没有完成的任务' : cur === 'today' ? '今天没有任务，好好休息' : '没有任务'}</div>`;
+    if (cur === 'today' && agenda.length) {
+      const left = agenda.filter((a) => !a.done).length;
+      list.appendChild(el('div', 'td-group', `今日日程<span style="font-weight:500">${left ? `还有 ${left} 项` : '都完成了'}</span>`));
+      // 没勾的排前面，同一组里按时间
+      agenda.slice().sort((a, b) => (a.done - b.done)).forEach((a) => list.appendChild(agendaRow(a)));
+    }
+    if (!l.items.length && !(cur === 'today' && agenda.length)) list.innerHTML = `<div class="hub-empty">${cur === 'done' ? '还没有完成的任务' : cur === 'today' ? '今天没有任务，好好休息' : '没有任务'}</div>`;
     else if (cur === 'done') l.items.slice(0, 80).forEach((t) => list.appendChild(todoRow(t)));
     else {
       const t = ymd(new Date()), tm = ymd(addDays(today(), 1));
@@ -798,7 +893,12 @@
       save('focus');
       f.round = (f.round + 1) % 4;
       const next = f.round === 0 ? 'long' : 'short';
-      showIslandAlert({ source: '专注', title: '专注完成，休息一下', body: `今天已专注 ${log[k].n} 次 · ${log[k].min} 分钟`, icon: 'timer', bg: '#ff9f0a', acc: next === 'long' ? '长休息' : '休息' });
+      const statLine = `今天已专注 ${log[k].n} 次 · ${log[k].min} 分钟`;
+      showIslandAlert({ source: '专注', title: '专注完成，休息一下', body: statLine, icon: 'timer', bg: '#ff9f0a', acc: next === 'long' ? '长休息' : '休息' });
+      // 休息时解乏（AI，设置里可关）：一句轻松的话或一个小拉伸动作，提前生成好的，不用等网络
+      window.macShell.hub('assist-relief').then((line) => {
+        if (line) showIslandAlert({ source: '休息一下', title: next === 'long' ? '长休息，起来走走' : '休息一下', body: line, icon: 'sparkle', bg: '#5e5ce6', multi: true });
+      }).catch(() => { });
       fSetMode(next, s.autoBreak !== false);
     } else {
       showIslandAlert({ source: '专注', title: '休息结束', body: '点一下开始下一个专注', icon: 'timer', bg: '#30d158', onClick: () => fSetMode('focus', true) });
@@ -886,11 +986,11 @@
     const cups = Math.ceil(w.target / w.cup);
     const wc = el('div', 'hub-card water-card');
     wc.innerHTML = `<div class="hub-h">${icon('drop', 14, 2)} 喝水<span class="sp"></span><span class="hlab">提醒</span><div class="hsw${w.on ? ' on' : ''}" data-k="on"></div></div>
-      <div class="wt-top"><div class="ring">${ringSvg(92, 8, tot / w.target, '#40c8e0')}<div class="in" style="color:#64d2ff">${icon('drop', 22, 2)}</div></div>
+      <div class="wt-mid"><div class="wt-top"><div class="ring">${ringSvg(120, 9, tot / w.target, '#40c8e0')}<div class="in" style="color:#64d2ff">${icon('drop', 28, 2)}</div></div>
         <div><div class="wt-num">${tot}<small>/ ${w.target} ml</small></div><div class="wt-sub">${tot >= w.target ? '今天的目标完成了 🎉' : `还差 ${w.target - tot} ml · 约 ${Math.ceil((w.target - tot) / w.cup)} 杯`}</div>
           <div class="hrow" style="margin-top:8px"><button class="hb blue" data-a="drink">${icon('plus', 12, 2.6)}一杯 ${w.cup} ml</button><button class="hb ghost" data-a="undo"${log.length ? '' : ' disabled'}>撤销</button></div></div></div>
       <div class="wt-cups">${Array.from({ length: Math.min(16, cups) }, (_, i) => `<i class="${i < Math.round(tot / w.cup) ? 'on' : ''}"></i>`).join('')}</div>
-      <div class="wt-log">${log.slice(-8).map((x) => { const d = new Date(x.t); return `<span>${p2(d.getHours())}:${p2(d.getMinutes())}</span>`; }).join('') || '<span style="background:none;color:var(--t3);padding:0">今天还没喝水</span>'}</div>
+      <div class="wt-log">${log.slice(-8).map((x) => { const d = new Date(x.t); return `<span>${p2(d.getHours())}:${p2(d.getMinutes())}</span>`; }).join('') || '<span style="background:none;color:var(--t3);padding:0">今天还没喝水</span>'}</div></div>
       <div class="wt-set">
         <span class="hlab">目标</span><select class="hin" data-k="target">${[1200, 1500, 1800, 2000, 2500, 3000].map((v) => `<option value="${v}"${w.target === v ? ' selected' : ''}>${v} ml</option>`).join('')}</select>
         <span class="hlab">每杯</span><select class="hin" data-k="cup">${[150, 200, 250, 300, 400, 500].map((v) => `<option value="${v}"${w.cup === v ? ' selected' : ''}>${v} ml</option>`).join('')}</select>
@@ -1097,7 +1197,7 @@
     if (want && !H.sys.timer) {
       pollPerf();
       H.sys.timer = setInterval(pollPerf, 1500);
-      pollBt(true);
+      pollBt(!H.sys.bt); // 有上次的结果先用着，后台再刷新
       H.sys.btTimer = setInterval(() => pollBt(false), 30000);
     } else if (!want && H.sys.timer) {
       clearInterval(H.sys.timer); clearInterval(H.sys.btTimer);
@@ -1132,10 +1232,12 @@
     p.className = 'hub-page on sys-wrap';
     const left = el('div', 'sys-left', '');
     left.style.cssText = 'display:flex;flex-direction:column';
+    // 圆环一打开就画成上一次读到的值（以前从 0 转上去，每次点开都像在重新加载）
+    const pr = H.sys.perf || {};
     left.innerHTML = `<div class="sys-gauges">
-        <div class="hub-card sys-g" data-g="cpu"><div class="ring">${ringSvg(78, 7, 0, '#0a84ff')}<div class="in"><div class="v">—</div></div></div><div class="k">CPU</div><div class="d"></div></div>
-        <div class="hub-card sys-g" data-g="gpu"><div class="ring">${ringSvg(78, 7, 0, '#bf5af2')}<div class="in"><div class="v">—</div></div></div><div class="k">GPU</div><div class="d"></div></div>
-        <div class="hub-card sys-g" data-g="mem"><div class="ring">${ringSvg(78, 7, 0, '#30d158')}<div class="in"><div class="v">—</div></div></div><div class="k">内存</div><div class="d"></div></div>
+        <div class="hub-card sys-g" data-g="cpu"><div class="ring">${ringSvg(78, 7, (pr.cpu >= 0 ? pr.cpu : 0) / 100, '#0a84ff')}<div class="in"><div class="v">—</div></div></div><div class="k">CPU</div><div class="d"></div></div>
+        <div class="hub-card sys-g" data-g="gpu"><div class="ring">${ringSvg(78, 7, (pr.gpu >= 0 ? pr.gpu : 0) / 100, '#bf5af2')}<div class="in"><div class="v">—</div></div></div><div class="k">GPU</div><div class="d"></div></div>
+        <div class="hub-card sys-g" data-g="mem"><div class="ring">${ringSvg(78, 7, (pr.memLoad || 0) / 100, '#30d158')}<div class="in"><div class="v">—</div></div></div><div class="k">内存</div><div class="d"></div></div>
       </div>
       <div class="hub-card sys-net" style="flex:1"><div class="hub-h">网络<span class="sp"></span><span class="sub" data-uptime></span></div>
         <div class="sys-net-row"><div><div class="k" style="color:#64b5ff">${icon('down', 11, 2.4)}下载</div><div class="v" data-net="down">—</div></div><div><div class="k" style="color:#ffb340">${icon('up', 11, 2.4)}上传</div><div class="v" data-net="up">—</div></div></div>
@@ -1208,6 +1310,12 @@
       g.clearRect(0, 0, W, Hh);
       const s = H.sys;
       const max = Math.max(64 * 1024, ...s.down, ...s.up) * 1.15;
+      // 和「活动监视器」一样先画淡淡的横格线和底线：刚打开只有几个点时，看得出是「刚开始记」，不是一截断线
+      g.lineWidth = 1 * dpr;
+      g.strokeStyle = 'rgba(255,255,255,0.06)';
+      for (let k = 1; k <= 3; k++) { const y = Math.round(Hh - 4 - (k / 4) * (Hh - 10)) + 0.5; g.beginPath(); g.moveTo(0, y); g.lineTo(W, y); g.stroke(); }
+      g.strokeStyle = 'rgba(255,255,255,0.14)';
+      g.beginPath(); g.moveTo(0, Hh - 4 + 0.5); g.lineTo(W, Hh - 4 + 0.5); g.stroke();
       const line = (arr, col, fill) => {
         if (arr.length < 2) return;
         g.beginPath();
@@ -1224,7 +1332,10 @@
 
   // ═════════════ 文件（暂存架 + 剪贴板历史） ═════════════
   async function fileIcon(p, img) {
-    if (H.icons.has(p)) { img.src = H.icons.get(p); return; }
+    if (H.icons.has(p)) { img.src = H.icons.get(p); img.classList.toggle('thumb', H.icons.get(p + '#t') === 1); return; }
+    // 图片、视频、PDF：和 macOS 一样显示内容缩略图
+    const t = window.macShell.fileThumb ? await window.macShell.fileThumb(p, 160).catch(() => '') : '';
+    if (t) { H.icons.set(p, t); H.icons.set(p + '#t', 1); img.src = t; img.classList.add('thumb'); return; }
     const u = await window.macShell.hub('file-icon', p).catch(() => '');
     if (u) { H.icons.set(p, u); img.src = u; }
   }
@@ -1375,7 +1486,7 @@
   }
 
   // ═════════════ 邮件（IMAP 收信 + 验证码） ═════════════
-  const MAIL = { data: { accounts: [], mails: [] }, providers: [], adding: false, form: { provider: 'qq' }, busy: false, err: '', open: '', body: null, filter: 'all' };
+  const MAIL = { data: { accounts: [], mails: [] }, providers: [], adding: false, form: loadDraft('mail', { provider: 'qq' }), busy: false, err: '', open: '', body: null, filter: 'all', showAcc: false };
   async function mailLoad() {
     try { MAIL.data = (await window.macShell.hub('mail-list')) || MAIL.data; } catch { }
     try { MAIL.providers = (await window.macShell.hub('mail-providers')) || []; } catch { }
@@ -1415,8 +1526,11 @@
     p.innerHTML = '';
     p.className = 'hub-page on mail-wrap';
     const accs = MAIL.data.accounts || [];
-    // 左：邮箱账号
-    const left = el('div', 'hub-card mail-side', `<div class="hub-h">邮箱<span class="sp"></span><button class="hb icon ghost" data-a="add" title="添加邮箱">${icon('plus', 13, 2.4)}</button></div>`);
+    // 连好了以后账号收起来，整块都给邮件；点右上角的「邮箱」按钮再展开账号（和 Mac 邮件把邮箱栏收起来一样）
+    const sideOn = !accs.length || MAIL.adding || MAIL.showAcc;
+    const left = el('div', 'hub-card mail-side', `<div class="hub-h">邮箱<span class="sp"></span><button class="hb icon ghost" data-a="add" title="添加邮箱">${icon('plus', 13, 2.4)}</button>${accs.length ? `<button class="hb icon ghost" data-a="fold" title="收起">${icon('back', 13, 2.2)}</button>` : ''}</div>`);
+    const fold = left.querySelector('[data-a="fold"]');
+    if (fold) fold.onclick = () => { MAIL.showAcc = false; MAIL.adding = false; MAIL.err = ''; renderMail(); };
     left.querySelector('[data-a="add"]').onclick = () => { MAIL.adding = !MAIL.adding; MAIL.err = ''; renderMail(); };
     const al = el('div', 'hub-scroll');
     if (MAIL.adding || !accs.length) al.appendChild(mailForm(accs.length > 0));
@@ -1435,17 +1549,21 @@
       al.appendChild(row);
     });
     left.appendChild(al);
-    p.appendChild(left);
+    if (sideOn) p.appendChild(left);
     // 右：收件箱 / 正文
     const right = el('div', 'hub-card mail-main');
     p.appendChild(right);
     if (MAIL.open) { mailReader(right); return; }
-    const mails = (MAIL.data.mails || []).filter((m) => MAIL.filter === 'all' || m.code);
+    const mails = (MAIL.data.mails || []).filter((m) => MAIL.filter === 'all' || m.code || m.isCode);
     const unread = (MAIL.data.mails || []).filter((m) => !m.read).length;
-    right.innerHTML = `<div class="hub-h">收件箱<span class="sub">${unread ? `${unread} 封未读` : ''}</span><span class="sp"></span>
+    const accErr = accs.some((a) => a.error);
+    const accBtn = accs.length && !sideOn ? `<button class="hb ghost mail-accbtn" data-a="accs" title="${esc(accs.map((a) => a.email).join('\n'))}">${accErr ? '<i class="dot"></i>' : ''}${icon('envelope', 12, 2)}${accs.length > 1 ? `${accs.length} 个邮箱` : esc(accs[0].email.split('@')[0])}</button>` : '';
+    right.innerHTML = `<div class="hub-h">${accBtn}收件箱<span class="sub">${unread ? `${unread} 封未读` : ''}</span><span class="sp"></span>
       <div class="hseg" data-k="f"><span data-f="all" class="${MAIL.filter === 'all' ? 'on' : ''}">全部</span><span data-f="code" class="${MAIL.filter === 'code' ? 'on' : ''}">验证码</span></div>
       <button class="hb ghost" data-a="readall"${unread ? '' : ' disabled'}>全部已读</button><button class="hb icon ghost" data-a="ref" title="立即收信">${icon('reset', 13, 2)}</button></div>`;
     right.querySelectorAll('[data-f]').forEach((s) => { s.onclick = () => { MAIL.filter = s.dataset.f; renderMail(); }; });
+    const ab = right.querySelector('[data-a="accs"]');
+    if (ab) ab.onclick = () => { MAIL.showAcc = true; renderMail(); };
     right.querySelector('[data-a="readall"]').onclick = () => window.macShell.hub('mail-markall');
     right.querySelector('[data-a="ref"]').onclick = () => { window.macShell.hub('mail-refresh'); toast('正在收信…'); };
     const list = el('div', 'hub-scroll');
@@ -1491,24 +1609,25 @@
     form.innerHTML = `<div class="hlab" style="white-space:normal;line-height:1.5">${esc(pv.help || '')}</div>
       <select class="hin" data-k="provider">${MAIL.providers.map((x) => `<option value="${x.key}"${x.key === f.provider ? ' selected' : ''}>${esc(x.name)}</option>`).join('')}</select>
       <input class="hin" data-k="email" placeholder="邮箱地址" value="${esc(f.email || '')}" />
-      <input class="hin" data-k="pass" type="password" placeholder="授权码 / 应用专用密码" value="" />
+      <input class="hin" data-k="pass" type="password" placeholder="授权码 / 应用专用密码" value="${esc(f.pass || '')}" />
       ${f.provider === 'custom' ? `<div class="hrow"><input class="hin" data-k="host" placeholder="IMAP 服务器" value="${esc(f.host || '')}" style="flex:1" /><input class="hin" data-k="port" placeholder="993" value="${esc(f.port || '993')}" style="width:56px" /></div>` : ''}
       ${MAIL.err ? `<div class="mail-err">${esc(MAIL.err)}</div>` : ''}
       <div class="hrow">${cancellable ? '<button class="hb" data-a="cancel">取消</button>' : ''}<span style="flex:1"></span><button class="hb blue" data-a="ok"${MAIL.busy ? ' disabled' : ''}>${MAIL.busy ? '正在登录…' : '添加'}</button></div>
       <div class="hlab" style="white-space:normal;font-size:10.5px;color:var(--t3)">授权码加密保存在这台电脑上；只读取收件箱，不会改动服务器上的邮件。</div>`;
     const v = (k) => { const i = form.querySelector(`[data-k="${k}"]`); return i ? i.value.trim() : ''; };
-    form.querySelector('[data-k="provider"]').onchange = (e) => { MAIL.form = { ...f, email: v('email'), provider: e.target.value }; renderMail(); };
+    bindDraft(form, 'mail', f);
+    form.querySelector('[data-k="provider"]').onchange = (e) => { MAIL.form = { ...f, provider: e.target.value }; saveDraft('mail', MAIL.form); renderMail(); };
     const c = form.querySelector('[data-a="cancel"]');
     if (c) c.onclick = () => { MAIL.adding = false; MAIL.err = ''; renderMail(); };
     const ok = async () => {
       if (MAIL.busy) return;
       const cfg = { provider: f.provider, email: v('email'), pass: form.querySelector('[data-k="pass"]').value, host: v('host'), port: v('port') };
-      MAIL.form = { provider: f.provider, email: cfg.email, host: cfg.host, port: cfg.port };
+      MAIL.form = { ...f, provider: f.provider, email: cfg.email, host: cfg.host, port: cfg.port, pass: cfg.pass };
       MAIL.busy = true; MAIL.err = '';
       renderMail();
       const r = await window.macShell.hub('mail-add', cfg).catch((e) => ({ ok: false, error: String(e) }));
       MAIL.busy = false;
-      if (r && r.ok) { MAIL.adding = false; MAIL.form = { provider: f.provider }; toast('邮箱已添加，正在收信'); await mailLoad(); }
+      if (r && r.ok) { MAIL.adding = false; MAIL.form = { provider: f.provider }; clearDraft('mail'); toast('邮箱已添加，正在收信'); await mailLoad(); }
       else MAIL.err = (r && r.error) || '添加失败';
       renderMail();
     };
@@ -1518,7 +1637,7 @@
   }
 
   // ═════════════ AI 额度 ═════════════
-  const AI = { list: null, kinds: [], adding: false, busy: false, err: '', form: { kind: 'deepseek' }, loading: false };
+  const AI = { list: null, kinds: [], adding: false, busy: false, err: '', form: loadDraft('ai', { kind: 'deepseek' }), loading: false };
   async function aiLoad(force) {
     if (AI.loading) return;
     AI.loading = true;
@@ -1551,6 +1670,8 @@
     p.className = 'hub-page on ai-wrap';
     if (!AI.list) { p.appendChild(el('div', 'hub-card', '<div class="hub-empty">读取中…</div>')); aiLoad(false); return; }
     const grid = el('div', 'ai-grid hub-scroll');
+    if (!MM.st) window.macShell.hub('assist-status').then((st) => { MM.st = st || {}; if (visible('ai')) renderAi(); }).catch(() => { });
+    grid.appendChild(mmCard());
     for (const s of AI.list) {
       const card = el('div', `hub-card ai-card ${s.kind}`);
       if (s.kind === 'codex') {
@@ -1596,11 +1717,12 @@
       add.classList.add('open');
       add.innerHTML = `<div class="hub-h">添加 API 余额</div>
         <select class="hin" data-k="kind">${AI.kinds.map((k) => `<option value="${k.key}"${k.key === f.kind ? ' selected' : ''}>${esc(k.name)}</option>`).join('')}</select>
-        <input class="hin" data-k="name" placeholder="名字（可选，比如「工作账号」）" />
-        <input class="hin" data-k="key" type="password" placeholder="API Key" />
+        <input class="hin" data-k="name" placeholder="名字（可选，比如「工作账号」）" value="${esc(f.name || '')}" />
+        <input class="hin" data-k="key" type="password" placeholder="API Key" value="${esc(f.key || '')}" />
         ${AI.err ? `<div class="mail-err">${esc(AI.err)}</div>` : ''}
         <div class="hrow"><button class="hb" data-a="cancel">取消</button><span style="flex:1"></span><button class="hb blue" data-a="ok"${AI.busy ? ' disabled' : ''}>${AI.busy ? '查询中…' : '添加'}</button></div>`;
-      add.querySelector('[data-k="kind"]').onchange = (e) => { AI.form.kind = e.target.value; };
+      bindDraft(add, 'ai', f);
+      add.querySelector('[data-k="kind"]').onchange = (e) => { AI.form.kind = e.target.value; saveDraft('ai', AI.form); };
       add.querySelector('[data-a="cancel"]').onclick = (e) => { e.stopPropagation(); AI.adding = false; renderAi(); };
       const ok = async () => {
         if (AI.busy) return;
@@ -1609,12 +1731,178 @@
         renderAi();
         const r = await window.macShell.hub('ai-add', cfg).catch((e) => ({ ok: false, error: String(e) }));
         AI.busy = false;
-        if (r && r.ok) { AI.adding = false; toast('已添加'); aiLoad(true); } else { AI.err = (r && r.error) || '添加失败'; renderAi(); }
+        if (r && r.ok) { AI.adding = false; AI.form = { kind: AI.form.kind }; clearDraft('ai'); toast('已添加'); aiLoad(true); } else { AI.err = (r && r.error) || '添加失败'; renderAi(); }
       };
       add.querySelector('[data-a="ok"]').onclick = ok;
       add.addEventListener('keydown', (e) => { if (e.key === 'Enter' && e.target.tagName === 'INPUT') ok(); });
     }
     grid.appendChild(add);
+    p.appendChild(grid);
+  }
+
+  // ── 每日简报：今天的天气、日程、到期待办（都是本机已有的数据），交给 MiniMax 写成一两句 ──
+  function briefCtx() {
+    const now = new Date();
+    const wx = H.wx && H.wx.res && H.wx.res.ok ? H.wx.res : null;
+    const city = (H.data.weather || {}).city;
+    let weather = '';
+    if (wx && wx.current) {
+      const d0 = (wx.daily || [])[0] || {};
+      weather = `${city && city.name ? city.name + ' ' : ''}${wxInfo(wx.current.code, wx.current.isDay).t}，现在 ${Math.round(wx.current.temp)}°，今天 ${Math.round(d0.min)}~${Math.round(d0.max)}°${d0.pop != null ? `，降水概率 ${d0.pop}%` : ''}`;
+    }
+    const events = eventsOn(now).map((e) => `${e.allDay ? '全天' : e.start || ''} ${e.title || ''}`.trim());
+    const t = ymd(now);
+    const todosList = todos().filter((x) => !x.done && x.due && x.due <= t).map((x) => `${x.due < t ? '（已过期）' : ''}${x.time ? x.time + ' ' : ''}${x.text}`);
+    return { weather, events, todos: todosList };
+  }
+  function showBrief(text) {
+    const h = new Date().getHours();
+    showIslandAlert({ source: '今日简报', title: h < 11 ? '早上好' : h < 14 ? '中午好' : h < 18 ? '下午好' : '晚上好', body: text, icon: 'sparkle', bg: '#5e5ce6', multi: true, ms: 9000, onClick: () => { setExpanded(true, 'home'); select('cal'); } });
+  }
+
+  // ── 「AI」页最上面的 MiniMax 卡片：在这里填 Key、测试、开关每日简报 / 休息时解乏，还能马上试一下 ──
+  const MM = { st: null, msg: '', busy: '' };
+  function mmCard() {
+    const s = (state && state.settings) || {};
+    const st = MM.st || {};
+    const card = el('div', 'hub-card ai-card mm-card');
+    card.innerHTML = `<div class="hub-h"><span class="ai-logo" style="background:#5e5ce6">${icon('sparkle', 13, 2)}</span>灵动岛 AI<span class="ai-tag">MiniMax</span><span class="sp"></span>
+        <span class="hlab">每日简报</span><div class="hsw${s.aiBrief !== false ? ' on' : ''}" data-k="aiBrief"></div>
+        <span class="hlab" style="margin-left:10px">休息时解乏</span><div class="hsw${s.aiRelief !== false ? ' on' : ''}" data-k="aiRelief"></div></div>
+      <div class="hlab" style="white-space:normal;line-height:1.55">每天第一次用电脑时，用一两句话说今天的天气、日程和待办；番茄钟专注结束休息时，给一句轻松的话或一个小拉伸动作。用你自己的 MiniMax API Key，加密存在这台电脑上。</div>
+      <div class="hrow" style="gap:6px">
+        <input class="hin" data-k="key" type="password" spellcheck="false" autocomplete="off" style="flex:1" placeholder="${st.hasKey ? `已保存（${esc(st.masked)}），要换就粘贴新的` : '在这里粘贴 MiniMax API Key'}" />
+        <button class="hb blue" data-a="save">保存</button>
+        <button class="hb ghost" data-a="test"${st.hasKey ? '' : ' disabled'}>测试</button>
+      </div>
+      <div class="hrow" style="gap:6px">
+        <button class="hb ghost" data-a="brief"${st.hasKey ? '' : ' disabled'}>${MM.busy === 'brief' ? '正在写…' : '现在来一份简报'}</button>
+        <button class="hb ghost" data-a="relief"${st.hasKey ? '' : ' disabled'}>${MM.busy === 'relief' ? '正在写…' : '来一句解乏'}</button>
+        <span class="sp"></span>
+        ${st.hasKey ? '' : '<button class="hb ghost" data-a="get">没有 Key？去创建</button>'}
+      </div>
+      ${MM.msg ? `<div class="ai-foot" style="white-space:normal">${MM.msg}</div>` : ''}`;
+    card.querySelectorAll('.hsw[data-k]').forEach((sw) => { sw.onclick = () => { const k = sw.dataset.k; const on = !sw.classList.contains('on'); sw.classList.toggle('on', on); window.macShell.updateSettings({ [k]: on }); }; });
+    const inp = card.querySelector('[data-k="key"]');
+    const saveKey = async () => {
+      const v = inp.value.trim();
+      if (!v) { inp.focus(); return; }
+      MM.st = await window.macShell.hub('assist-key', v);
+      MM.msg = '已保存，点「测试」看看能不能连上';
+      renderAi();
+    };
+    card.querySelector('[data-a="save"]').onclick = saveKey;
+    inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') saveKey(); });
+    const run = async (kind) => {
+      if (MM.busy) return;
+      MM.busy = kind; MM.msg = kind === 'test' ? '正在连接 MiniMax…' : ''; renderAi();
+      let r = null;
+      try {
+        if (kind === 'test') r = await window.macShell.hub('assist-test');
+        else if (kind === 'brief') r = await window.macShell.hub('assist-brief-now', briefCtx());
+        else r = await window.macShell.hub('assist-relief-now');
+      } catch (e) { r = { ok: false, error: String(e) }; }
+      MM.busy = '';
+      if (!r || !r.ok) MM.msg = `<span style="color:#ff6961">没成功</span>：${esc((r && r.error) || '未知错误')}`;
+      else if (kind === 'test') MM.msg = `<span style="color:#30d158">连接正常</span> · MiniMax 回复：${esc(r.text)}`;
+      else {
+        MM.msg = `<span style="color:#30d158">${kind === 'brief' ? '今日简报' : '解乏'}</span>：${esc(r.text)}`;
+        setExpanded(false); // 收起来看灵动岛弹出的样子
+        setTimeout(() => (kind === 'brief' ? showBrief(r.text) : showIslandAlert({ source: '休息一下', title: '休息一下', body: r.text, icon: 'sparkle', bg: '#5e5ce6', multi: true })), 450);
+      }
+      renderAi();
+    };
+    card.querySelector('[data-a="test"]').onclick = () => run('test');
+    card.querySelector('[data-a="brief"]').onclick = () => run('brief');
+    card.querySelector('[data-a="relief"]').onclick = () => run('relief');
+    const g = card.querySelector('[data-a="get"]');
+    if (g) g.onclick = () => window.macShell.hub('open-url', 'https://platform.minimaxi.com/user-center/basic-information/interface-key');
+    return card;
+  }
+
+  // ═════════════ 消息板块：从 Windows 系统通知里读聊天软件的消息（不读聊天窗口），按应用分组，每个应用最近几条 ═════════════
+  const CHAT_RE = /(weixin|wechat|微信|\bqq\b|tencent\.qq|\btim\b|wxwork|企业微信|feishu|lark|飞书|dingtalk|钉钉|teams|telegram|slack|discord|whatsapp|\bline\b|signal|skype|messenger|kakao)/i;
+  const CHAT_STYLE = [[/weixin|wechat|微信/i, '微信', '#07c160'], [/wxwork|企业微信/i, '企业微信', '#2f7ff5'], [/\bqq\b|tencent\.qq|\btim\b/i, 'QQ', '#12b7f5'], [/feishu|lark|飞书/i, '飞书', '#3370ff'], [/dingtalk|钉钉/i, '钉钉', '#1677ff'], [/teams/i, 'Teams', '#5b5fc7'], [/telegram/i, 'Telegram', '#2aabee'], [/slack/i, 'Slack', '#611f69'], [/discord/i, 'Discord', '#5865f2'], [/whatsapp/i, 'WhatsApp', '#25d366']];
+  const MB = { byApp: new Map(), lastContent: new Map() }; // 应用名 -> { info, items, iconPath, unseen }
+  function chatInfo(n) {
+    const k = `${n.source || ''} ${n.aumid || ''}`;
+    if (!CHAT_RE.test(k)) return null;
+    const st = CHAT_STYLE.find(([re]) => re.test(k));
+    return st ? { name: st[1], c: st[2] } : { name: n.source || '消息', c: '#34c759' };
+  }
+  function mbAdd(n, fresh) {
+    const ci = chatInfo(n);
+    if (!ci) return null;
+    let g = MB.byApp.get(ci.name);
+    if (!g) { g = { info: ci, items: [], iconPath: '', unseen: 0 }; MB.byApp.set(ci.name, g); }
+    if (n.iconPath) g.iconPath = n.iconPath;
+    if (!g.items.some((x) => x.id === n.id)) {
+      g.items.push(n);
+      g.items.sort((a, b) => (b.time || 0) - (a.time || 0));
+      if (g.items.length > 20) g.items.length = 20;
+      if (fresh) g.unseen += 1;
+    }
+    return g;
+  }
+  // 主进程推来的整份系统通知（打开时有历史）
+  function onWinNotifList(list) {
+    (Array.isArray(list) ? list : []).forEach((n) => mbAdd(n, false));
+    if (visible('msg')) renderMsgBoard();
+  }
+  // 新来的一条：聊天软件的就由灵动岛弹「谁：说了什么」（不再右上角弹横幅，免得同一条出现两次），返回 true
+  function onWinNotif(n) {
+    if (!n || n.update) return false;
+    const g = mbAdd(n, true);
+    if (!g) return false;
+    MB.lastContent.set(g.info.name, Date.now());
+    renderBadges();
+    if (visible('msg')) { g.unseen = 0; renderMsgBoard(); renderBadges(); }
+    const appKey = (MSG_APPS.find((a) => a.name === g.info.name) || {}).key;
+    if (!msgPrefs().on || (appKey && msgPrefs()[appKey] === false)) return false;
+    if (typeof IS_SECONDARY !== 'undefined' && IS_SECONDARY) return false;
+    const pic = n.avatarPath || n.iconPath || g.iconPath;
+    const body = String(n.body || '').replace(/\s+/g, ' ').trim() || '新消息';
+    showIslandAlert({ source: g.info.name, title: n.title || g.info.name, body, icon: 'chat', bg: g.info.c, thumb: pic ? window.macShell.fileUrl(pic) : '', acc: g.info.name, multi: body.length > 22, ms: body.length > 22 ? 6000 : 0, onClick: () => mbOpen(g, n) });
+    return true;
+  }
+  function mbOpen(g, n) {
+    g.unseen = 0;
+    renderBadges();
+    if (expanded) setExpanded(false);
+    // 点系统通知本身（应用会打开对应的会话）；不行就打开应用
+    if (n && n.wn && typeof openAlert === 'function') { openAlert(n); return; }
+    const u = msgList().find((x) => x.app.name === g.info.name);
+    if (u) msgOpen(u);
+  }
+  function renderMsgBoard() {
+    const p = H.pages.msg;
+    if (!p) return;
+    p.innerHTML = '';
+    p.className = 'hub-page on msg-wrap';
+    MB.byApp.forEach((g) => { g.unseen = 0; });
+    renderBadges();
+    const groups = [...MB.byApp.values()].sort((a, b) => ((b.items[0] || {}).time || 0) - ((a.items[0] || {}).time || 0));
+    const flashing = msgList().filter((u) => !MB.byApp.has(u.app.name));
+    const grid = el('div', 'msg-grid hub-scroll');
+    for (const g of groups) {
+      const card = el('div', 'hub-card msg-card');
+      const ic = g.iconPath ? `<img src="${window.macShell.fileUrl(g.iconPath)}" alt="" draggable="false" />` : `<span class="msg-ic" style="background:${g.info.c}">${icon('chat', 13, 2)}</span>`;
+      card.innerHTML = `<div class="hub-h"><span class="msg-app">${ic}</span>${esc(g.info.name)}<span class="sub">${g.items.length} 条</span><span class="sp"></span><button class="hb ghost" data-a="open" style="height:20px;font-size:11px">打开</button></div>
+        <div class="msg-items">${g.items.slice(0, 4).map((n, i) => `<div class="msg-item" data-i="${i}"><div class="msg-top"><b>${esc(n.title || g.info.name)}</b><span>${esc(relTime(n.time))}</span></div><div class="msg-body">${esc(String(n.body || '').replace(/\s+/g, ' ').trim() || '新消息')}</div></div>`).join('')}</div>`;
+      card.querySelector('[data-a="open"]').onclick = () => mbOpen(g, g.items[0]);
+      card.querySelectorAll('.msg-item').forEach((it) => { it.onclick = () => mbOpen(g, g.items[Number(it.dataset.i)]); });
+      grid.appendChild(card);
+    }
+    for (const u of flashing) {
+      const card = el('div', 'hub-card msg-card');
+      card.innerHTML = `<div class="hub-h"><span class="msg-app">${msgIconHtml(u, 18)}</span>${esc(msgLabel(u))}<span class="sp"></span><button class="hb ghost" data-a="open" style="height:20px;font-size:11px">打开</button></div>
+        <div class="hub-empty" style="padding:10px 0;text-align:left">有新消息<br><span style="font-size:11px">它没有发 Windows 通知，看不到内容（MacGlass 不读聊天窗口）</span></div>`;
+      card.querySelector('[data-a="open"]').onclick = () => msgOpen(u);
+      grid.appendChild(card);
+    }
+    if (!groups.length && !flashing.length) {
+      grid.appendChild(el('div', 'hub-card msg-card msg-empty', `<div class="hub-empty">还没有消息<br><span style="font-size:11px;line-height:1.6">微信、QQ、飞书等来消息时，最新几条会按应用列在这里。<br>内容来自 Windows 系统通知，MacGlass 不读聊天窗口；<br>软件没有发系统通知时（比如关掉了桌面通知），只会提示「有新消息」。</span></div>`));
+    }
     p.appendChild(grid);
   }
 
@@ -1658,6 +1946,14 @@
     M.unread.set(k, u);
     msgChanged();
     if (typeof IS_SECONDARY !== 'undefined' && IS_SECONDARY) return;
+    // 同一条消息常常既有系统通知（带内容）又让托盘图标闪：等一下，带内容的已经弹过就不再弹「有新消息」
+    const shownContent = () => Date.now() - (MB.lastContent.get(app.name) || 0) < 5000;
+    if (shownContent()) return;
+    // 这个应用发过带内容的系统通知（QQ、飞书…打开了系统通知）：多等一会儿，内容常常比托盘闪烁晚到一两秒，到了就只弹内容
+    const sendsContent = MB.byApp.has(app.name);
+    setTimeout(() => { if (!shownContent() && M.unread.has(k)) msgAlertPlain(app, u); }, sendsContent ? 2600 : 1200);
+  }
+  function msgAlertPlain(app, u) {
     showIslandAlert({ source: app.name, title: msgLabel(u), body: '有新消息', icon: 'chat', bg: app.c, acc: '点按打开', thumb: (() => { const ic = msgTrayIcon(u); const t = ic && M.tray.get(ic.id); return (t && t.restPng) || '' ; })(), onClick: () => msgOpen(u) });
   }
   function msgClear(k) { if (M.unread.delete(k)) msgChanged(); }
@@ -1766,6 +2062,16 @@
     if (window.macShell.onHubMailNew) window.macShell.onHubMailNew(mailOnNew);
     mailLoad().then(renderBadges);
     if (window.macShell.onHubKey) window.macShell.onHubKey(onKeyState);
+    // 设置页改了专注 / 喝水 / 天气：跟着变（计时没在走时专注时长马上生效）
+    if (window.macShell.onHubData) {
+      window.macShell.onHubData((m) => {
+        if (!m || !m.key) return;
+        H.data[m.key] = m.value;
+        if (m.key === 'focus' && !H.focus.running) fSetMode(H.focus.mode, false);
+        if (m.key === 'weather') loadWeather(true);
+        if (visible(H.tab)) select(H.tab);
+      });
+    }
     if (window.macShell.onHubNet) window.macShell.onHubNet(onNet);
     if (window.macShell.onHubClip) window.macShell.onHubClip((list) => { H.clips = list || []; if (visible('files')) { const l = document.querySelector('#hub-files .clip-card .hub-scroll'); if (l) { const cc = document.querySelector('#hub-files .clip-card [data-a="clear"]'); if (!cc && H.clips.length) renderFiles(); else paintClips(l); } } });
     const s = fset();
@@ -1776,6 +2082,25 @@
     if (!H.pages[H.tab]) H.tab = 'cal';
     H.lastWaterAlert = Date.now(); // 喝水提醒：开机 / 启动后满一个间隔才第一次提醒
     H.ready = true;
+    // 每日简报（AI，设置里可关）：每天第一次用电脑（早上 6 点以后）时，灵动岛用一两句话说今天的天气、日程和待办
+    const briefTick = async () => {
+      try {
+        if (!(await window.macShell.hub('assist-brief-due'))) return;
+        const r = await window.macShell.hub('assist-brief', briefCtx());
+        if (r && r.ok && r.text) showBrief(r.text);
+      } catch { }
+    };
+    setTimeout(() => { loadWeather(false); setTimeout(briefTick, 6000); }, 8000);
+    setInterval(briefTick, 2 * 60 * 1000);
+    // 后台先读一次系统数据（CPU 要两次采样才有数），第一次点开「系统」页就有内容，不用等
+    // 启动后读系统数据的后台进程可能还没好：没读到就每 3 秒再试，最多 10 次；CPU 要隔一会儿再读一次才准
+    let warm = 0;
+    const warmUp = async () => {
+      await pollPerf();
+      if (H.sys.perf) { setTimeout(pollPerf, 1600); if (!H.sys.bt) pollBt(false); return; }
+      if (++warm < 10) setTimeout(warmUp, 3000);
+    };
+    setTimeout(warmUp, 4000);
     select(H.tab);
     renderBadges();
     setInterval(checkReminders, 15000);
@@ -1804,7 +2129,7 @@
     else if (H.tab === 'files') renderFiles();
   }
   window.Hub = {
-    init, select, onOpen, onClose, onState, onMedia: renderNp, focusToggle: fToggle, focusReset: fReset, tab: () => H.tab, debug: () => H,
+    init, select, onOpen, onClose, onState, onMedia: renderNp, onWinNotif, onWinNotifList, focusToggle: fToggle, focusReset: fReset, tab: () => H.tab, debug: () => H,
     // 消息提醒：menubar.js 收到托盘图标时调；island.js 拿未读列表画紧凑态
     onTrayIcons: msgOnTrayIcons, unread: msgList, openMsg: msgOpen, msgIcon: msgIconHtml, msgLabel, msgDebug: () => M,
   };

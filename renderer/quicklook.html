@@ -47,10 +47,10 @@
       flex-direction: column;
       overflow: hidden;
       background: var(--win-bg);
-      box-shadow: 0 0 0 1px var(--border), 0 8px 24px rgba(0, 0, 0, 0.42), 0 1px 4px rgba(0, 0, 0, 0.25);
+      box-shadow: 0 0 0 1px var(--border), 0 4px 8px rgba(0, 0, 0, 0.36), 0 1px 3px rgba(0, 0, 0, 0.25); /* 只有 12px 留边：阴影不能超出，超出会被切成一块黑边 */
       transform-origin: 50% 50%;
     }
-    body.theme-light .ql-window { box-shadow: 0 0 0 0.5px var(--border), 0 8px 24px rgba(0, 0, 0, 0.2), 0 1px 4px rgba(0, 0, 0, 0.1); }
+    body.theme-light .ql-window { box-shadow: 0 0 0 0.5px var(--border), 0 4px 8px rgba(0, 0, 0, 0.16), 0 1px 3px rgba(0, 0, 0, 0.1); }
     .ql-window.opening { animation: qlOpen 0.24s cubic-bezier(0.2, 0.9, 0.3, 1.06); }
     .ql-window.closing { animation: qlClose 0.15s ease-in forwards; }
     @keyframes qlOpen {

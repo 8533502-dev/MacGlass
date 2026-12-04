@@ -519,10 +519,20 @@ namespace MacGlassBridge
                 int height = w.B - w.T;
                 int maxH = mon.B - bar + (v.T - w.T) + (w.B - v.B);
                 uint flags = 0x0004 /* NOZORDER */ | 0x0010 /* NOACTIVATE */ | 0x0200 /* NOOWNERZORDER */ | 0x4000 /* ASYNCWINDOWPOS */;
-                if (height > maxH && maxH > 100)
-                    SetWindowPos(h, IntPtr.Zero, w.L, w.T + dy, w.R - w.L, maxH, flags);
-                else
-                    SetWindowPos(h, IntPtr.Zero, w.L, w.T + dy, 0, 0, flags | 0x0001 /* NOSIZE */);
+                // 按这个窗口自己的 DPI 坐标模式挪（老程序跨在缩放不同的两块屏上时，用我们的物理坐标挪会往旁边跳）
+                double ppu = DpiCtx.PhysPerUnit(h);
+                IntPtr oldCtx = DpiCtx.Enter(h);
+                try
+                {
+                    RC u;
+                    if (!GetWindowRect(h, out u)) u = w;
+                    int udy = (int)Math.Round(dy / ppu), umaxH = (int)Math.Round(maxH / ppu);
+                    if (height > maxH && maxH > 100)
+                        SetWindowPos(h, IntPtr.Zero, u.L, u.T + udy, u.R - u.L, umaxH, flags);
+                    else
+                        SetWindowPos(h, IntPtr.Zero, u.L, u.T + udy, 0, 0, flags | 0x0001 /* NOSIZE */);
+                }
+                finally { DpiCtx.Leave(oldCtx); }
             }
         }
     }
