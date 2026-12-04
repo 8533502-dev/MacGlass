@@ -48,19 +48,23 @@ MacGlass 不是一套主题皮肤：它接管了 Windows 的整个桌面外壳�
 <table>
 <tr>
 <td width="50%"><img src="docs/images/genie.gif" alt="神奇效果"><br><b>神奇效果</b>：最小化、还原、从菜单栏图标展开，窗口都像 Mac 一样流进流出程序坞。用 WebGL2 实时把窗口截图变形成 128 行网格，每秒 60 帧</td>
-<td width="50%"><img src="docs/images/island.gif" alt="灵动岛"><br><b>灵动岛</b>：正在播放、计时、提醒、下载完成、文件中转。悬停会微微鼓起，点开时宽、高、圆角一起弹性展开，用的是 iPhone 那种带回弹的弹簧动画</td>
+<td width="50%"><img src="docs/images/dock.gif" alt="程序坞"><br><b>程序坞</b>：鼠标划过时图标像 Mac 一样放大，正在运行的应用下面有小圆点，最小化的窗口收进右边</td>
 </tr>
 <tr>
-<td><img src="docs/images/launchpad.jpg" alt="启动台"><br><b>启动台</b>：自动收集你装的所有应用，系统自带的收进「Windows」文件夹，支持搜索和翻页</td>
-<td><img src="docs/images/control-center.jpg" alt="控制中心"><br><b>控制中心</b> 和 <b>菜单栏托盘</b>：音量、媒体、勿扰都在这里；应用的托盘图标搬进菜单栏，右键弹出的是 Mac 样式的菜单</td>
+<td><img src="docs/images/island.gif" alt="灵动岛"><br><b>灵动岛</b>：QQ、飞书等发来的消息直接在岛上显示是谁、说了什么；有未读消息的应用，小图标一直并排留在岛上。也显示正在播放、计时、下载完成、文件中转</td>
+<td><img src="docs/images/mission.gif" alt="调度中心"><br><b>调度中心</b>（F3）：所有窗口平铺开，鼠标指到哪个就亮哪个，点一下切过去</td>
 </tr>
 <tr>
-<td><img src="docs/images/spotlight.jpg" alt="聚焦搜索"><br><b>聚焦搜索</b>（Alt + 空格）：打拼音就能搜到应用（weixin、wx 都行，多音字也认），可以直接算算式，还能翻剪贴板历史</td>
+<td><img src="docs/images/launchpad.gif" alt="启动台"><br><b>启动台</b>：自动收集你装的所有应用，按类型排好，系统自带的收进文件夹，支持搜索、分类和翻页</td>
+<td><img src="docs/images/spotlight.gif" alt="聚焦搜索"><br><b>聚焦搜索</b>（Alt + 空格）：打字或拼音就能搜到应用（weixin、wx 都行，多音字也认），回车直接打开；还能算算式、翻剪贴板历史</td>
+</tr>
+<tr>
+<td><img src="docs/images/control-center.gif" alt="控制中心"><br><b>控制中心</b> 和 <b>菜单栏托盘</b>：Wi-Fi、蓝牙、亮度、音量、正在播放都在这里；应用的托盘图标搬进菜单栏，右键弹出的是 Mac 样式的菜单</td>
+<td><img src="docs/images/settings.gif" alt="设置"><br><b>设置</b>：照 macOS 的系统设置做的；外观里切浅色、深色，菜单栏、程序坞、窗口一起换</td>
+</tr>
+<tr>
 <td><img src="docs/images/widgets.jpg" alt="桌面小组件"><br><b>桌面小组件</b>：时钟、世界时钟、日历、月历、天气、提醒事项、备忘录、正在播放、照片、常用应用、最近使用、电池与系统。和 Mac 一样从小组件库拖到桌面，右键换尺寸</td>
-</tr>
-<tr>
-<td><img src="docs/images/notifications.jpg" alt="通知"><br><b>通知</b>：微信、邮件、日历……所有应用的消息都从右上角弹出 Mac 样式的横幅，之后留在通知中心，按应用叠成一摞。Windows 自己的弹窗不再出现</td>
-<td><img src="docs/images/desktop.jpg" alt="桌面"><br><b>整个桌面</b>：菜单栏、灵动岛、小组件、程序坞一起换上；窗口全部收起时，菜单栏显示「访达」，小组件恢复彩色</td>
+<td><img src="docs/images/notifications.jpg" alt="通知"><br><b>通知</b>：邮件、日历……应用的系统通知都从右上角弹出 Mac 样式的横幅，之后留在通知中心，按应用叠成一摞。Windows 自己的弹窗不再出现</td>
 </tr>
 </table>
 
