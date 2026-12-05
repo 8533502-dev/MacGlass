@@ -1,0 +1,9 @@
+{
+  "version": "1.2.0",
+  "publishedAt": "2026-12-05T07:20:24.463Z",
+  "notes": "MacGlass 1.2.0\n\n- 开始菜单换成 MacGlass 自己的：搜索应用 / 设置 / 文件、已固定、全部应用、推荐、电源；单按 Win 键也打开它\n- 控制中心：声音里能切换输出设备；Wi-Fi 列出网络、能直接连接；蓝牙列出已配对设备\n- Alt+Tab 用 MacGlass 的切换器，按最近使用排序\n- Win+D 显示桌面：窗口一起缩进程序坞，再按一次一起回来\n- 菜单栏：右上角图标可定制；隐藏 / 隐藏其他 / 全部显示；音量图标按音量分档\n- 冲突提示能回看：设置 →「冲突与兼容」写清原因和解决办法，能一键退出冲突软件\n- 启动、退出不再闪屏，Windows 任务栏平滑滑出滑入\n- 全屏 / 无边框游戏里碰屏幕边缘，不再弹出程序坞、菜单栏或退回桌面\n- 新增大号时钟小组件；桌面右键菜单点外面就关\n- 程序坞右键「再开一个」；启动台一个软件一个图标\n- 一大批稳定性修复",
+  "downloadUrl": "https://github.com/8533502-dev/MacGlass/releases/download/v1.2.0/macglass-1.2.0.zip",
+  "sha256": "33f128981e6fa35ca7531a23d83124cd22710a33beb3e06bf4ef74e4b9b91c48",
+  "size": 1485064,
+  "signature": "FEFAQaZbkeBFBjWGtQ33Ah1mXFt644wKKotYl3d/F0sHvy8tN2biCoCxP/Pl8U24oAT1MqEgvGlrgSN+1DATDw=="
+}
