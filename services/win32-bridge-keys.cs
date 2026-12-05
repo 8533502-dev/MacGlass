@@ -16,6 +16,9 @@ namespace MacGlassBridge
     //   需要主进程处理的动作输出一行 {"event":"key","action":"..."}。
     partial class Program
     {
+        // 我们自己模拟的按键都带这个标记（dwExtraInfo），键盘钩子靠它认出来、不再处理一遍
+        internal static readonly UIntPtr MG_KEY_MARK = new UIntPtr(0x4D474B59); // 'MGKY'
+
         static readonly bool _keysReg = AddCommandHandler(KeysCommand);
 
         static bool KeysCommand(string[] args)
@@ -106,11 +109,45 @@ namespace MacGlassBridge
         static IntPtr keysHook = IntPtr.Zero;
         static LowLevelKeyboardProc keysProc;
         static bool kAlt, kCtrl, kShift, kWin;
+        static bool kWinTap; // 按下 Win 之后还没按过别的键：松开时算「单按 Win」
         static byte kAltVk = 0xA4;
         static bool kAltSuppressed;                 // 我们已经替应用「松开」了 Alt（物理上还按着）
         static readonly HashSet<int> kSwallowed = new HashSet<int>();
         static readonly BlockingCollection<Action> keyWork = new BlockingCollection<Action>();
         static int keysParentPid;
+        // ⌘Tab（Alt+Tab）用 MacGlass 的切换器，不用 Windows 自带的。
+        // 兜底：发出去 0.6 秒 MacGlass 没回 sw-ack（卡住了），这一次就补发真正的 Alt+Tab 给 Windows，不会切不了窗口
+        static bool swActive;          // 切换器这一轮还开着（Alt 还按着）
+        static bool swFellBack;        // 这一轮已经交给 Windows 了
+        static volatile bool swAcked;
+        static int swSession;
+        static volatile int kLastEventTick = Environment.TickCount;
+        [DllImport("user32.dll", EntryPoint = "GetAsyncKeyState")] static extern short KsAsync(int vk);
+
+        // 自检：漏掉了「松开」（按着 Alt 时切到 UAC / 锁屏 / 远程断开，钩子收不到松开）会让我们以为 Alt 一直按着，
+        // 之后打的字全被当成快捷键。5 秒没有任何按键、系统也说这个键没按着，就把记的状态清掉（切换器也收起）
+        static void KeysSelfCheck()
+        {
+            int idle = unchecked(Environment.TickCount - kLastEventTick);
+            if (idle < 5000) return;
+            // 我们替应用「松开」了 Alt 时，系统看到的 Alt 就是松开的（手其实还按着，比如在看 ⌘Tab 切换器）：这种情况等 30 秒再判
+            if ((kAltSuppressed || swActive) && idle < 30000) return;
+            var fixedKeys = new List<string>();
+            bool altDown = (KsAsync(0x12) & 0x8000) != 0, ctrlDown = (KsAsync(0x11) & 0x8000) != 0;
+            bool shiftDown = (KsAsync(0x10) & 0x8000) != 0, winDown = ((KsAsync(0x5B) | KsAsync(0x5C)) & 0x8000) != 0;
+            if (kAlt && !altDown) { kAlt = false; kAltSuppressed = false; fixedKeys.Add("alt"); }
+            if (kCtrl && !ctrlDown) { kCtrl = false; fixedKeys.Add("ctrl"); }
+            if (kShift && !shiftDown) { kShift = false; fixedKeys.Add("shift"); }
+            if (kWin && !winDown) { kWin = false; fixedKeys.Add("win"); }
+            if (swActive && !kAlt)
+            {
+                swActive = false;
+                if (!swFellBack) KeysEmit("{\"event\":\"key\",\"action\":\"switcher-cancel\"}");
+                fixedKeys.Add("switcher");
+            }
+            if (kSwallowed.Count > 0) { kSwallowed.Clear(); fixedKeys.Add("swallowed"); }
+            if (fixedKeys.Count > 0) KeysEmit("{\"event\":\"selfheal\",\"what\":\"keys:" + string.Join(",", fixedKeys) + "\"}");
+        }
 
         static void RunMacKeys(int parentPid)
         {
@@ -134,7 +171,13 @@ namespace MacGlassBridge
             }
             new Thread(() =>
             {
-                try { while (Console.In.ReadLine() != null) { } } catch { }
+                try
+                {
+                    string ln;
+                    while ((ln = Console.In.ReadLine()) != null)
+                        if (ln.Trim() == "sw-ack") swAcked = true;
+                }
+                catch { }
                 Environment.Exit(0);
             }) { IsBackground = true }.Start();
 
@@ -150,6 +193,10 @@ namespace MacGlassBridge
             var t = new System.Windows.Forms.Timer { Interval = 20000 };
             t.Tick += (s, e) => RefreshKeyFree();
             t.Start();
+            // 和钩子同一个线程（消息循环），改状态不会和钩子打架
+            var tc = new System.Windows.Forms.Timer { Interval = 2000 };
+            tc.Tick += (s, e) => { try { KeysSelfCheck(); } catch { } };
+            tc.Start();
             Application.Run();
         }
 
@@ -202,9 +249,16 @@ namespace MacGlassBridge
             if (nCode < 0) return CallNextHookEx(keysHook, nCode, wParam, lParam);
             try
             {
+                kLastEventTick = Environment.TickCount;
                 int vk = Marshal.ReadInt32(lParam, 0);
                 int flags = Marshal.ReadInt32(lParam, 8);
-                if ((flags & 0x10) != 0) return CallNextHookEx(keysHook, nCode, wParam, lParam); // 注入的（包括我们自己的）
+                // 只放过我们自己补发的按键（带 MG_KEY_MARK / 空格预览的标记）。以前所有「注入的」按键都不管，
+                // 远程控制（ToDesk、向日葵、RDP 之外的）发来的按键全是注入的，远程操作时 Mac 键位、⌃↑ 调度中心都不灵
+                if ((flags & 0x10) != 0)
+                {
+                    long extra = Marshal.ReadIntPtr(lParam, 16).ToInt64();
+                    if (extra == (long)MG_KEY_MARK.ToUInt64() || extra == QL_REINJECT_MARK) return CallNextHookEx(keysHook, nCode, wParam, lParam);
+                }
                 int msg = wParam.ToInt32();
                 bool down = msg == 0x100 || msg == 0x104;
                 bool up = msg == 0x101 || msg == 0x105;
@@ -216,6 +270,11 @@ namespace MacGlassBridge
                     if (up)
                     {
                         kAlt = false;
+                        if (swActive)
+                        {
+                            swActive = false;
+                            if (!swFellBack) keyWork.Add(() => KeysEmit("{\"event\":\"key\",\"action\":\"switcher-commit\"}"));
+                        }
                         if (kAltSuppressed)
                         {
                             kAltSuppressed = false;
@@ -226,7 +285,34 @@ namespace MacGlassBridge
                 }
                 if (vk == 0xA2 || vk == 0xA3 || vk == 0x11) { if (down) kCtrl = true; if (up) kCtrl = false; return CallNextHookEx(keysHook, nCode, wParam, lParam); }
                 if (vk == 0xA0 || vk == 0xA1 || vk == 0x10) { if (down) kShift = true; if (up) kShift = false; return CallNextHookEx(keysHook, nCode, wParam, lParam); }
-                if (vk == 0x5B || vk == 0x5C) { if (down) kWin = true; if (up) kWin = false; return CallNextHookEx(keysHook, nCode, wParam, lParam); }
+                if (down && vk != 0x5B && vk != 0x5C) kWinTap = false;
+                if (vk == 0x5B || vk == 0x5C)
+                {
+                    if (down) { if (!kWin) kWinTap = true; kWin = true; }
+                    if (up)
+                    {
+                        kWin = false;
+                        // 单按 Win（中间没按别的键）：打开 MacGlass 的开始菜单，不让 Windows 的开始菜单出来。
+                        // 办法：吞掉这次松开，补一个没用的键再替它松开 Win——Windows 看到中间按过别的键，就不弹自己的菜单。
+                        // 远程桌面、虚拟机在前台时原样给它们
+                        bool tap = kWinTap && !kAlt && !kCtrl && !kShift;
+                        kWinTap = false;
+                        IntPtr fgW; uint pidW;
+                        if (tap && !keyPassthroughApps.Contains(ForegroundProcName(out fgW, out pidW)))
+                        {
+                            int wvk = vk;
+                            keyWork.Add(() =>
+                            {
+                                keybd_event(0xE8, 0, 0, MG_KEY_MARK);
+                                keybd_event(0xE8, 0, 2, MG_KEY_MARK);
+                                keybd_event((byte)wvk, 0, 3, MG_KEY_MARK); // 3 = 扩展键 + 松开
+                                KeysEmit("{\"event\":\"key\",\"action\":\"start-menu\"}");
+                            });
+                            return new IntPtr(1);
+                        }
+                    }
+                    return CallNextHookEx(keysHook, nCode, wParam, lParam);
+                }
 
                 if (up)
                 {
@@ -234,6 +320,87 @@ namespace MacGlassBridge
                     return CallNextHookEx(keysHook, nCode, wParam, lParam);
                 }
                 if (!down) return CallNextHookEx(keysHook, nCode, wParam, lParam);
+
+                // 切换器开着时：Tab / Shift+Tab / ← → 选，Esc 取消，Enter 切换，Q 退出所选应用
+                if (swActive && !swFellBack && kAlt)
+                {
+                    string sev = null;
+                    if (vk == 0x09) sev = kShift ? "switcher-prev" : "switcher-next";
+                    else if (vk == 0x27 || vk == 0xC0) sev = "switcher-next";
+                    else if (vk == 0x25) sev = "switcher-prev";
+                    else if (vk == 0x1B) { sev = "switcher-cancel"; swActive = false; }
+                    else if (vk == 0x0D) { sev = "switcher-commit"; swActive = false; }
+                    else if (vk == 'Q') sev = "switcher-quit";
+                    if (sev != null)
+                    {
+                        string e2 = sev;
+                        keyWork.Add(() => KeysEmit("{\"event\":\"key\",\"action\":\"" + e2 + "\"}"));
+                        kSwallowed.Add(vk);
+                        return new IntPtr(1);
+                    }
+                }
+                if (swActive && swFellBack) return CallNextHookEx(keysHook, nCode, wParam, lParam); // 这一轮交给 Windows 了
+
+                // Win+D：交给 MacGlass 的「显示桌面」（窗口一起缩进程序坞、再按一次一起回来）。Windows 自己处理的话窗口当场就没了，来不及截图播动画。
+                // 远程桌面、虚拟机在前台时原样给它们
+                if (vk == 'D' && kWin && !kAlt && !kCtrl && !kShift)
+                {
+                    IntPtr fgD; uint pidD;
+                    if (!keyPassthroughApps.Contains(ForegroundProcName(out fgD, out pidD)))
+                    {
+                        kSwallowed.Add(vk);
+                        keyWork.Add(() =>
+                        {
+                            // 补一个没有用的按键：不然松开 Win 时 Windows 以为只按了 Win，会弹出开始菜单
+                            keybd_event(0xE8, 0, 0, MG_KEY_MARK);
+                            keybd_event(0xE8, 0, 2, MG_KEY_MARK);
+                            KeysEmit("{\"event\":\"key\",\"action\":\"show-desktop\"}");
+                        });
+                        return new IntPtr(1);
+                    }
+                }
+
+                // ⌘Tab：打开 MacGlass 的切换器（远程桌面、虚拟机这类在前台时原样给它们）
+                if (vk == 0x09 && kAlt && !kCtrl && !kWin)
+                {
+                    IntPtr fgT; uint pidT;
+                    if (keyPassthroughApps.Contains(ForegroundProcName(out fgT, out pidT))) return CallNextHookEx(keysHook, nCode, wParam, lParam);
+                    // 独占全屏的游戏（D3D 独占）：我们的切换器盖不上去，交给 Windows 自带的（它会正常把游戏切到后台）
+                    int qunsT = 0;
+                    try { if (SHQueryUserNotificationState(out qunsT) == 0 && qunsT == 3) return CallNextHookEx(keysHook, nCode, wParam, lParam); } catch { }
+                    swActive = true;
+                    swFellBack = false;
+                    swAcked = false;
+                    int sess = ++swSession;
+                    bool needUp = !kAltSuppressed;
+                    kAltSuppressed = true;
+                    byte aVk = kAltVk;
+                    bool back = kShift;
+                    kSwallowed.Add(vk);
+                    keyWork.Add(() =>
+                    {
+                        if (needUp) ReleaseAltQuietly(aVk);
+                        KeysEmit("{\"event\":\"key\",\"action\":\"" + (back ? "switcher-prev" : "switcher-next") + "\"}");
+                    });
+                    new Thread(() =>
+                    {
+                        Thread.Sleep(600);
+                        if (swAcked || sess != swSession) return;
+                        keyWork.Add(() =>
+                        {
+                            if (swAcked || sess != swSession || !swActive || !kAlt) return;
+                            // MacGlass 没反应：把 Alt 按回去、补一个 Tab，让 Windows 自带的切换出来，松开 Alt 照常切
+                            swFellBack = true;
+                            kAltSuppressed = false;
+                            keybd_event(aVk, 0, 0, MG_KEY_MARK);
+                            if (back) keybd_event(0xA0, 0, 0, MG_KEY_MARK);
+                            keybd_event(0x09, 0, 0, MG_KEY_MARK);
+                            keybd_event(0x09, 0, 2, MG_KEY_MARK);
+                            if (back) keybd_event(0xA0, 0, 2, MG_KEY_MARK);
+                        });
+                    }) { IsBackground = true }.Start();
+                    return new IntPtr(1);
+                }
 
                 // ⌃↑ 调度中心、⌃↓ 应用窗口（不带 Alt）
                 if (kCtrl && !kAlt && !kShift && !kWin && (vk == 0x26 || vk == 0x28))
@@ -290,8 +457,8 @@ namespace MacGlassBridge
             byte v = (byte)vk;
             keyWork.Add(() =>
             {
-                keybd_event(altVk, 0, 0, UIntPtr.Zero);
-                keybd_event(v, 0, IsExtendedVk(v) ? 1u : 0u, UIntPtr.Zero);
+                keybd_event(altVk, 0, 0, MG_KEY_MARK);
+                keybd_event(v, 0, IsExtendedVk(v) ? 1u : 0u, MG_KEY_MARK);
             });
             return new IntPtr(1);
         }
@@ -304,20 +471,20 @@ namespace MacGlassBridge
         // 松开 Alt 前先按一个没用的键（0xE8），不然松 Alt 会激活应用的菜单栏
         static void ReleaseAltQuietly(byte altVk)
         {
-            keybd_event(0xE8, 0, 0, UIntPtr.Zero);
-            keybd_event(0xE8, 0, 2, UIntPtr.Zero);
-            keybd_event(altVk, 0, 2, UIntPtr.Zero);
+            keybd_event(0xE8, 0, 0, MG_KEY_MARK);
+            keybd_event(0xE8, 0, 2, MG_KEY_MARK);
+            keybd_event(altVk, 0, 2, MG_KEY_MARK);
         }
 
         static void Tap(byte vk, bool ctrl, bool shift, bool ext)
         {
             uint e = ext ? 1u : 0u;
-            if (ctrl) keybd_event(0xA2, 0, 0, UIntPtr.Zero);
-            if (shift) keybd_event(0xA0, 0, 0, UIntPtr.Zero);
-            keybd_event(vk, 0, e, UIntPtr.Zero);
-            keybd_event(vk, 0, e | 2, UIntPtr.Zero);
-            if (shift) keybd_event(0xA0, 0, 2, UIntPtr.Zero);
-            if (ctrl) keybd_event(0xA2, 0, 2, UIntPtr.Zero);
+            if (ctrl) keybd_event(0xA2, 0, 0, MG_KEY_MARK);
+            if (shift) keybd_event(0xA0, 0, 0, MG_KEY_MARK);
+            keybd_event(vk, 0, e, MG_KEY_MARK);
+            keybd_event(vk, 0, e | 2, MG_KEY_MARK);
+            if (shift) keybd_event(0xA0, 0, 2, MG_KEY_MARK);
+            if (ctrl) keybd_event(0xA2, 0, 2, MG_KEY_MARK);
         }
 
         static void RunKeyAction(KeyAction act, int srcVk, IntPtr fg, uint pid, bool shiftDown, bool ctrlDown, bool terminal, bool explorer)
@@ -326,13 +493,13 @@ namespace MacGlassBridge
             bool tmpShiftUp = false, tmpCtrlUp = false;
             Action releaseMods = () =>
             {
-                if (shiftDown) { keybd_event(0xA0, 0, 2, UIntPtr.Zero); tmpShiftUp = true; }
-                if (ctrlDown) { keybd_event(0xA2, 0, 2, UIntPtr.Zero); tmpCtrlUp = true; }
+                if (shiftDown) { keybd_event(0xA0, 0, 2, MG_KEY_MARK); tmpShiftUp = true; }
+                if (ctrlDown) { keybd_event(0xA2, 0, 2, MG_KEY_MARK); tmpCtrlUp = true; }
             };
             Action restoreMods = () =>
             {
-                if (tmpShiftUp) keybd_event(0xA0, 0, 0, UIntPtr.Zero);
-                if (tmpCtrlUp) keybd_event(0xA2, 0, 0, UIntPtr.Zero);
+                if (tmpShiftUp) keybd_event(0xA0, 0, 0, MG_KEY_MARK);
+                if (tmpCtrlUp) keybd_event(0xA2, 0, 0, MG_KEY_MARK);
             };
             bool own = keysParentPid > 0 && pid == (uint)keysParentPid;
             switch (act.Kind)
@@ -354,8 +521,8 @@ namespace MacGlassBridge
                     break;
                 case "combo":
                     releaseMods();
-                    foreach (var k in act.Combo) keybd_event(k, 0, IsExtendedVk(k) ? 1u : 0u, UIntPtr.Zero);
-                    for (int i = act.Combo.Length - 1; i >= 0; i--) keybd_event(act.Combo[i], 0, (IsExtendedVk(act.Combo[i]) ? 1u : 0u) | 2, UIntPtr.Zero);
+                    foreach (var k in act.Combo) keybd_event(k, 0, IsExtendedVk(k) ? 1u : 0u, MG_KEY_MARK);
+                    for (int i = act.Combo.Length - 1; i >= 0; i--) keybd_event(act.Combo[i], 0, (IsExtendedVk(act.Combo[i]) ? 1u : 0u) | 2, MG_KEY_MARK);
                     restoreMods();
                     break;
                 case "event":
@@ -368,7 +535,15 @@ namespace MacGlassBridge
                     if (!own && fg != IntPtr.Zero && !IsShellWindow(fg)) ShowWindow(GetAncestor(fg, 2 /* GA_ROOT */), 6 /* SW_MINIMIZE */);
                     break;
                 case "hide":
-                    if (!own && pid > 0 && !IsShellWindow(fg)) foreach (var w in VisibleTopWindowsOf(pid)) ShowWindow(w, w == GetAncestor(fg, 2) ? 6 : 7 /* SW_SHOWMINNOACTIVE */);
+                    // 先告诉 MacGlass 这些窗口是「隐藏」（不播最小化动画、不进程序坞右边的缩略图），再收起来
+                    if (!own && pid > 0 && !IsShellWindow(fg))
+                    {
+                        var hw = VisibleTopWindowsOf(pid);
+                        var ids = new System.Text.StringBuilder();
+                        foreach (var w in hw) { if (ids.Length > 0) ids.Append(','); ids.Append(w.ToInt64()); }
+                        KeysEmit("{\"event\":\"key\",\"action\":\"hiding:" + ids + "\"}");
+                        foreach (var w in hw) ShowWindow(w, w == GetAncestor(fg, 2) ? 6 : 7 /* SW_SHOWMINNOACTIVE */);
+                    }
                     break;
                 case "quit":
                     // 访达（资源管理器）不能退出，和 Mac 一样

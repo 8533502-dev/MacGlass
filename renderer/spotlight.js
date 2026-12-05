@@ -496,6 +496,56 @@ function replayOpenAnimation() {
   });
 }
 
+// ── 毛玻璃：和菜单栏的菜单、通知中心一样，把壁纸缩小模糊后垫在面板底下，按面板在屏幕上的位置对齐 ──
+// （Windows 上 backdrop-filter 模糊不到桌面）
+let vibSeq = 0;
+async function buildVib(info) {
+  const seq = ++vibSeq;
+  if (!info || !info.dataUrl) { document.body.classList.remove('has-vib'); return; }
+  try {
+    const img = new Image();
+    img.src = info.dataUrl;
+    await img.decode();
+    if (seq !== vibSeq) return;
+    const W = screen.width || 1920;
+    const H = screen.height || 1080;
+    const s = Math.max(W / img.width, H / img.height);
+    const dw = img.width * s, dh = img.height * s;
+    const ox = (W - dw) / 2, oy = (H - dh) / 2;
+    const k = 0.2; // 缩小画，反正要模糊
+    const c = document.createElement('canvas');
+    c.width = Math.max(1, Math.round(W * k));
+    c.height = Math.max(1, Math.round(H * k));
+    const g = c.getContext('2d');
+    g.drawImage(img, ox * k, oy * k, dw * k, dh * k);
+    g.filter = 'blur(7px) saturate(1.6)';
+    g.drawImage(img, ox * k, oy * k, dw * k, dh * k);
+    const st = document.body.style;
+    st.setProperty('--vib-img', `url("${c.toDataURL('image/jpeg', 0.82)}")`);
+    st.setProperty('--vib-w', `${W}px`);
+    st.setProperty('--vib-h', `${H}px`);
+    document.body.classList.add('has-vib');
+    syncVibAll();
+  } catch { document.body.classList.remove('has-vib'); }
+}
+// 面板在屏幕上的位置（不算打开动画的缩放）写进 --vx/--vy
+function syncVibAll() {
+  document.querySelectorAll('.sp-glass').forEach((el) => {
+    let x = 0, y = 0;
+    for (let n = el; n; n = n.offsetParent) { x += n.offsetLeft; y += n.offsetTop; }
+    el.style.setProperty('--vx', `${Math.round(window.screenX - (screen.availLeft != null && screen.left != null ? screen.left : 0) + x)}px`);
+    el.style.setProperty('--vy', `${Math.round(window.screenY - (screen.top != null ? screen.top : 0) + y)}px`);
+  });
+}
+if (typeof ResizeObserver !== 'undefined') {
+  const ro = new ResizeObserver(() => syncVibAll());
+  document.querySelectorAll('.sp-glass').forEach((el) => ro.observe(el));
+}
+window.addEventListener('resize', () => syncVibAll());
+window.addEventListener('focus', () => syncVibAll());
+if (window.macShell.getWallpaper) window.macShell.getWallpaper().then(buildVib).catch(() => { });
+if (window.macShell.onWallpaperUpdate) window.macShell.onWallpaperUpdate((w) => buildVib(w));
+
 async function init() {
   renderModes();
   state = await window.macShell.getState();

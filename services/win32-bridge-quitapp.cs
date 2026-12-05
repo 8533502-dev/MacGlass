@@ -109,6 +109,35 @@ namespace MacGlassBridge
             return true;
         }
 
+        // 同一个目录下的进程是不是同一个软件：目录可能放了好几个软件（用户把所有软件装在 D:\应用\ 下面，
+        // 以前按目录一刀切，退出一个软件把这个目录里 95 个进程全结束了）。
+        // 在软件自己的程序目录里的：算；在上层目录里的：要和主程序是同一家公司、同一个产品（抖音的托盘、守护进程都是），才算
+        static readonly Dictionary<string, string[]> qaVerCache = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase);
+        static string[] QaVer(string path)
+        {
+            string[] v;
+            if (qaVerCache.TryGetValue(path, out v)) return v;
+            try
+            {
+                var fi = System.Diagnostics.FileVersionInfo.GetVersionInfo(path);
+                v = new[] { (fi.CompanyName ?? "").Trim(), (fi.ProductName ?? "").Trim() };
+            }
+            catch { v = new[] { "", "" }; }
+            if (qaVerCache.Count > 500) qaVerCache.Clear();
+            qaVerCache[path] = v;
+            return v;
+        }
+        static bool QaSameApp(string exe, string exeDir, string path)
+        {
+            // 程序自己在 bin / 版本号这类子目录里（安装目录是往上找到的）：这个子目录只属于它
+            if (exeDir.Length > 3 && path.StartsWith(exeDir, StringComparison.OrdinalIgnoreCase)) return true;
+            var a = QaVer(exe);
+            var b = QaVer(path);
+            if (a[0].Length == 0 || !string.Equals(a[0], b[0], StringComparison.OrdinalIgnoreCase)) return false;
+            if (a[1].Length > 0 && b[1].Length > 0 && !string.Equals(a[1], b[1], StringComparison.OrdinalIgnoreCase)) return false;
+            return true;
+        }
+
         static bool QuitAppFullCommand(string[] args)
         {
             if (args.Length < 1 || args[0] != "quit-app-full") return false;
@@ -137,6 +166,8 @@ namespace MacGlassBridge
         static void QuitGroup(uint pid, uint self, string exe, Dictionary<string, object> res, bool force)
         {
             string root = QaAppRoot(exe);
+            string exeDir = (Path.GetDirectoryName(exe) ?? "").TrimEnd('\\') + "\\";
+            if (string.Equals(exeDir, root, StringComparison.OrdinalIgnoreCase)) exeDir = ""; // 程序就在安装目录里：这个目录可能还放着别的软件，只按公司 / 产品认
             uint me = (uint)System.Diagnostics.Process.GetCurrentProcess().Id;
             var group = new HashSet<uint> { pid };
             foreach (var p in System.Diagnostics.Process.GetProcesses())
@@ -147,7 +178,7 @@ namespace MacGlassBridge
                     if (id == 0 || id == 4 || id == me || id == self) continue;
                     string path = QaPath(id);
                     if (path.Length == 0) continue;
-                    if (string.Equals(path, exe, StringComparison.OrdinalIgnoreCase) || (root.Length > 0 && path.StartsWith(root, StringComparison.OrdinalIgnoreCase)))
+                    if (string.Equals(path, exe, StringComparison.OrdinalIgnoreCase) || (root.Length > 0 && path.StartsWith(root, StringComparison.OrdinalIgnoreCase) && QaSameApp(exe, exeDir, path)))
                         group.Add(id);
                 }
                 catch { }

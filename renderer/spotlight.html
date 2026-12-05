@@ -54,6 +54,17 @@
       box-shadow: var(--sp-highlight), var(--sp-shadow);
       transform: translateZ(0);
     }
+    /* 和菜单、通知中心同一种毛玻璃：模糊的壁纸（对准面板在屏幕上的位置）+ 半透明底色（spotlight.js 的 buildVib 写 --vib-*、--vx/--vy） */
+    body { --sp-vib-tint: rgba(32, 32, 36, 0.6); }
+    body.theme-light { --sp-vib-tint: rgba(246, 246, 248, 0.66); }
+    body.has-vib .sp-glass {
+      background:
+        var(--sp-glass-sheen),
+        linear-gradient(var(--sp-vib-tint), var(--sp-vib-tint)),
+        var(--vib-img) calc(-1 * var(--vx, 0px)) calc(-1 * var(--vy, 0px)) / var(--vib-w) var(--vib-h) no-repeat,
+        var(--sp-glass-bg);
+      background-origin: border-box;
+    }
 
     /* ---------- 搜索框 ---------- */
     .sp-bar {

@@ -1,3 +1,5 @@
+// 设置窗口常驻：页面里关窗口只是藏起来（销毁了冲突提示、更新进度就没地方显示）
+window.close = () => window.macShell.hideSettings();
 let state = null;
 let latestManifest = null;
 
@@ -15,6 +17,8 @@ const PANE_TITLES = {
   appearance: '外观',
   desktop: '桌面与程序坞',
   notif: '通知',
+  conflicts: '冲突与兼容',
+  menubar: '菜单栏',
   shortcuts: '键盘快捷键',
   about: '关于本机',
 };
@@ -27,6 +31,8 @@ let histIdx = 0;
 function showPane(key) {
   if (!PANE_TITLES[key]) key = 'update';
   currentPane = key;
+  if (key === 'menubar') refreshTrayVis(); else stopTrayVis();
+  if (key === 'conflicts') loadConflicts();
   navItems.forEach((n) => n.classList.toggle('active', !n.classList.contains('sb-account') && n.getAttribute('data-pane') === key));
   panes.forEach((p) => p.classList.toggle('active', p.id === `pane-${key}`));
   titleEl.textContent = PANE_TITLES[key];
@@ -453,6 +459,8 @@ function renderState() {
   const s = state.settings || {};
 
   document.getElementById('sw-auto-check').classList.toggle('on', s.autoCheckUpdates !== false);
+  document.getElementById('sw-auto-install').classList.toggle('on', s.autoInstallUpdates !== false);
+  document.getElementById('sw-beta').classList.toggle('on', s.betaUpdates === true);
   document.getElementById('sw-taskbar').classList.toggle('on', Boolean(s.hideWindowsTaskbar));
   document.getElementById('sw-autostart').classList.toggle('on', Boolean(s.autoStart));
   document.getElementById('sw-highprio').classList.toggle('on', s.highPriority !== false);
@@ -464,6 +472,7 @@ function renderState() {
   slMag.setValue(s.dockMagnification === false ? 0 : tFromMag(Number(s.dockMagAmount) || (typeof s.dockMagnification === 'number' ? s.dockMagnification : 1.75)));
   popDeskIcons.querySelector('.pop-text').textContent = s.macDesktopIcons === false ? '左上角' : '右上角';
   document.getElementById('sw-reducemotion').classList.toggle('on', s.reduceMotion === true);
+  document.getElementById('sw-tray-newhidden').classList.toggle('on', s.trayNewHidden === true);
   document.getElementById('sw-swipe').classList.toggle('on', s.swipeSpaces !== false);
   document.getElementById('sw-island').classList.toggle('on', s.islandEnabled !== false);
   document.getElementById('sw-islpeek').classList.toggle('on', s.islandSongPeek !== false);
@@ -479,6 +488,7 @@ function renderState() {
   document.getElementById('sw-deskmenu').classList.toggle('on', s.desktopMacMenu !== false);
   document.getElementById('sw-hc').classList.toggle('on', s.hotCornersEnabled !== false);
   document.getElementById('sw-fsauto').classList.toggle('on', s.fullscreenAutoHide !== false);
+  document.getElementById('sw-fsedge').classList.toggle('on', s.fullscreenEdgeReveal === true);
   document.getElementById('sw-clip').classList.toggle('on', Boolean(s.clipboardEnabled));
   document.getElementById('sw-traycolor').classList.toggle('on', Boolean(s.menubarTrayColor));
   document.getElementById('sw-stage').classList.toggle('on', Boolean(s.stageManagerEnabled));
@@ -511,11 +521,14 @@ function bindSwitch(id, key, opts = {}) {
 }
 
 bindSwitch('sw-auto-check', 'autoCheckUpdates', { defaultOn: true });
+bindSwitch('sw-auto-install', 'autoInstallUpdates', { defaultOn: true });
+bindSwitch('sw-beta', 'betaUpdates', { defaultOn: false });
 bindSwitch('sw-taskbar', 'hideWindowsTaskbar', { isTaskbar: true });
 bindSwitch('sw-autostart', 'autoStart');
 bindSwitch('sw-highprio', 'highPriority', { defaultOn: true });
 bindSwitch('sw-autohide', 'dockAutoHide');
 bindSwitch('sw-reducemotion', 'reduceMotion');
+bindSwitch('sw-tray-newhidden', 'trayNewHidden');
 bindSwitch('sw-swipe', 'swipeSpaces', { defaultOn: true });
 bindSwitch('sw-island', 'islandEnabled', { defaultOn: true });
 bindSwitch('sw-islpeek', 'islandSongPeek', { defaultOn: true });
@@ -566,6 +579,7 @@ document.querySelectorAll('.hc-tag[data-corner]').forEach((b) => {
 // 触发角配图跟着开关立刻变淡/变亮（不等主进程回传）
 document.getElementById('sw-hc').addEventListener('click', (e) => document.getElementById('hc-art').classList.toggle('off', !e.currentTarget.classList.contains('on')));
 bindSwitch('sw-fsauto', 'fullscreenAutoHide', { defaultOn: true });
+bindSwitch('sw-fsedge', 'fullscreenEdgeReveal', { defaultOn: false });
 bindSwitch('sw-clip', 'clipboardEnabled');
 bindSwitch('sw-traycolor', 'menubarTrayColor');
 bindSwitch('sw-stage', 'stageManagerEnabled');
@@ -577,38 +591,73 @@ bindSwitch('sw-dnd', 'doNotDisturb');
 bindSwitch('sw-aibrief', 'aiBrief', { defaultOn: true });
 bindSwitch('sw-airelief', 'aiRelief', { defaultOn: true });
 
-// ── 灵动岛 AI（MiniMax）的 Key：保存后只显示前后四位；测试会真的调一次 ──
+// ── 灵动岛 AI：服务商 / Key / 接口地址 / 模型。Key 保存后只显示前后四位；测试会真的调一次 ──
 const aiKeyEl = document.getElementById('ai-key');
 const aiKeyDesc = document.getElementById('ai-key-desc');
 const aiTestDesc = document.getElementById('ai-test-desc');
+const aiBaseEl = document.getElementById('ai-base');
+const aiModelEl = document.getElementById('ai-model');
 const AI_TEST_HINT = aiTestDesc.innerHTML;
+let aiSt = null;
 function paintAiStatus(st) {
-  aiKeyDesc.innerHTML = st && st.hasKey
-    ? `已保存（${esc(st.masked)}），加密存在这台电脑上`
-    : '加密存在这台电脑上，只用来调用 MiniMax';
-  aiKeyEl.placeholder = st && st.hasKey ? '已保存，要换就粘贴新的' : '粘贴你的 MiniMax API Key';
+  if (!st) return;
+  aiSt = st;
+  const name = st.name || 'MiniMax';
+  document.querySelector('#pop-aiprov .pop-text').textContent = name;
+  aiKeyDesc.innerHTML = st.hasKey ? `已保存（${esc(st.masked)}），加密存在这台电脑上` : `加密存在这台电脑上，只发给 ${esc(name)}`;
+  aiKeyEl.placeholder = st.hasKey ? '已保存，要换就粘贴新的' : `粘贴 ${name} 的 API Key`;
+  aiBaseEl.value = st.base || '';
+  aiBaseEl.placeholder = st.needBase ? 'https://你的服务/v1' : (st.defaultBase || 'https://…/v1');
+  document.getElementById('ai-base-desc').textContent = st.needBase ? '必填：OpenAI 兼容的地址，一般以 /v1 结尾' : '一般不用改；用中转或自建服务才填';
+  aiModelEl.value = st.userModel || '';
+  aiModelEl.placeholder = st.needModel ? '必填（比如接入点 ID）' : (st.defaultModel || '自动');
+  document.getElementById('ai-model-desc').textContent = st.needModel ? '必填：在服务商后台创建的模型 / 接入点名' : (st.userModel ? '只用这个模型' : `留空自动选${st.model ? `（现在用 ${st.model}）` : '这个 Key 能用的模型'}`);
+  aiTestDesc.querySelector('#ai-get-key') && (aiTestDesc.querySelector('#ai-get-key').style.display = st.keyUrl ? '' : 'none');
 }
 function esc(t) { return String(t || '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
 window.macShell.hub('assist-status').then(paintAiStatus).catch(() => { });
+document.getElementById('pop-aiprov').addEventListener('mousedown', (e) => {
+  e.preventDefault();
+  const btn = e.currentTarget;
+  if (openMenu && openMenu.btn === btn) { closeMenu(); return; }
+  const list = ((aiSt && aiSt.providers) || []).map((p) => ({ value: p.id, label: p.has ? `${p.name}（已填 Key）` : p.name }));
+  showPopupMenu(btn, list, (aiSt && aiSt.provider) || 'minimax', async (v) => {
+    paintAiStatus(await window.macShell.hub('assist-config', { provider: v }));
+    aiTestDesc.innerHTML = AI_TEST_HINT;
+    paintAiStatus(aiSt);
+  });
+});
 document.getElementById('ai-key-save').addEventListener('click', async () => {
   const v = aiKeyEl.value.trim();
   if (!v) return;
   const st = await window.macShell.hub('assist-key', v);
   aiKeyEl.value = '';
-  paintAiStatus(st);
   aiTestDesc.innerHTML = AI_TEST_HINT;
+  paintAiStatus(st);
 });
 aiKeyEl.addEventListener('keydown', (e) => { if (e.key === 'Enter') document.getElementById('ai-key-save').click(); });
+const saveAiCfg = async (k, el) => {
+  const st = await window.macShell.hub('assist-config', { [k]: el.value });
+  if (st && st.error) { aiTestDesc.innerHTML = `<span class="bad">${esc(st.error)}</span>`; return; }
+  aiTestDesc.innerHTML = '已保存，点「测试」看看能不能连上';
+  paintAiStatus(st);
+};
+document.getElementById('ai-base-save').addEventListener('click', () => saveAiCfg('base', aiBaseEl));
+document.getElementById('ai-model-save').addEventListener('click', () => saveAiCfg('model', aiModelEl));
+aiBaseEl.addEventListener('keydown', (e) => { if (e.key === 'Enter') saveAiCfg('base', aiBaseEl); });
+aiModelEl.addEventListener('keydown', (e) => { if (e.key === 'Enter') saveAiCfg('model', aiModelEl); });
 document.getElementById('ai-test').addEventListener('click', async () => {
   const b = document.getElementById('ai-test');
+  const name = (aiSt && aiSt.name) || 'AI 服务';
   b.disabled = true;
-  aiTestDesc.textContent = '正在连接 MiniMax…';
+  aiTestDesc.textContent = `正在连接 ${name}…`;
   const r = await window.macShell.hub('assist-test').catch(() => null);
   b.disabled = false;
-  aiTestDesc.innerHTML = r && r.ok ? `<span class="ok">连接正常</span>，MiniMax 回复：${esc(r.text)}` : `<span class="bad">没连上</span>：${esc((r && r.error) || '未知错误')}（检查 Key 是否正确、网络能否访问 MiniMax）`;
+  aiTestDesc.innerHTML = r && r.ok ? `<span class="ok">连接正常</span>，${esc(r.model || name)} 回复：${esc(r.text)}` : `<span class="bad">没连上</span>：${esc((r && r.error) || '未知错误')}`;
+  window.macShell.hub('assist-status').then(paintAiStatus).catch(() => { });
 });
 document.getElementById('ai-test-desc').addEventListener('click', (e) => {
-  if (e.target.id === 'ai-get-key') { e.preventDefault(); window.macShell.hub('open-url', 'https://platform.minimaxi.com/user-center/basic-information/interface-key'); }
+  if (e.target.id === 'ai-get-key') { e.preventDefault(); if (aiSt && aiSt.keyUrl) window.macShell.hub('open-url', aiSt.keyUrl); }
 });
 document.getElementById('btn-win-notif').addEventListener('click', () => window.macShell.launchTarget('ms-settings:notifications'));
 // 桌面与程序坞 →「编辑小组件…」：打开桌面上的小组件库（没开小组件会先打开）
@@ -767,6 +816,7 @@ async function init() {
   window.macShell.onStateUpdate((st) => {
     state = st;
     renderState();
+    if (currentPane === 'menubar') refreshTrayVis(); // 在菜单栏 / 抽屉里改了显示隐藏，这里的开关跟着变
   });
 
   // 关于本机的显示器里放当前壁纸
@@ -795,3 +845,153 @@ async function init() {
 }
 
 init();
+
+
+// ── 菜单栏：右上角哪些应用图标显示、哪些收进「›」（和菜单栏、抽屉用同一份 hiddenTrayApps） ──
+// 名字规则和 menubar.js 的 trayAppName 一样（两个页面不共用脚本，改一边记得改另一边）
+function trayCleanLabel(x) {
+  let t = String(x || '').split(/[，,（(—–\n]|\s-\s/)[0].trim();
+  t = t.replace(/\s*(服务程序|后台服务|托盘程序|托盘|助手程序|系统托盘|tray( app)?|helper|service|daemon|agent|launcher|systray)$/i, '').trim();
+  return t.replace(/[_\-\s]+(tray|helper|service|daemon|agent)$/i, '').trim();
+}
+function trayNameLike(t) {
+  if (!t || t.length > 16) return false;
+  if (/[:：%]|\d+\.\d+|https?:|已连接|正在|未连接|音量/.test(t)) return false;
+  return /[一-龥A-Za-z]/.test(t);
+}
+function trayVisName(ic) {
+  const proc = String(ic.processName || '');
+  if (proc.toLowerCase() === 'explorer') return String(ic.tip || '').split(/\r?\n/)[0].trim() || '系统图标';
+  const tip = trayCleanLabel(String(ic.tip || '').split('\n')[0]);
+  const desc = trayCleanLabel(ic.appName || '');
+  const descIsRaw = !desc || desc.toLowerCase() === proc.toLowerCase();
+  if (trayNameLike(tip) && (descIsRaw || /[一-龥]/.test(tip) || tip.length <= desc.length)) return tip;
+  if (!descIsRaw && desc.length <= 20) return desc;
+  if (trayNameLike(tip)) return tip;
+  return trayCleanLabel(proc) || proc || '应用';
+}
+function trayVisKey(ic) { return `${ic.processName || ''}:${ic.guid || ic.uid}`.toLowerCase(); }
+// var：showPane 在脚本前面就会被调用（打开设置时直接跳到这页），let 在这之前用会报错
+var trayVisTimer = null;
+var trayVisFp = '';
+var trayVisIcons = [];
+async function refreshTrayVis() {
+  clearTimeout(trayVisTimer);
+  let icons = null;
+  try { icons = await window.macShell.getTrayIcons(); } catch { }
+  icons = (Array.isArray(icons) ? icons : []).filter((ic) => ic && !ic.hidden);
+  // 同一个应用的多个图标（比如两个窗口各一个）都列出来，名字后面带上提示的第二段区分
+  trayVisIcons = icons;
+  const hidden = new Set(((state && state.hiddenTrayApps) || []).map((x) => String(x).toLowerCase()));
+  const fp = JSON.stringify([icons.map((ic) => [trayVisKey(ic), trayVisName(ic), (ic.png || '').length]), [...hidden]]);
+  if (fp !== trayVisFp) {
+    trayVisFp = fp;
+    const list = document.getElementById('tray-vis-list');
+    list.innerHTML = '';
+    icons.forEach((ic) => {
+      const key = trayVisKey(ic);
+      const row = document.createElement('div');
+      row.className = 'st-row';
+      const left = document.createElement('div');
+      left.className = 'tray-vis-left';
+      const ico = document.createElement('div');
+      ico.className = 'tray-vis-ico';
+      const name = trayVisName(ic);
+      if (ic.png) { const img = document.createElement('img'); img.src = ic.png; img.alt = ''; img.draggable = false; ico.appendChild(img); }
+      else { const sp = document.createElement('span'); sp.textContent = name.slice(0, 1); ico.appendChild(sp); }
+      const nm = document.createElement('span');
+      nm.className = 'tray-vis-name st-row-label';
+      nm.textContent = name;
+      nm.title = [ic.appName, ic.tip].filter(Boolean).join('\n');
+      left.append(ico, nm);
+      const sw = document.createElement('div');
+      sw.className = 'mac-switch' + (hidden.has(key) ? '' : ' on');
+      sw.addEventListener('click', () => {
+        const show = !sw.classList.contains('on');
+        sw.classList.toggle('on', show);
+        window.macShell.setTrayAppVisibility(key, show ? 'show' : 'hide');
+      });
+      row.append(left, sw);
+      list.appendChild(row);
+    });
+    list.style.display = icons.length ? '' : 'none';
+    document.getElementById('tray-vis-empty').style.display = icons.length ? 'none' : '';
+  }
+  // 停在这页时跟着变（新开的软件放进托盘、退出的软件图标消失）
+  if (currentPane === 'menubar') trayVisTimer = setTimeout(refreshTrayVis, 2000);
+}
+function stopTrayVis() { clearTimeout(trayVisTimer); trayVisTimer = null; }
+async function trayVisAll(show) {
+  const keys = trayVisIcons.map(trayVisKey);
+  if (!keys.length) return;
+  if (window.macShell.setTrayAppVisibilityBulk) await window.macShell.setTrayAppVisibilityBulk(keys, show ? 'show' : 'hide');
+  else for (const k of keys) await window.macShell.setTrayAppVisibility(k, show ? 'show' : 'hide');
+  trayVisFp = '';
+  setTimeout(refreshTrayVis, 60);
+}
+document.getElementById('btn-tray-showall').addEventListener('click', () => trayVisAll(true));
+document.getElementById('btn-tray-hideall').addEventListener('click', () => trayVisAll(false));
+
+
+// ── 冲突与兼容：每条写清是什么、为什么、怎么解决，能一键处理 ──
+let conflicts = [];
+const CONFLICT_BTNS = {
+  quit: { label: '退出这个软件', primary: true },
+  'open-contrast': { label: '打开对比度设置', primary: true },
+  'desk-resume': { label: '已处理，重新排列', primary: true },
+  'mac-desktop-off': { label: '不再排列桌面图标' },
+};
+function conflictAgo(t) {
+  const m = Math.round((Date.now() - t) / 60000);
+  if (m < 1) return '刚刚发现';
+  if (m < 60) return `${m} 分钟前发现`;
+  return `${Math.round(m / 60)} 小时前发现`;
+}
+function renderConflicts() {
+  const list = document.getElementById('conflict-list');
+  const empty = document.getElementById('conflict-empty');
+  const badge = document.getElementById('nav-conflict-badge');
+  const live = conflicts.filter((c) => !c.ignored);
+  if (badge) { badge.textContent = String(live.length); badge.classList.toggle('show', live.length > 0); }
+  if (!list) return;
+  list.innerHTML = '';
+  empty.style.display = conflicts.length ? 'none' : '';
+  for (const c of conflicts) {
+    const card = document.createElement('div');
+    card.className = 'st-group conflict-card' + (c.ignored ? ' ignored' : '');
+    const head = document.createElement('div');
+    head.className = 'conflict-head';
+    const t = document.createElement('div');
+    t.className = 'conflict-title';
+    t.textContent = (c.ignored ? '（已不再提醒）' : '') + c.title;
+    const tm = document.createElement('div');
+    tm.className = 'conflict-time';
+    tm.textContent = conflictAgo(c.at);
+    head.append(t, tm);
+    card.appendChild(head);
+    const line = (k, v) => { if (!v) return; const d = document.createElement('div'); d.className = 'conflict-line'; const b = document.createElement('b'); b.textContent = k; d.append(b, document.createTextNode(v)); card.appendChild(d); };
+    if (c.procs && c.procs.length) line('正在运行', [...new Set(c.procs.map((p) => p.name))].join('、'));
+    line('为什么冲突', c.why || (c.fix ? '' : c.body));
+    line('怎么解决', c.fix);
+    const btns = document.createElement('div');
+    btns.className = 'conflict-btns';
+    const mk = (label, primary, fn) => { const b = document.createElement('button'); b.className = 'mac-btn' + (primary ? ' primary' : ''); b.textContent = label; b.addEventListener('click', async () => { b.disabled = true; try { await fn(); } finally { b.disabled = false; } }); btns.appendChild(b); };
+    const act = async (a) => { const r = await window.macShell.conflictAction(c.key, a); if (Array.isArray(r)) { conflicts = r; renderConflicts(); } };
+    mk(c.ignored ? '恢复提醒' : '不再提醒', false, () => act(c.ignored ? 'unignore' : 'ignore'));
+    for (const a of c.actions || []) { const d = CONFLICT_BTNS[a]; if (d) mk(d.label, d.primary, () => act(a)); }
+    card.appendChild(btns);
+    list.appendChild(card);
+  }
+}
+async function loadConflicts() {
+  try { const r = await window.macShell.getConflicts(); if (Array.isArray(r)) conflicts = r; } catch { }
+  renderConflicts();
+}
+if (window.macShell.onConflictsUpdate) window.macShell.onConflictsUpdate((r) => { if (Array.isArray(r)) { conflicts = r; renderConflicts(); } });
+document.getElementById('btn-conflict-recheck')?.addEventListener('click', async (e) => {
+  const b = e.currentTarget; b.disabled = true; b.textContent = '检查中…';
+  try { const r = await window.macShell.conflictAction('', 'recheck'); if (Array.isArray(r)) conflicts = r; } catch { }
+  b.disabled = false; b.textContent = '重新检查';
+  renderConflicts();
+});
+loadConflicts();

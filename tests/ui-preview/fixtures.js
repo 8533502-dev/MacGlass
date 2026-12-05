@@ -98,6 +98,14 @@ module.exports = {
     getSystemInfo: () => systemInfo,
     listWindows: () => windows,
     listTrayApps: () => [],
+    // 托盘图标（设置 → 菜单栏 用）
+    getTrayIcons: () => [
+      { id: 't1', processName: 'Weixin', uid: 1, tip: '微信', png: 'data:image/svg+xml;utf8,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect width="16" height="16" rx="4" fill="#07c160"/></svg>') },
+      { id: 't2', processName: 'ToDesk', uid: 2, tip: 'ToDesk', png: 'data:image/svg+xml;utf8,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect width="16" height="16" rx="4" fill="#1f7bff"/></svg>') },
+      { id: 't3', processName: 'steam', uid: 3, tip: 'Steam' },
+      { id: 't4', processName: 'clash-verge', uid: 4, tip: 'Clash Verge 2.5.10', appName: 'Clash Verge' },
+      { id: 't5', processName: 'explorer', guid: 'vol', tip: '扬声器 (USB): 46%' },
+    ],
     listInstalledApps: () => installedApps,
     getWallpaper: () => wallpaperFixture(),
     systemPower: () => ({ ok: true }),

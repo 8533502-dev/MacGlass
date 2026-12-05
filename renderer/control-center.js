@@ -30,6 +30,13 @@ const ICONS = {
   play: '<path d="M7 4.6v14.8L19.4 12z"/>',
   pause: '<rect x="6" y="4.8" width="4.2" height="14.4" rx="1.2"/><rect x="13.8" y="4.8" width="4.2" height="14.4" rx="1.2"/>',
   chev: '<path d="m9 5 7 7-7 7"/>',
+  headphones: '<path d="M4.2 15.5v-3.3a7.8 7.8 0 0 1 15.6 0v3.3"/><rect x="3.4" y="13.6" width="4.4" height="6.6" rx="1.8" fill="currentColor" stroke="none"/><rect x="16.2" y="13.6" width="4.4" height="6.6" rx="1.8" fill="currentColor" stroke="none"/>',
+  display: '<rect x="3" y="4.5" width="18" height="12" rx="2.2"/><path d="M9 20h6M12 16.5V20"/>',
+  phone: '<rect x="7" y="2.8" width="10" height="18.4" rx="2.6"/><path d="M10.6 5.4h2.8"/>',
+  check: '<path d="m5 12.5 4.4 4.4L19 7.4" stroke-width="2.2"/>',
+  lockSm: '<rect x="6" y="11" width="12" height="9" rx="2.2" fill="currentColor" stroke="none"/><path d="M8.6 11V8.4a3.4 3.4 0 0 1 6.8 0V11"/>',
+  wifi1: '<path d="M2.6 9.3a13.6 13.6 0 0 1 18.8 0" opacity="0.3"/><path d="M5.8 12.7a9 9 0 0 1 12.4 0" opacity="0.3"/><path d="M9 16a4.4 4.4 0 0 1 6 0"/><circle cx="12" cy="19.2" r="1.3" fill="currentColor" stroke="none"/>',
+  wifi2: '<path d="M2.6 9.3a13.6 13.6 0 0 1 18.8 0" opacity="0.3"/><path d="M5.8 12.7a9 9 0 0 1 12.4 0"/><path d="M9 16a4.4 4.4 0 0 1 6 0"/><circle cx="12" cy="19.2" r="1.3" fill="currentColor" stroke="none"/>',
 };
 function svg(name) { return `<svg class="g" viewBox="0 0 24 24">${ICONS[name] || ''}</svg>`; }
 function setIcon(el, name) {
@@ -295,6 +302,172 @@ document.querySelectorAll('[data-media]').forEach((btn) => {
   });
 });
 
+// ---------- 详情里的列表：声音输出设备 / Wi-Fi / 蓝牙 ----------
+const esc = (t) => String(t == null ? '' : t).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+function devRow({ icon, name, on, st, tail, busy }) {
+  return `<div class="dev-row${busy ? ' busy' : ''}"><div class="circle${on ? ' on' : ''}">${svg(icon)}</div><span class="nm">${esc(name)}</span>${st != null ? `<span class="st">${esc(st)}</span>` : ''}${tail ? `<span class="tail">${svg(tail)}</span>` : ''}</div>`;
+}
+// 列表内容变了，面板高度跟着变（详情开着时）
+function refitDetail() {
+  const panel = document.querySelector('.detail-panel.show');
+  if (panel && root.classList.contains('detail-open')) animateRootHeight(panel.offsetHeight + 24 + 2);
+}
+function sys(cmd, args) { return window.macShell.ccSys ? window.macShell.ccSys(cmd, args).catch(() => null) : Promise.resolve(null); }
+
+// 声音：输出设备（名字里看得出是耳机 / 显示器的换个图标）
+function audioIcon(name) {
+  if (/耳机|headphone|headset|airpods|buds|earphone/i.test(name)) return 'headphones';
+  if (/nvidia|amd high definition|intel.*display|hdmi|displayport|显示器|monitor/i.test(name)) return 'display';
+  return 'speaker';
+}
+// 「扬声器 (HECATE G1500 BAR)」→「HECATE G1500 BAR」；「Q32G11ZNE (NVIDIA High Definition Audio)」→「Q32G11ZNE」
+function audioName(name) {
+  const m = /^(.*?)\s*\((.+)\)\s*$/.exec(name || '');
+  if (!m) return name || '未知设备';
+  return !m[1] || /^(扬声器|speakers?|耳机|headphones?|耳麦|headset|数字输出|digital output|线路输出|line out)$/i.test(m[1]) ? m[2] : m[1];
+}
+let audioDevs = [];
+async function loadAudio() {
+  const list = await sys('audio-devices');
+  if (!Array.isArray(list)) return;
+  audioDevs = list;
+  renderAudio();
+}
+function renderAudio(busyId) {
+  const box = $('audio-out');
+  if (!audioDevs.length) { box.innerHTML = '<div class="dev-empty">没有可用的输出设备</div>'; refitDetail(); return; }
+  box.innerHTML = audioDevs.map((d) => devRow({ icon: audioIcon(d.name), name: audioName(d.name), on: d.default, busy: d.id === busyId, st: d.id === busyId ? '' : null })).join('');
+  [...box.children].forEach((row, i) => row.addEventListener('click', () => pickAudio(audioDevs[i])));
+  refitDetail();
+}
+async function pickAudio(d) {
+  if (!d || d.default) return;
+  // 先把选中状态切过去（跟手），再真正设置，设置完以系统为准
+  audioDevs.forEach((x) => { x.default = x.id === d.id; });
+  renderAudio(d.id);
+  await sys('audio-set-default', [d.id]);
+  await loadAudio();
+  refreshLive();
+}
+
+// Wi-Fi：已知网络 / 其他网络；点已知的直接连，点没连过的就地输密码
+let wifi = null;
+let wifiBusy = '';
+let joinFor = '';
+let joinErr = '';
+function sigIcon(n) { return n.signal >= 70 ? 'wifi' : n.signal >= 40 ? 'wifi2' : 'wifi1'; }
+async function loadWifi(scan) {
+  const r = await sys('wifi-list', scan ? ['scan'] : []);
+  if (!r || r.ok === false) {
+    wifi = { noWifi: true, on: false, networks: [] };
+  } else wifi = r;
+  renderWifi();
+}
+function renderWifi() {
+  if (!wifi) return;
+  const on = wifi.on !== false && !wifi.noWifi;
+  $('wifi-switch').classList.toggle('on', on);
+  $('wifi-circle').classList.toggle('on', on);
+  const nets = (wifi.networks || []).slice().sort((a, b) => (b.connected - a.connected) || (b.signal - a.signal));
+  const known = nets.filter((n) => n.known || n.connected);
+  const other = nets.filter((n) => !n.known && !n.connected).slice(0, 12);
+  const rowHtml = (n) => {
+    let h = devRow({ icon: sigIcon(n), name: n.ssid, on: n.connected, busy: wifiBusy === n.ssid, st: wifiBusy === n.ssid ? '正在连接' : n.connected ? '已连接' : null, tail: n.secure ? 'lockSm' : null });
+    if (joinFor === n.ssid) {
+      h += `<div class="join-box"><input type="password" placeholder="输入「${esc(n.ssid)}」的密码" /><button>加入</button></div>`;
+      if (joinErr) h += `<div class="join-err">${esc(joinErr)}</div>`;
+    }
+    return h;
+  };
+  const fill = (box, list, emptyText) => {
+    box.innerHTML = list.length ? list.map(rowHtml).join('') : (emptyText ? `<div class="dev-empty">${emptyText}</div>` : '');
+    box.querySelectorAll('.dev-row').forEach((row, i) => row.addEventListener('click', () => pickWifi(list[i])));
+    const input = box.querySelector('.join-box input');
+    if (input) {
+      const btn = box.querySelector('.join-box button');
+      const go = () => joinWifi(joinFor, input.value);
+      btn.addEventListener('click', go);
+      input.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); if (e.key !== 'Escape') e.stopPropagation(); });
+      setTimeout(() => input.focus(), 30);
+    }
+  };
+  const emptyKnown = wifi.noWifi ? '这台电脑没有无线网卡' : !on ? 'Wi-Fi 已关闭' : '';
+  fill($('wifi-known'), on ? known : [], emptyKnown);
+  $('wifi-known-title').style.display = on && !known.length ? 'none' : '';
+  fill($('wifi-other'), on ? other : [], on && !other.length && !known.length ? '没有找到网络' : '');
+  $('wifi-other-title').style.display = on && other.length ? '' : 'none';
+  refitDetail();
+}
+async function pickWifi(n) {
+  if (!n || n.connected || wifiBusy) return;
+  joinErr = '';
+  if (n.known && n.profile) {
+    wifiBusy = n.ssid; joinFor = ''; renderWifi();
+    await sys('wifi-connect', [n.profile]);
+    // 连接要一两秒：等它连上再刷新
+    for (let i = 0; i < 10; i++) {
+      await new Promise((r) => setTimeout(r, 700));
+      await loadWifi(false);
+      if ((wifi.networks || []).some((x) => x.ssid === n.ssid && x.connected)) break;
+    }
+    wifiBusy = ''; renderWifi();
+    return;
+  }
+  if (!n.secure) { joinWifi(n.ssid, ''); return; }
+  joinFor = joinFor === n.ssid ? '' : n.ssid;
+  renderWifi();
+}
+async function joinWifi(ssid, password) {
+  if (!ssid || wifiBusy) return;
+  const n = (wifi.networks || []).find((x) => x.ssid === ssid);
+  if (n && n.secure && password.length < 8) { joinErr = '密码至少 8 位'; renderWifi(); return; }
+  wifiBusy = ssid; joinErr = ''; renderWifi();
+  const r = await sys('wifi-join', password ? [ssid, password] : [ssid]);
+  wifiBusy = '';
+  if (r && r.ok) { joinFor = ''; await loadWifi(false); return; }
+  if (r && r.reason === 'unsupported') {
+    // 企业网络要账号登录：交给 Windows 的网络面板
+    joinFor = '';
+    window.macShell.hideControlCenter();
+    window.macShell.launchTarget('ms-availablenetworks:');
+    return;
+  }
+  joinErr = '无法加入：密码不正确或信号太弱';
+  renderWifi();
+}
+$('wifi-switch').addEventListener('click', async () => {
+  if (!wifi || wifi.noWifi) return;
+  const next = !$('wifi-switch').classList.contains('on');
+  $('wifi-switch').classList.toggle('on', next);
+  const r = await sys('wifi-radio', [next ? 'on' : 'off']);
+  if (!r || !r.ok) {
+    // 这台电脑不让程序开关无线网卡：打开 Windows 的 Wi-Fi 设置
+    window.macShell.hideControlCenter();
+    window.macShell.launchTarget('ms-settings:network-wifi');
+    return;
+  }
+  setTimeout(() => loadWifi(next), 900);
+});
+
+// 蓝牙：已配对的设备，连着的是蓝色；点了打开 Windows 蓝牙设置去连接 / 断开
+function btIcon(name) {
+  if (/airpods|buds|耳机|headphone|headset|earphone|beats/i.test(name)) return 'headphones';
+  if (/iphone|phone|手机|galaxy|pixel|huawei|xiaomi|redmi|oppo|vivo|honor|荣耀/i.test(name)) return 'phone';
+  return 'bluetooth';
+}
+async function loadBt() {
+  const list = await sys('bt-list');
+  const box = $('bt-list');
+  if (!Array.isArray(list) || !list.length) { box.innerHTML = '<div class="dev-empty">没有配对过的设备</div>'; refitDetail(); return; }
+  list.sort((a, b) => b.connected - a.connected);
+  box.innerHTML = list.map((d) => devRow({ icon: btIcon(d.name), name: d.name, on: d.connected, st: d.connected ? '已连接' : '未连接' })).join('');
+  [...box.children].forEach((row) => row.addEventListener('click', () => {
+    window.macShell.hideControlCenter();
+    window.macShell.launchTarget('ms-settings:bluetooth');
+  }));
+  refitDetail();
+}
+
 // ---------- 详情展开 ----------
 const root = $('cc-root');
 // 和 macOS 一样：模块展开时整个面板收缩到详情的高度，收回时再长回来
@@ -315,6 +488,9 @@ function openDetail(name) {
   });
   root.classList.add('detail-open');
   if (panel) animateRootHeight(panel.offsetHeight + 24 + 2);
+  if (name === 'sound') loadAudio();
+  if (name === 'wifi') { joinFor = ''; joinErr = ''; if (wifi) renderWifi(); loadWifi(false).then(() => { if (root.classList.contains('detail-open')) loadWifi(true); }); }
+  if (name === 'bt') loadBt();
 }
 function closeDetail() {
   if (!root.classList.contains('detail-open')) return;
@@ -378,19 +554,29 @@ async function init() {
   // 背景模糊：主程序弹出前截下背后那一块（整个窗口大小），这里按窗口坐标对齐后模糊
   if (window.macShell.onCcBackdrop) {
     const bd = document.getElementById('cc-bd');
+    // 弹出前：先回到动画第一帧，新背景图解码好再换上（主程序等 window.__ccReady 好了才让窗口露出来，不闪）
     window.macShell.onCcBackdrop((m) => {
-      if (!m || !m.path) { document.body.classList.remove('has-bd'); return; }
-      const r = root.getBoundingClientRect();
-      bd.style.backgroundImage = `url("${window.macShell.fileUrl(m.path, m.v)}")`;
-      bd.style.backgroundSize = `${window.innerWidth}px ${window.innerHeight}px`;
-      bd.style.backgroundPosition = `${40 - r.left}px ${40 - r.top}px`;
-      document.body.classList.add('has-bd');
+      root.classList.remove('opening');
+      root.classList.add('pre-open');
+      window.__ccReadyV = m && m.v;
+      if (!m || !m.path) { document.body.classList.remove('has-bd'); window.__ccReady = Promise.resolve(); return; }
+      const url = window.macShell.fileUrl(m.path, m.v);
+      const img = new Image();
+      img.src = url;
+      window.__ccReady = Promise.race([img.decode().catch(() => { }), new Promise((r) => setTimeout(r, 150))]).then(() => {
+        const r = root.getBoundingClientRect();
+        bd.style.backgroundImage = `url("${url}")`;
+        bd.style.backgroundSize = `${window.innerWidth}px ${window.innerHeight}px`;
+        bd.style.backgroundPosition = `${40 - r.left}px ${40 - r.top}px`;
+        document.body.classList.add('has-bd');
+      });
     });
   }
   // 每次弹出：重播下拉动画、回到主界面、刷新音量亮度
   window.addEventListener('focus', () => {
     root.classList.remove('opening');
     void root.offsetWidth;
+    root.classList.remove('pre-open');
     root.classList.add('opening');
     refreshLive();
   });

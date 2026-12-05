@@ -30,6 +30,11 @@ const MANIFEST_SOURCES = [
   ...GH_PROXIES.map((p) => ({ name: new URL(p).host, url: p + DEFAULT_MANIFEST_URL })),
 ];
 
+// 测试版渠道（发测试版时上传到这里）：设置里打开「接收测试版」才问它，清单必须带正确签名
+const BETA_SOURCE = { name: '测试版', url: 'http://8.136.240.91/macglass/manifest.json', beta: true };
+let betaOn = false;
+function setBeta(on) { betaOn = Boolean(on); }
+
 function signedPayload(m) {
   return `MacGlass update\n${m.version}\n${String(m.sha256 || '').toLowerCase()}\n${m.size}`;
 }
@@ -168,19 +173,39 @@ async function checkForUpdates(manifestUrl = DEFAULT_MANIFEST_URL, token = '') {
   const valid = [];
   const errors = [];
   await new Promise((resolve) => {
-    let pending = MANIFEST_SOURCES.length;
+    const sources = betaOn ? [...MANIFEST_SOURCES, BETA_SOURCE] : MANIFEST_SOURCES;
+    let pending = sources.length;
     let graceTimer = null;
+    // 国内服务器发版时立刻同步、一定是最新的；第三方镜像可能还缓存着旧版本（jsDelivr 国内节点最长 12 小时）。
+    // 所以除了「第一份到了再等 1.5 秒」，还要等国内服务器回话（最多等到开始后 6 秒），免得服务器慢一点就拿了镜像的旧版本
+    const isCnSrc = (src) => src.url.startsWith(CN_MIRROR) || src.beta;
+    let cnLeft = sources.filter(isCnSrc).length; // 国内服务器（正式版、测试版）都回话了才算
+    let cnDone = cnLeft === 0;
+    let graceOver = false;
+    const startAt = Date.now();
     const finish = () => { clearTimeout(graceTimer); clearTimeout(hardTimer); resolve(); };
+    const maybeFinish = () => { if (graceOver && (cnDone || Date.now() - startAt >= 6000)) finish(); };
     const hardTimer = setTimeout(finish, 20000);
-    for (const src of MANIFEST_SOURCES) {
+    for (const src of sources) {
+      const isCn = isCnSrc(src);
       fetchManifest(src.url, {}, track)
         .then((m) => {
+          if (src.beta && !verifyManifestSignature(m)) throw new Error('测试版清单签名不对');
           if (!verifyManifestSignature(m) && !(src.trusted && !m.signature)) throw new Error(`${src.name} 的更新清单签名不对`);
           valid.push({ m, src });
-          if (!graceTimer) graceTimer = setTimeout(finish, 1500);
+          if (!graceTimer) {
+            graceTimer = setTimeout(() => {
+              graceOver = true;
+              maybeFinish();
+              if (!cnDone) setTimeout(() => maybeFinish(), Math.max(0, 6000 - (Date.now() - startAt)));
+            }, 1500);
+          }
         })
         .catch((err) => errors.push(err))
-        .finally(() => { if (--pending === 0) finish(); });
+        .finally(() => {
+          if (isCn) { if (--cnLeft <= 0) cnDone = true; maybeFinish(); }
+          if (--pending === 0) finish();
+        });
     }
   });
   for (const req of track) { try { req.destroy(); } catch { } }
@@ -383,6 +408,8 @@ function installUpdate(zipPath, expectedVersion) {
 
   // package.json 最后写：它就是「装完了」的标记，中途失败的话版本号不会变，下次还能再更新
   const ordered = entries.filter((e) => e.name !== 'package.json').concat(pkgEntry);
+  // 先把要被换掉的旧文件备份起来：新版本连续启动不起来时，services/boot-guard.js 拿它退回旧版本
+  try { backupBeforeInstall(ordered, getCurrentVersion(), newVersion); } catch (e) { /* 备份失败不挡更新 */ }
   let written = 0;
   for (const e of ordered) {
     if (e.name.split('/')[0] === 'node_modules') continue;
@@ -391,6 +418,33 @@ function installUpdate(zipPath, expectedVersion) {
   const now = getCurrentVersion();
   if (now !== newVersion) throw new Error(`文件已写入，但读回来的版本还是 ${now}`);
   return { ok: true, mode: 'inplace', version: newVersion, written };
+}
+
+function backupDir() {
+  let base = '';
+  try { base = path.join(require('electron').app.getPath('appData'), 'mac-glass-shell'); } catch { base = path.join(os.tmpdir(), 'mac-glass-shell'); }
+  return path.join(base, 'update-backup');
+}
+
+// 只备份「会变」的文件：内容一样的不用存；新版本才有的记进 added（退回时挪开）
+function backupBeforeInstall(entries, fromVersion, toVersion) {
+  const dir = backupDir();
+  fs.rmSync(dir, { recursive: true, force: true });
+  const files = [], added = [];
+  for (const e of entries) {
+    if (e.name.endsWith('/') || e.name.split('/')[0] === 'node_modules') continue;
+    const target = path.join(APP_ROOT, ...e.name.split('/'));
+    let old = null;
+    try { old = fs.readFileSync(target); } catch { }
+    if (!old) { added.push(e.name); continue; }
+    if (old.equals(e.data)) continue;
+    const dst = path.join(dir, 'files', ...e.name.split('/'));
+    fs.mkdirSync(path.dirname(dst), { recursive: true });
+    fs.writeFileSync(dst, old);
+    files.push(e.name);
+  }
+  // backup.json 最后写：有它才算备份完整
+  fs.writeFileSync(path.join(dir, 'backup.json'), JSON.stringify({ from: fromVersion, to: toVersion, files, added, at: Date.now() }));
 }
 
 // 需要管理员权限时：弹一次 Windows 的管理员确认，用 robocopy 把临时目录复制过去，然后重新打开 MacGlass
@@ -430,6 +484,9 @@ function cleanupOldFiles(dir = APP_ROOT, depth = 0) {
 }
 
 module.exports = {
+  backupBeforeInstall,
+  backupDir,
+  setBeta,
   getCurrentVersion,
   compareSemver,
   checkForUpdates,

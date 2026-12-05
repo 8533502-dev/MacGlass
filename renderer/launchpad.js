@@ -41,7 +41,7 @@ let mainApps = []; // app + system，已排序
 let utilityApps = []; // 收进「Windows」文件夹的
 // 自动整理的文件夹（app-catalog.js 的 group）：开发环境的零碎入口、硬件驱动工具
 // 自动整理的文件夹（顺序 = 启动台里的顺序）。第一页只放自己装的应用，工具类、Windows 自带的都分类收好
-const GROUP_FOLDERS = [['dev', '开发工具'], ['hw', '硬件与驱动'], ['accessory', 'Windows 附件'], ['msapps', '微软应用'], ['systool', '系统工具'], ['access', '辅助功能'], ['other', '其他']];
+const GROUP_FOLDERS = [['ai', 'AI'], ['dev', '开发工具'], ['hw', '硬件与驱动'], ['accessory', 'Windows 附件'], ['msapps', '微软应用'], ['systool', '系统工具'], ['access', '辅助功能'], ['other', '其他']];
 const SYSTEM_GROUPS = new Set(['accessory', 'msapps', 'systool', 'access']);
 let groupApps = {};
 let filtered = []; // 当前网格里的条目：应用对象，或 { isFolder, name, apps }

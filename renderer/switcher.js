@@ -1,5 +1,5 @@
 // 应用切换器（macOS ⌘Tab 样式）
-// 按住 Alt 连按 ` 往后选，松开 Alt 就切过去；← → / Tab / Shift+Tab 选择，Enter 切换，Q 退出所选应用，H 隐藏，Esc 取消
+// 按住 Alt 连按 Tab（或 `）往后选，松开 Alt 就切过去；← → / Tab / Shift+Tab 选择，Enter 切换，Q 退出所选应用，H 隐藏，Esc 取消
 const hudEl = document.getElementById('sw-hud');
 const listEl = document.getElementById('sw-list');
 const nameEl = document.getElementById('sw-name');
@@ -174,12 +174,42 @@ window.macShell.onSwitcherOpen((payload) => {
     return;
   }
   apps = (payload && payload.apps) || [];
-  selectedIdx = apps.length > 1 ? 1 : 0;
+  selectedIdx = payload && Number.isInteger(payload.selected) ? Math.min(payload.selected, Math.max(0, apps.length - 1)) : apps.length > 1 ? 1 : 0;
   hudEl.style.animation = 'none';
   void hudEl.offsetWidth;
   hudEl.style.animation = '';
   render();
+  // 键盘钩子打开的：画好这一帧再显示（不闪上一次的内容）
+  if (payload && payload.ready) requestAnimationFrame(() => window.macShell.switcherReady());
+});
+
+// ⌘Tab 时窗口不拿焦点，按键由键盘钩子转过来
+if (window.macShell.onSwitcherCmd) window.macShell.onSwitcherCmd((m) => {
+  if (!m) return;
+  if (m.cmd === 'step') step(m.d || 1);
+  else if (m.cmd === 'commit') { if (apps.length) activateSelected(); else window.macShell.hideSwitcher(); }
+  else if (m.cmd === 'cancel') window.macShell.hideSwitcher();
+  else if (m.cmd === 'quit') quitSelected();
 });
 
 window.macShell.onThemeUpdate((t) => document.body.classList.toggle('theme-light', t === 'light'));
 window.macShell.getResolvedTheme().then((t) => document.body.classList.toggle('theme-light', t === 'light'));
+
+
+// 自检：切换器开着、15 秒没任何动作又不在前台（松开 Alt 的消息丢了），自己收起
+let swLastAct = performance.now();
+['mousemove', 'keydown', 'wheel', 'mousedown'].forEach((ev) => document.addEventListener(ev, () => { swLastAct = performance.now(); }, true));
+window.macShell.onSwitcherOpen(() => { swLastAct = performance.now(); });
+if (window.macShell.onSwitcherCmd) window.macShell.onSwitcherCmd(() => { swLastAct = performance.now(); });
+// 注意：窗口开了 backgroundThrottling:false，藏起来以后 visibilityState 还是 visible，要问主进程窗口到底在不在
+setInterval(async () => {
+  if (!apps.length || document.hasFocus() || performance.now() - swLastAct <= 15000) return;
+  let shown = false;
+  try { shown = window.macShell.switcherVisible ? await window.macShell.switcherVisible() : false; } catch { }
+  if (!shown) { swLastAct = performance.now(); return; }
+  {
+    swLastAct = performance.now();
+    try { if (window.macShell.selfHeal) window.macShell.selfHeal('stale'); } catch { }
+    window.macShell.hideSwitcher();
+  }
+}, 3000);

@@ -105,9 +105,22 @@ namespace MacGlassBridge
                     if (a2) AttachThreadInput(me, tgT, false);
                 }
                 if (GetForegroundWindow() == h) return true;
+                // 前台是商店应用（设置、计算器…）等时挂输入队列也不行：发一下「零位移」的鼠标移动，让本进程成为最近的输入来源，
+                // 系统就允许它设前台了（不按任何键、鼠标不动；带我们的标记，自己的鼠标钩子不会当成用户操作）
+                try
+                {
+                    mouse_event(0x0001, 0, 0, 0, new UIntPtr(0x4D474D47));
+                    AllowSetForegroundWindow(0xFFFFFFFF);
+                    BringWindowToTop(h);
+                    SetForegroundWindow(h);
+                }
+                catch { }
+                if (GetForegroundWindow() == h) return true;
                 SwitchToThisWindow(h, true);
                 return GetForegroundWindow() == h;
             }
+            [DllImport("user32.dll")] static extern void mouse_event(uint flags, int dx, int dy, uint data, UIntPtr extra);
+            [DllImport("user32.dll")] static extern bool AllowSetForegroundWindow(uint pid);
 
             public static string ClassOf(IntPtr h)
             {

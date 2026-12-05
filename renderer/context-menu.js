@@ -139,9 +139,19 @@ window.macShell.onDesktopMenuClose(() => closeNow());
 document.addEventListener('mousedown', (e) => {
   if (!e.target.closest('.menu')) closeNow();
 });
+// 鼠标离开菜单：去掉高亮（和 macOS 一样，鼠标不在菜单上就没有蓝色选中条）；开着子菜单的那一行留着
+menuEl.addEventListener('mouseleave', () => { if (!closing) menuEl.querySelectorAll('.row.active').forEach((r) => { if (r !== subOwner) r.classList.remove('active'); }); });
+subEl.addEventListener('mouseleave', () => { if (!closing) subEl.querySelectorAll('.row.active').forEach((r) => r.classList.remove('active')); });
 document.addEventListener('contextmenu', (e) => e.preventDefault());
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') { closeNow(); return; }
+  // 快捷字母（不显示出来）：桌面右键后按 E = 刷新。按物理键位认，中文输入法开着也一样
+  // 认物理键位（中文输入法开着时 key 是 Process）；远程控制 / 软键盘发来的按键没有键位，再按字母认
+  const letter = /^Key[A-Z]$/.test(e.code) ? e.code : (/^[a-z]$/i.test(e.key) ? 'Key' + e.key.toUpperCase() : (e.keyCode >= 65 && e.keyCode <= 90 ? 'Key' + String.fromCharCode(e.keyCode) : ''));
+  if (!e.ctrlKey && !e.altKey && !e.metaKey && letter) {
+    const hit = [...menuEl.querySelectorAll('.row:not(.disabled)')].find((r) => r._item && r._item.key === letter);
+    if (hit) { e.preventDefault(); choose(hit); return; }
+  }
   const container = subOwner ? subEl : menuEl;
   const rows = [...container.querySelectorAll('.row:not(.disabled)')];
   const cur = rows.findIndex((r) => r.classList.contains('active') && r !== subOwner);

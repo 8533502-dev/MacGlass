@@ -472,7 +472,8 @@ namespace MacGlassBridge
                         break;
                     case "focus":
                         {
-                            IntPtr fh = new IntPtr(long.Parse(args[1]));
+                            // "shell"：桌面窗口（关掉桌面右键菜单后把前台还给桌面，和点了桌面一样）
+                            IntPtr fh = args[1] == "shell" ? GetShellWindow() : new IntPtr(long.Parse(args[1]));
                             if (IsWindow(fh) && !IsWindowVisible(fh) && !IsIconic(fh) && WinFix.ExternalShowUnsafe(fh))
                             {
                                 // 软件自己藏起来的窗口：不硬显示，告诉调用方是哪个进程，让它用托盘图标等正常办法打开
@@ -548,6 +549,9 @@ namespace MacGlassBridge
                     case "watchdog-stop":
                         {
                             // 让守护进程自己收尾（注销顶部 appbar、恢复任务栏），不要直接杀
+                            // 不登记顶部应用栏的模式（默认）没有窗口可关：用一个有名字的事件叫它退出（以前叫不动，只能等 1.5 秒后被强杀，
+                            // 强杀就走不到收尾，任务栏一直被它藏着，退出 MacGlass 后要好几秒才冒出来）
+                            try { EventWaitHandle ev; if (EventWaitHandle.TryOpenExisting(WatchdogStopEventName, out ev)) { using (ev) ev.Set(); } } catch { }
                             IntPtr bar = FindWindow(null, "MacGlassTopAppBar");
                             if (bar != IntPtr.Zero) PostMessage(bar, 0x0010 /* WM_CLOSE */, IntPtr.Zero, IntPtr.Zero);
                             for (int i = 0; i < 30 && bar != IntPtr.Zero && FindWindow(null, "MacGlassTopAppBar") != IntPtr.Zero; i++) Thread.Sleep(50);
@@ -1035,20 +1039,20 @@ namespace MacGlassBridge
 
         static void SendKeyCombo(byte modVk, byte keyVk)
         {
-            keybd_event(modVk, 0, 0, UIntPtr.Zero);
-            keybd_event(keyVk, 0, 0, UIntPtr.Zero);
-            keybd_event(keyVk, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
-            keybd_event(modVk, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+            keybd_event(modVk, 0, 0, MG_KEY_MARK);
+            keybd_event(keyVk, 0, 0, MG_KEY_MARK);
+            keybd_event(keyVk, 0, KEYEVENTF_KEYUP, MG_KEY_MARK);
+            keybd_event(modVk, 0, KEYEVENTF_KEYUP, MG_KEY_MARK);
         }
 
         static void SendThreeKeyCombo(byte mod1, byte mod2, byte keyVk)
         {
-            keybd_event(mod1, 0, 0, UIntPtr.Zero);
-            keybd_event(mod2, 0, 0, UIntPtr.Zero);
-            keybd_event(keyVk, 0, 0, UIntPtr.Zero);
-            keybd_event(keyVk, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
-            keybd_event(mod2, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
-            keybd_event(mod1, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+            keybd_event(mod1, 0, 0, MG_KEY_MARK);
+            keybd_event(mod2, 0, 0, MG_KEY_MARK);
+            keybd_event(keyVk, 0, 0, MG_KEY_MARK);
+            keybd_event(keyVk, 0, KEYEVENTF_KEYUP, MG_KEY_MARK);
+            keybd_event(mod2, 0, KEYEVENTF_KEYUP, MG_KEY_MARK);
+            keybd_event(mod1, 0, KEYEVENTF_KEYUP, MG_KEY_MARK);
         }
 
         static string GetWindowClassName(IntPtr hWnd)
@@ -1498,6 +1502,9 @@ namespace MacGlassBridge
                 if (IsScreenshotOverlay(fg, excludePid)) return false;
                 if (!IsWindowVisible(fg)) return false;
 
+                // 前台程序把鼠标锁在自己窗口里（游戏都这样，窗口化、最大化着玩的也是）：当成全屏，碰边缘什么都不弹
+                if (PointerClippedTo(fg)) return true;
+
                 // A standard maximized desktop app (with WS_THICKFRAME + WS_MAXIMIZE) is NOT a fullscreen video/game!
                 int style = GetWindowLong(fg, GWL_STYLE);
                 bool hasThickFrame = (style & WS_THICKFRAME) != 0;
@@ -1519,8 +1526,12 @@ namespace MacGlassBridge
                     winRect.Top == mi.rcMonitor.Top &&
                     winRect.Right == mi.rcMonitor.Right &&
                     winRect.Bottom == mi.rcMonitor.Bottom;
+                if (exactMonitorCover) return true;
 
-                return exactMonitorCover;
+                // 3. 窗口没有标题栏，能画东西的那块（客户区）盖满整块屏：无边框游戏常带几像素看不见的边框、或者比屏幕大一点，窗口矩形对不上
+                //    普通软件最大化时有标题栏、让着菜单栏，客户区盖不满整块屏，不会算进来
+                if (!hasCaption && ClientCoversMonitor(fg, mi.rcMonitor.Left, mi.rcMonitor.Top, mi.rcMonitor.Right, mi.rcMonitor.Bottom)) return true;
+                return false;
             }
             catch { return false; }
         }
@@ -1590,6 +1601,8 @@ namespace MacGlassBridge
         [DllImport("user32.dll", EntryPoint = "GetSysColor")]
         private static extern uint GetSysColorWp(int index);
 
+        [DllImport("user32.dll")] private static extern IntPtr GetShellWindow();
+
         static void PrintWallpaper()
         {
             string p = "";
@@ -1612,11 +1625,14 @@ namespace MacGlassBridge
             }
             catch { }
             bool solid = bgType == 1 || (string.IsNullOrEmpty(p) && bgType != 2 && bgType != 3);
+            // 动态壁纸先认：Wallpaper Engine 之类运行时常把系统壁纸清空 / 设成纯色，只看系统设置会当成纯黑
+            //（小组件玻璃、菜单栏黑白字、启动台背景全按黑的算）
+            string live = LiveWallpaperId();
             if (solid)
             {
                 uint c = GetSysColorWp(1 /* COLOR_DESKTOP */);
                 int r = (int)(c & 0xFF), g = (int)((c >> 8) & 0xFF), b = (int)((c >> 16) & 0xFF);
-                Console.WriteLine(Json.Serialize(new Dictionary<string, object> { { "path", "" }, { "solid", r + "," + g + "," + b }, { "mtime", "0" } }));
+                Console.WriteLine(Json.Serialize(new Dictionary<string, object> { { "path", "" }, { "solid", r + "," + g + "," + b }, { "mtime", "0" }, { "live", live } }));
                 return;
             }
             if (string.IsNullOrEmpty(p) || !File.Exists(p))
@@ -1626,7 +1642,7 @@ namespace MacGlassBridge
             }
             long mtime = 0;
             try { if (File.Exists(p)) mtime = File.GetLastWriteTimeUtc(p).Ticks; } catch { }
-            Console.WriteLine(Json.Serialize(new Dictionary<string, object> { { "path", p ?? "" }, { "mtime", mtime.ToString() }, { "live", LiveWallpaperId() } }));
+            Console.WriteLine(Json.Serialize(new Dictionary<string, object> { { "path", p ?? "" }, { "mtime", mtime.ToString() }, { "live", live } }));
         }
 
         // 动态壁纸（Wallpaper Engine、Lively…）：它们把自己的窗口塞到桌面层（Progman / WorkerW 下面），
@@ -1870,6 +1886,25 @@ namespace MacGlassBridge
             }
             catch { }
             AppendExtraApps(results); // .url 快捷方式、桌面快捷方式、Steam 库、已安装的应用（见 win32-bridge-appsextra.cs）
+            // 程序的「产品名」：同一个软件的附带功能入口（腾讯电脑管家的「软件市场」）产品名和主程序一样，启动台据此收起来
+            var prodCache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var r in results)
+            {
+                try
+                {
+                    string t = r.ContainsKey("target") ? (r["target"] as string) : null;
+                    if (string.IsNullOrEmpty(t) || !t.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) continue;
+                    string prod;
+                    if (!prodCache.TryGetValue(t, out prod))
+                    {
+                        prod = "";
+                        try { if (File.Exists(t)) prod = (FileVersionInfo.GetVersionInfo(t).ProductName ?? "").Trim(); } catch { }
+                        prodCache[t] = prod;
+                    }
+                    if (prod.Length > 0) r["product"] = prod;
+                }
+                catch { }
+            }
             Console.WriteLine(Json.Serialize(results));
         }
 
@@ -2248,6 +2283,109 @@ namespace MacGlassBridge
             return maxX < 0 ? Rectangle.Empty : Rectangle.FromLTRB(minX, minY, maxX + 1, maxY + 1);
         }
 
+        // ---------- 老程序（老游戏）只带 32 / 48 像素的小图标：做成 macOS 样式的 256 图标 ----------
+        // 本身是一整块方图（大多数游戏图标）：放大填满圆角方块；形状不规则的：垫在浅色圆角方块上、放大到 62%。
+        // 每个图标文件本进程只看一次；做好的就是 256 的大图，下次看到不再是小图，不会重复处理
+        static readonly HashSet<string> macIconSeen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        static void EnsureMacIcon(string file)
+        {
+            lock (macIconSeen) { if (!macIconSeen.Add(file)) return; }
+            try
+            {
+                Bitmap adapted = null;
+                using (var fs = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                using (var raw = new Bitmap(fs))
+                using (var src = new Bitmap(raw.Width, raw.Height, PixelFormat.Format32bppArgb))
+                {
+                    using (var g = Graphics.FromImage(src)) g.DrawImage(raw, 0, 0, raw.Width, raw.Height);
+                    var r = OpaqueBounds(src);
+                    if (!r.IsEmpty && r.Width <= 64 && r.Height <= 64 && r.Width >= 12 && r.Height >= 12) adapted = MakeMacIcon(src, r);
+                }
+                if (adapted == null) return;
+                string tmp = file + ".tmp";
+                using (adapted) adapted.Save(tmp, ImageFormat.Png);
+                File.Copy(tmp, file, true);
+                File.Delete(tmp);
+            }
+            catch { }
+        }
+
+        static GraphicsPath RoundRectPath(RectangleF rc, float rad)
+        {
+            var gp = new GraphicsPath();
+            float d = rad * 2;
+            gp.AddArc(rc.X, rc.Y, d, d, 180, 90);
+            gp.AddArc(rc.Right - d, rc.Y, d, d, 270, 90);
+            gp.AddArc(rc.Right - d, rc.Bottom - d, d, d, 0, 90);
+            gp.AddArc(rc.X, rc.Bottom - d, d, d, 90, 90);
+            gp.CloseFigure();
+            return gp;
+        }
+
+        static Bitmap MakeMacIcon(Bitmap src, Rectangle r)
+        {
+            // 不透明像素占外框的比例：九成左右就是一整块方图
+            int solid = 0;
+            for (int y = r.Top; y < r.Bottom; y++)
+                for (int x = r.Left; x < r.Right; x++)
+                    if (src.GetPixel(x, y).A > 200) solid++;
+            double fill = solid / (double)(r.Width * r.Height);
+            double aspect = r.Width / (double)r.Height;
+            bool fullBleed = fill >= 0.86 && aspect > 0.8 && aspect < 1.25;
+
+            const int N = 256;
+            // macOS 图标格：圆角方块占画布 824/1024，圆角约为边长的 22.5%
+            float body = N * 824f / 1024f, inset = (N - body) / 2f, rad = body * 0.225f;
+            var rc = new RectangleF(inset, inset - 2, body, body);
+            var outBmp = new Bitmap(N, N, PixelFormat.Format32bppArgb);
+            using (var g = Graphics.FromImage(outBmp))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                g.CompositingQuality = CompositingQuality.HighQuality;
+                // 柔和的投影（叠几层越来越大的淡色圆角方块）
+                for (int i = 6; i >= 1; i--)
+                {
+                    var sr = new RectangleF(rc.X - i * 0.5f, rc.Y + 2 + i * 0.4f, rc.Width + i * 1f, rc.Height + i * 1f);
+                    using (var sp = RoundRectPath(sr, rad + i * 0.5f))
+                    using (var sb = new SolidBrush(Color.FromArgb(5, 0, 0, 0))) g.FillPath(sb, sp);
+                }
+                using (var path = RoundRectPath(rc, rad))
+                {
+                    if (fullBleed)
+                    {
+                        g.SetClip(path);
+                        // 原图边上常有一圈半透明的边：往外多放一点，让边缘落在圆角外面；平滑放大（不放大像素块）
+                        float grow = body * 0.04f;
+                        using (var ia = new ImageAttributes())
+                        {
+                            ia.SetWrapMode(WrapMode.TileFlipXY); // 边缘不混进透明
+                            var dst = new RectangleF(rc.X - grow, rc.Y - grow, rc.Width + grow * 2, rc.Height + grow * 2);
+                            g.DrawImage(src, new[] { new PointF(dst.Left, dst.Top), new PointF(dst.Right, dst.Top), new PointF(dst.Left, dst.Bottom) }, r, GraphicsUnit.Pixel, ia);
+                        }
+                        g.ResetClip();
+                    }
+                    else
+                    {
+                        using (var bg = new LinearGradientBrush(rc, Color.FromArgb(255, 255, 255, 255), Color.FromArgb(255, 236, 236, 240), LinearGradientMode.Vertical))
+                            g.FillPath(bg, path);
+                        float side = body * 0.6f;
+                        float sc = side / Math.Max(r.Width, r.Height);
+                        float w = r.Width * sc, h = r.Height * sc;
+                        using (var ia = new ImageAttributes())
+                        {
+                            ia.SetWrapMode(WrapMode.TileFlipXY);
+                            float x0 = rc.X + (body - w) / 2f, y0 = rc.Y + (body - h) / 2f;
+                            g.DrawImage(src, new[] { new PointF(x0, y0), new PointF(x0 + w, y0), new PointF(x0, y0 + h) }, r, GraphicsUnit.Pixel, ia);
+                        }
+                    }
+                    using (var pen = new Pen(Color.FromArgb(28, 0, 0, 0), 1f)) g.DrawPath(pen, path);
+                }
+            }
+            return outBmp;
+        }
+
         static string ResolveAppsFolderShortcut(string path)
         {
             if (string.IsNullOrEmpty(path) || !path.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase) || !File.Exists(path)) return path;
@@ -2277,7 +2415,7 @@ namespace MacGlassBridge
                 bool fromPkg = pkg != null && pkg[0].Length > 0;
                 // 打包安装的程序（WindowsApps 里）换了取法，用新文件名，旧缓存里错拿的资源管理器图标不再用
                 string outFile = Path.Combine(IconCacheDir, safeName + (isShell ? "-v3.png" : fromPkg ? "-pkg2.png" : "-xl.png"));
-                if (File.Exists(outFile)) return outFile;
+                if (File.Exists(outFile)) { if (!isShell && !fromPkg) EnsureMacIcon(outFile); return outFile; }
                 Bitmap best = null;
                 try
                 {
@@ -2315,6 +2453,7 @@ namespace MacGlassBridge
                 if (best != null)
                 {
                     using (best) best.Save(outFile, ImageFormat.Png);
+                    if (!isShell && !fromPkg) EnsureMacIcon(outFile);
                 }
                 return File.Exists(outFile) ? outFile : "";
             }
@@ -2983,6 +3122,15 @@ namespace MacGlassBridge
                 int count = (int)SendMessage(listView, LVM_GETITEMCOUNT, IntPtr.Zero, IntPtr.Zero);
                 if (count <= 0) return 0;
 
+                // 左上角（Windows 排法）：交给系统在每块屏的排列区域里排（区域已经让开菜单栏和小组件）。
+                // 以前自己按桌面列表的坐标从 x=24 摆：多屏时列表的原点在最左边那块屏，图标全跑到副屏上去了，主屏上看着「没变」
+                if (mode == "win")
+                {
+                    SendMessage(listView, 0x1016 /* LVM_ARRANGE */, IntPtr.Zero /* LVA_DEFAULT */, IntPtr.Zero);
+                    InvalidateRect(listView, IntPtr.Zero, true);
+                    return count;
+                }
+
                 // Ensure auto-arrange does not block manual macOS right-aligned positioning
                 int style = GetWindowLong(listView, GWL_STYLE);
                 if ((style & LVS_AUTOARRANGE) != 0)
@@ -3073,7 +3221,8 @@ namespace MacGlassBridge
 
         static void SetTaskbarVisible(bool visible)
         {
-            int cmd = visible ? SW_SHOW : SW_HIDE;
+            // 显示用 SW_SHOWNA：不激活、不改叠放次序（退出时盖在它上面演「滑上来」的图不会被它顶穿）
+            int cmd = visible ? 8 /* SW_SHOWNA */ : SW_HIDE;
             IntPtr tray = FindExplorerTrayWnd();
             if (tray != IntPtr.Zero) ShowWindow(tray, cmd);
 
@@ -3351,9 +3500,13 @@ namespace MacGlassBridge
             }
         }
 
+        const string WatchdogStopEventName = "MacGlassWatchdogStop";
+
         static void RunWatchdog(int parentPid, int topBarPhysicalPx, int origAutoHide = -1)
         {
             TopAppBarForm barForm = null;
+            EventWaitHandle stopEv = null;
+            try { stopEv = new EventWaitHandle(false, EventResetMode.ManualReset, WatchdogStopEventName); stopEv.Reset(); } catch { stopEv = null; }
             // 任务栏藏起来期间，每 3 秒撤一次「自动隐藏栏」登记（资源管理器重启、换显示器后会重新登记）
             var edgeLoop = new Thread(() =>
             {
@@ -3372,7 +3525,7 @@ namespace MacGlassBridge
                     barForm = new TopAppBarForm(topBarPhysicalPx, parentPid);
                     var watcher = new Thread(() =>
                     {
-                        try { Process.GetProcessById(parentPid).WaitForExit(); } catch { }
+                        WaitParentOrStop(parentPid, stopEv);
                         try
                         {
                             if (barForm != null && !barForm.IsDisposed && barForm.IsHandleCreated)
@@ -3388,7 +3541,7 @@ namespace MacGlassBridge
                 }
                 else
                 {
-                    Process.GetProcessById(parentPid).WaitForExit();
+                    WaitParentOrStop(parentPid, stopEv);
                 }
             }
             catch { }
@@ -3402,6 +3555,19 @@ namespace MacGlassBridge
                 SetTaskbarVisible(true);
                 if (origAutoHide != 1) RestoreDefaultWorkArea();
                 OffsetDesktopIcons(0);
+                if (stopEv != null) { try { stopEv.Dispose(); } catch { } }
+            }
+        }
+
+        // 等 MacGlass 退出，或者它叫我们停（watchdog-stop）
+        static void WaitParentOrStop(int parentPid, EventWaitHandle stopEv)
+        {
+            Process parent = null;
+            try { parent = Process.GetProcessById(parentPid); } catch { return; }
+            while (true)
+            {
+                try { if (parent.WaitForExit(40)) return; } catch { return; }
+                if (stopEv != null) { try { if (stopEv.WaitOne(0)) return; } catch { } }
             }
         }
 
@@ -3681,6 +3847,8 @@ namespace MacGlassBridge
                 { "isCharging", isCharging },
                 { "hasBattery", hasBattery },
                 { "memoryLoad", mem.dwMemoryLoad },
+                { "memTotalMb", (long)(mem.ullTotalPhys / (1024UL * 1024UL)) },
+                { "memAvailMb", (long)(mem.ullAvailPhys / (1024UL * 1024UL)) },
                 { "recycleCount", recycleItems },
                 { "foregroundApp", fgApp },
                 { "foregroundProcess", fgProcess },
@@ -3717,8 +3885,8 @@ namespace MacGlassBridge
                 case "voldown": vk = 0xAE; break;
                 case "mute": vk = 0xAD; break;
             }
-            keybd_event(vk, 0, 0, UIntPtr.Zero);
-            keybd_event(vk, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+            keybd_event(vk, 0, 0, MG_KEY_MARK);
+            keybd_event(vk, 0, KEYEVENTF_KEYUP, MG_KEY_MARK);
         }
 
         static void CollectLnkFiles(string dir, List<string> acc)

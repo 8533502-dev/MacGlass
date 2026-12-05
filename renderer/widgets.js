@@ -266,6 +266,31 @@ const BUILDERS = {
     };
   },
 
+  // 数字时钟：只显示一个又大又清楚的时间（上面一行小字是日期和星期）。小 / 中 / 大三种，越大字越大
+  digital(size, opts) {
+    const card = h('div', 'w-digital', '<div class="wd-date"></div><div class="wd-time"></div><div class="wd-lunar"></div>');
+    const dateEl = card.querySelector('.wd-date');
+    const timeEl = card.querySelector('.wd-time');
+    const lunarEl = card.querySelector('.wd-lunar');
+    let last = '';
+    return {
+      card,
+      update() {
+        const n = nowDate();
+        const hr = opts.h12 ? ((n.getHours() + 11) % 12) + 1 : n.getHours();
+        const t = `${opts.h12 ? hr : pad2(hr)}:${pad2(n.getMinutes())}`;
+        const k = `${t}|${n.getDate()}`;
+        if (k === last) return;
+        last = k;
+        timeEl.textContent = t;
+        dateEl.textContent = `${n.getMonth() + 1}月${n.getDate()}日 ${WEEKDAYS[n.getDay()]}`;
+        const l = size === 'l' ? lunarOf(n) : null;
+        lunarEl.textContent = l ? `农历${l.month}${l.day}` : '';
+      },
+      open: () => call('widgetsOpen', 'clock'),
+    };
+  },
+
   worldclock(size, opts) {
     const cities = (Array.isArray(opts.cities) && opts.cities.length ? opts.cities : DEFAULT_CITIES).slice(0, size === 's' ? 3 : 4);
     const card = h('div', size === 's' ? 'wc-list' : 'wc-dials');
@@ -480,11 +505,43 @@ const BUILDERS = {
     const btn = (a, title, icon) => `<button data-act="${a}" title="${title}"><svg><use ${a === 'playpause' ? 'class="pp" ' : ''}href="#${icon}"/></svg></button>`;
     const ctl = `<div class="w-ctl">${btn('prev', '上一首', 'i-prev')}${btn('playpause', '播放/暂停', 'i-play')}${btn('next', '下一首', 'i-next')}</div>`;
     const art = '<div class="w-art"><img class="cover" alt="" /><svg viewBox="0 0 24 24"><use href="#i-note"/></svg></div>';
-    const card = h('div', 'w-music idle', size === 's'
+    const card = h('div', `w-music idle${size === 'l' ? ' w-music-l' : ''}`, size === 's'
       ? `<div class="w-music-bg"><img class="bg" alt="" /></div><div class="w-music-top">${art}<div class="w-ctl">${btn('playpause', '播放/暂停', 'i-play')}</div></div><div class="w-music-title"></div><div class="w-music-artist"></div>`
+      : size === 'l'
+      // 大号：上面封面和歌名，中间滚动歌词（当前这句高亮，跟着进度往上走），下面进度条和按钮
+      ? `<div class="w-music-bg"><img class="bg" alt="" /></div><div class="w-music-head">${art}<div class="w-music-info"><div class="w-music-kicker"></div><div class="w-music-title"></div><div class="w-music-artist"></div></div></div><div class="w-lyr"><div class="w-lyr-in"></div></div><div class="w-music-bottom"><div class="w-prog"><div class="w-prog-fill"></div></div>${ctl}</div>`
       : `<div class="w-music-bg"><img class="bg" alt="" /></div>${art}<div class="w-music-info"><div class="w-music-kicker"></div><div class="w-music-title"></div><div class="w-music-artist"></div><div class="w-music-lyric"></div><div class="w-music-bottom"><div class="w-prog"><div class="w-prog-fill"></div></div>${ctl}</div></div>`);
     const q = (s) => card.querySelector(s);
     let lastCover = null;
+    let lyrKey = '';
+    let lyrIdx = -2;
+    // 大号的滚动歌词：换歌 / 歌词到了才重排，平时只挪位置
+    const paintLyrics = (active) => {
+      const box = q('.w-lyr-in');
+      if (!box) return;
+      const lines = active && data.lyrics && data.lyrics.lines ? data.lyrics.lines : [];
+      const k = lines.length ? `${data.lyrics.title}|${lines.length}` : (active ? 'none' : 'idle');
+      if (k !== lyrKey) {
+        lyrKey = k;
+        lyrIdx = -2;
+        box.style.transform = '';
+        box.innerHTML = lines.length
+          ? lines.map((l) => `<div class="w-lyr-l">${esc(l.text)}</div>`).join('')
+          : `<div class="w-lyr-empty">${active ? '这首歌暂时没有歌词' : '放首歌，歌词会显示在这里'}</div>`;
+      }
+      if (!lines.length) return;
+      const idx = data.lyricIdx == null ? -1 : data.lyricIdx;
+      if (idx === lyrIdx) return;
+      const rows = box.children;
+      if (rows[lyrIdx]) rows[lyrIdx].classList.remove('on');
+      lyrIdx = idx;
+      const cur = rows[Math.max(0, idx)];
+      if (idx >= 0 && cur) cur.classList.add('on');
+      // 当前这句停在歌词区上方三分之一处
+      const boxH = box.parentElement.clientHeight;
+      const y = cur ? cur.offsetTop - Math.round(boxH * 0.3) : 0;
+      box.style.transform = `translateY(${-Math.max(0, y)}px)`;
+    };
     return {
       card,
       update(topic) {
@@ -511,6 +568,7 @@ const BUILDERS = {
         if (mediaPendingAt && Date.now() - mediaPendingAt > 4500) card.classList.remove('pending');
         const lyric = q('.w-music-lyric');
         if (lyric) lyric.textContent = active ? data.lyricLine : '';
+        if (size === 'l') paintLyrics(active);
         const fill = q('.w-prog-fill');
         if (fill) {
           if (active && np.duration) fill.style.width = `${(npPosition() / np.duration) * 100}%`;
@@ -919,7 +977,7 @@ function settingsSvg() {
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="sgb" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#b9bdc4"/><stop offset="1" stop-color="#7d828b"/></linearGradient><linearGradient id="sgg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#f4f5f7"/><stop offset="1" stop-color="#b8bcc4"/></linearGradient></defs><rect width="64" height="64" rx="14" fill="url(#sgb)"/><circle cx="32" cy="32" r="25.5" fill="#3d4046"/><g fill="url(#sgg)">${teeth}<circle cx="32" cy="32" r="17"/></g><circle cx="32" cy="32" r="11.5" fill="#55595f"/><circle cx="32" cy="32" r="7" fill="url(#sgg)"/><circle cx="32" cy="32" r="3.2" fill="#55595f"/></svg>`;
 }
 const BUILTIN_SVG = {
-  finder: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="fg" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#56CCF2"/><stop offset="100%" stop-color="#2F80ED"/></linearGradient></defs><rect width="64" height="64" rx="14" fill="url(#fg)"/><path d="M33 8h23v48H33c-3-14-3-34 0-48z" fill="#E6F4FF" opacity="0.92"/><circle cx="22" cy="26" r="3" fill="#1E3A8A"/><circle cx="42" cy="26" r="3" fill="#1E3A8A"/><path d="M18 40c6 7 22 7 28 0" stroke="#1E3A8A" stroke-width="3.4" stroke-linecap="round" fill="none"/></svg>',
+  finder: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="pcbg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#66cfff"/><stop offset="1" stop-color="#1767ea"/></linearGradient><linearGradient id="pcbz" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#e3eefb"/></linearGradient><linearGradient id="pcl" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#47b2ff"/><stop offset="1" stop-color="#1c74ee"/></linearGradient><linearGradient id="pcr" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#f4faff"/><stop offset="1" stop-color="#d6ebff"/></linearGradient><linearGradient id="pcst" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#e9f2fd"/><stop offset="1" stop-color="#c3d6ee"/></linearGradient></defs><rect width="64" height="64" rx="14" fill="url(#pcbg)"/><path d="M27.6 45h8.8l1.4 6.2H26.2z" fill="url(#pcst)"/><rect x="20.5" y="50.6" width="23" height="3.4" rx="1.7" fill="#f2f7fe"/><rect x="9" y="12.8" width="46" height="33.4" rx="5" fill="#0a3d99" opacity="0.28" transform="translate(0 1.2)"/><rect x="9" y="12.4" width="46" height="33.4" rx="5" fill="url(#pcbz)"/><clipPath id="pcs"><rect x="12.4" y="15.8" width="39.2" height="26.6" rx="2.6"/></clipPath><g clip-path="url(#pcs)"><rect x="12.4" y="15.8" width="39.2" height="26.6" fill="url(#pcl)"/><path d="M34.6 15.8h17v26.6H34.7c-1.7-4.2-2.2-8.8-1.6-13.2.3-2.3.9-4.6 1.4-6.7.5-2.3.6-4.6.1-6.7z" fill="url(#pcr)"/></g><path d="M24.4 23v3.6M40.6 23v3.6" stroke="#10213f" stroke-width="1.9" stroke-linecap="round"/><path d="M22 33c5.8 3.8 14.2 3.8 20 0" fill="none" stroke="#10213f" stroke-width="1.9" stroke-linecap="round"/></svg>',
   browser: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#38bdf8"/><stop offset="100%" stop-color="#2563eb"/></linearGradient></defs><rect width="64" height="64" rx="14" fill="#ffffff"/><circle cx="32" cy="32" r="24" fill="url(#bg)"/><polygon points="32,14 38,32 32,50 26,32" fill="#fff" transform="rotate(42 32 32)"/><polygon points="32,14 38,32 26,32" fill="#ef4444" transform="rotate(42 32 32)"/></svg>',
   terminal: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="wtbg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2a2a2d"/><stop offset="1" stop-color="#0c0c0d"/></linearGradient></defs><rect width="64" height="64" rx="14" fill="url(#wtbg)"/><rect x="0.5" y="0.5" width="63" height="63" rx="13.5" fill="none" stroke="rgba(255,255,255,0.09)"/><path d="M13 15.5l7 5-7 5" stroke="#f2f2f4" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" fill="none"/><line x1="23" y1="26.5" x2="31" y2="26.5" stroke="#f2f2f4" stroke-width="2.4" stroke-linecap="round"/></svg>',
   notes: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#fefce8"/><path d="M0 14a14 14 0 0 1 14-14h36a14 14 0 0 1 14 14v4H0z" fill="#facc15"/><line x1="12" y1="30" x2="52" y2="30" stroke="#cbd5e1" stroke-width="2.5" stroke-linecap="round"/><line x1="12" y1="40" x2="46" y2="40" stroke="#cbd5e1" stroke-width="2.5" stroke-linecap="round"/><line x1="12" y1="50" x2="36" y2="50" stroke="#cbd5e1" stroke-width="2.5" stroke-linecap="round"/></svg>',
@@ -933,6 +991,7 @@ function builtinIconUrl(name) {
 // ── 小组件目录（小组件库里的分类和说明）；config：右键菜单里有「编辑「名称」…」 ──
 const TYPES = {
   clock: { name: '时钟', cat: 'clock', sizes: ['s'], desc: '用表盘看现在的时间', config: true },
+  digital: { name: '数字时钟', cat: 'clock', sizes: ['s', 'm', 'l'], desc: '大字显示现在几点，一眼就看清' },
   worldclock: { name: '世界时钟', cat: 'clock', sizes: ['s', 'm'], desc: '同时看几个城市的时间', config: true },
   calendar: { name: '日历', cat: 'calendar', sizes: ['s', 'm', 'l'], desc: '今天的日期、农历和本月', config: true },
   month: { name: '月历', cat: 'calendar', sizes: ['s'], desc: '一眼看完这个月', config: true },
@@ -940,7 +999,7 @@ const TYPES = {
   reminders: { name: '提醒事项', cat: 'reminders', sizes: ['s', 'm', 'l'], desc: '点圆圈完成，点空白处添加' },
   notes: { name: '备忘录', cat: 'notes', sizes: ['s', 'm', 'l'], desc: '在桌面上直接记点什么' },
   photos: { name: '照片', cat: 'photos', sizes: ['s', 'm', 'l'], desc: '轮流展示「图片」文件夹里的照片' },
-  music: { name: '正在播放', cat: 'music', sizes: ['s', 'm'], desc: '网易云、QQ 音乐、Spotify 正在放的歌' },
+  music: { name: '正在播放', cat: 'music', sizes: ['s', 'm', 'l'], desc: '网易云、QQ 音乐、Spotify 正在放的歌，带滚动歌词' },
   apps: { name: '常用应用', cat: 'apps', sizes: ['s', 'm', 'l'], desc: '程序坞里固定的应用，点一下打开' },
   recent: { name: '最近使用', cat: 'files', sizes: ['m', 'l'], desc: '最近打开过的文件' },
   system: { name: '电池与系统', cat: 'system', sizes: ['s', 'm'], desc: '电量、CPU 和内存占用' },
@@ -970,6 +1029,7 @@ function broadcastUpdate(topic) {
 function buildCard(type, size, opts, preview) {
   const b = BUILDERS[type](size, opts || {}, { preview: Boolean(preview) });
   const card = h('div', `w-card size-${size} w-type-${type}`);
+  if (!preview) card.appendChild(h('div', 'w-glass')); // 毛玻璃：卡片背后那一块壁纸，模糊后透出来（见 syncGlass）
   card.appendChild(b.card);
   b.card.style.height = b.card.style.height || '100%';
   const inst = { type, size, card, update: b.update, act: b.act, open: b.open };
@@ -1025,8 +1085,22 @@ function nearestFree(c, r, size, exceptId) {
   return best;
 }
 // 新加的小组件：和 macOS 一样从左上角开始，一列一列往下找
+// 点一下添加的小组件放在哪一边：编辑栏「靠左 / 靠右」选过就记住；没选过放在和桌面图标相反的一边
+// （MacGlass 的桌面图标从右上角排，小组件就放左边；改回 Windows 排法图标在左边，小组件放右边），不挤桌面图标
+let addSide = '';
+try { addSide = localStorage.getItem('mg-widget-side') || ''; } catch { }
+let macDeskIcons = true;
+function sideNow() { return addSide === 'left' || addSide === 'right' ? addSide : (macDeskIcons ? 'left' : 'right'); }
+function markSide() {
+  document.querySelectorAll('.g-align [data-al]').forEach((b) => b.classList.toggle('on', b.dataset.al === sideNow()));
+}
 function firstFree(size) {
   const occ = occupiedSet(null);
+  const [sc] = SPAN[size] || SPAN.s;
+  if (sideNow() === 'right') {
+    for (let c = maxCols() - sc; c >= 0; c--) for (let r = 0; r < maxRows(); r++) if (fits(c, r, size, occ)) return { c, r };
+    return null;
+  }
   for (let c = 0; c < maxCols(); c++) for (let r = 0; r < maxRows(); r++) if (fits(c, r, size, occ)) return { c, r };
   return null;
 }
@@ -1386,7 +1460,13 @@ function alignWidgets(side) {
   });
   saveLayout();
 }
-document.querySelectorAll('.g-align [data-al]').forEach((b) => b.addEventListener('click', () => alignWidgets(b.dataset.al)));
+document.querySelectorAll('.g-align [data-al]').forEach((b) => b.addEventListener('click', () => {
+  addSide = b.dataset.al;
+  try { localStorage.setItem('mg-widget-side', addSide); } catch { }
+  markSide();
+  alignWidgets(addSide);
+}));
+markSide();
 
 function tapWidget(id, target) {
   const inst = deskInsts.get(id);
@@ -1491,6 +1571,8 @@ window.addEventListener('blur', () => {
   // 点了别的应用：和 macOS 一样收起设置面板、退出编辑（稍等一下，避开焦点来回切换）
   setTimeout(() => {
     if (document.hasFocus() || dragging || gDrag) return;
+    // 刚打开编辑的一秒内被别的窗口抢了焦点（菜单收起、桌面拿回前台）：不是用户点了别的应用，拿回焦点、不退出
+    if (editing && Date.now() - editSince < 1200) { call('widgetsSetMode', 'edit'); return; }
     closeConfig();
     if (editing) exitEdit();
   }, 400);
@@ -1613,12 +1695,100 @@ function openConfig(id) {
   setWidgetIgnore(false);
 }
 
+// ── 毛玻璃底：和 macOS 一样透出背后的壁纸（模糊 + 提亮饱和度，再盖一层半透明的底色）──
+// Windows 上窗口没法模糊它背后的桌面，但壁纸是已知的：每张卡片里放一块壁纸，按卡片在屏幕上的位置对齐，再模糊。
+// 壁纸按「填充」铺满主屏（和系统默认一样）；拿不到壁纸就还是原来的半透明实色底
+const glassObserver = new MutationObserver((list) => {
+  const seen = new Set();
+  for (const m of list) {
+    if (m.type === 'childList') { syncAllGlass(); return; }
+    const slot = m.target.closest && m.target.closest('.w-slot');
+    if (slot && !seen.has(slot)) { seen.add(slot); syncGlass(slot); }
+  }
+});
+// 壁纸缩小成一张亮度表（屏幕坐标每 16 像素一格），算每个小组件背后有多亮
+let glassLuma = null; // { w, h, k, v: Float32Array }
+function buildGlassLuma(img, bw, bh) {
+  try {
+    const sw = screen.width, sh = screen.height, k = 16;
+    const w = Math.max(1, Math.ceil(sw / k)), h = Math.max(1, Math.ceil(sh / k));
+    const c = document.createElement('canvas');
+    c.width = w; c.height = h;
+    const g = c.getContext('2d', { willReadFrequently: true });
+    g.drawImage(img, (sw - bw) / 2 / k, (sh - bh) / 2 / k, bw / k, bh / k);
+    const d = g.getImageData(0, 0, w, h).data;
+    const v = new Float32Array(w * h);
+    for (let i = 0; i < v.length; i++) v[i] = (0.2126 * d[i * 4] + 0.7152 * d[i * 4 + 1] + 0.0722 * d[i * 4 + 2]) / 255;
+    glassLuma = { w, h, k, v };
+  } catch { glassLuma = null; }
+}
+function glassTint(card, sx, sy, cw, ch) {
+  if (!glassLuma || !card) return;
+  const { w, h, k, v } = glassLuma;
+  const x0 = Math.max(0, Math.floor(sx / k)), y0 = Math.max(0, Math.floor(sy / k));
+  const x1 = Math.min(w, Math.ceil((sx + cw) / k)), y1 = Math.min(h, Math.ceil((sy + ch) / k));
+  let sum = 0, n = 0;
+  for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) { sum += v[y * w + x]; n++; }
+  if (!n) return;
+  const L = Math.min(1, (sum / n) * 1.12); // 玻璃层本身提亮了一点
+  const T = 0.34; // 白字要的底亮度上限
+  const dim = L > T ? (L - T) / Math.max(0.05, L - 0.06) : 0;
+  card.style.setProperty('--glass-dim', Math.max(0.12, Math.min(0.58, dim + 0.12)).toFixed(3));
+  const TL = 0.8; // 浅色主题：黑字要的底亮度下限
+  const wash = L < TL ? (TL - L) / Math.max(0.05, 1 - L) : 0;
+  card.style.setProperty('--glass-wash', Math.max(0.24, Math.min(0.72, wash)).toFixed(3));
+}
+function syncGlass(slot) {
+  const g = slot.querySelector(':scope > .w-card > .w-glass, .w-glass');
+  if (!g) return;
+  const x = slot.offsetLeft + slot.parentElement.offsetLeft, y = slot.offsetTop + slot.parentElement.offsetTop;
+  g.style.setProperty('--wx', `${x}px`);
+  g.style.setProperty('--wy', `${y}px`);
+  const card = g.parentElement;
+  glassTint(card, x + window.screenX, y + window.screenY, card.offsetWidth, card.offsetHeight);
+}
+function syncAllGlass() { document.querySelectorAll('#desk .w-slot').forEach(syncGlass); }
+let glassUrl = '';
+async function applyGlassWallpaper(wp) {
+  try {
+    if (!wp || !wp.dataUrl) { document.body.classList.remove('glass'); return; }
+    const img = new Image();
+    img.src = wp.dataUrl;
+    await img.decode();
+    const sw = screen.width, sh = screen.height;
+    const sc = Math.max(sw / img.naturalWidth, sh / img.naturalHeight);
+    const bw = img.naturalWidth * sc, bh = img.naturalHeight * sc;
+    buildGlassLuma(img, bw, bh);
+    const blob = await (await fetch(wp.dataUrl)).blob();
+    const url = URL.createObjectURL(blob);
+    const st = document.body.style;
+    st.setProperty('--wall', `url("${url}")`);
+    st.setProperty('--wall-w', `${bw}px`);
+    st.setProperty('--wall-h', `${bh}px`);
+    st.setProperty('--wall-x', `${(sw - bw) / 2 - window.screenX}px`);
+    st.setProperty('--wall-y', `${(sh - bh) / 2 - window.screenY}px`);
+    if (glassUrl) setTimeout(((u) => () => URL.revokeObjectURL(u))(glassUrl), 2000);
+    glassUrl = url;
+    document.body.classList.add('glass');
+    syncAllGlass();
+  } catch { document.body.classList.remove('glass'); }
+}
+(async () => {
+  const desk = document.getElementById('desk');
+  if (desk) glassObserver.observe(desk, { subtree: true, attributes: true, attributeFilter: ['style'], childList: true });
+  try { applyGlassWallpaper(await call('getWallpaper')); } catch { }
+  try { call('onWallpaperUpdate', (wp) => applyGlassWallpaper(wp)); } catch { }
+  window.addEventListener('resize', () => { call('getWallpaper').then(applyGlassWallpaper, () => { }); });
+})();
+
 // ── 编辑模式 + 小组件库 ──
 const backdrop = document.getElementById('backdrop');
 const backdropImg = document.getElementById('backdrop-img');
+let editSince = 0;
 async function enterEdit() {
   if (editing) return;
   editing = true;
+  editSince = Date.now();
   closeCtx();
   closeConfig();
   lastIgnore = false;
@@ -1759,13 +1929,15 @@ setInterval(() => {
   if (np && np.hasSession && data.lyrics && data.lyrics.lines && data.lyrics.lines.length) {
     // 歌词按播放进度走（暂停时停在当前这一句）
     const pos = npPosition() * 1000;
-    let active = data.lyrics.lines[0].text;
-    for (const l of data.lyrics.lines) {
-      if (l.timeMs <= pos) active = l.text;
-      else break;
+    let active = '';
+    let idx = -1;
+    const ls = data.lyrics.lines;
+    for (let i = 0; i < ls.length; i++) {
+      if (ls[i].timeMs <= pos) { active = ls[i].text; idx = i; } else break;
     }
-    if (active) data.lyricLine = active;
-  }
+    data.lyricLine = active;
+    data.lyricIdx = idx;
+  } else { data.lyricLine = ''; data.lyricIdx = -1; }
   allInstances().forEach((i) => { if (i.type === 'music') i.update('progress'); });
   // 刚勾掉的提醒事项：两秒后收起来
   if (recentDone.size) {
@@ -1794,6 +1966,7 @@ setInterval(() => {
 let lastPinnedJson = '';
 function applyState(st) {
   if (!st) return;
+  if (st.settings) { macDeskIcons = st.settings.macDesktopIcons !== false; markSide(); }
   if (typeof st.desktopStickyNote === 'string') data.note = st.desktopStickyNote;
   if (Array.isArray(st.todos)) {
     data.todos = st.todos.map((t) => ({ ...t, done: recentDone.has(t.id) ? true : t.done }));
@@ -1857,7 +2030,14 @@ async function init() {
     if (d.cpu != null && d.cpu !== data.cpu) { data.cpu = d.cpu; broadcastUpdate('sys'); }
     document.body.classList.toggle('mono', !editing && d.desktop === false);
   });
-  window.addEventListener('resize', () => { normalize(layout); renderDesk(); });
+  // 屏幕变小（游戏临时改分辨率、接投影）：从「存着的布局」重新排，放不下的先挤一挤 / 暂时不显示，但绝不存回去；
+  // 屏幕恢复后还按存着的位置摆。以前在挤过的布局上再排，挤掉的小组件就丢了、位置也回不去
+  window.addEventListener('resize', () => {
+    let saved = null;
+    try { saved = lastSavedJson ? JSON.parse(lastSavedJson) : null; } catch { saved = null; }
+    normalize(Array.isArray(saved) ? saved : layout);
+    renderDesk();
+  });
 }
 
 // 预览 / 调试用（Windows 上用 CDP 在小组件页面里执行）

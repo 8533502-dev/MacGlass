@@ -12,6 +12,65 @@ namespace MacGlassBridge
     {
         static readonly bool _desktopReg = AddCommandHandler(DesktopLayoutCommand);
 
+        static readonly bool _deskWinReg = AddCommandHandler(DesktopWinLayoutCommand);
+        // desktop-win-layout <l,t,r,b>：「左上角」排法——在主屏的排列区域（屏幕物理像素，已经让开菜单栏和小组件）里，
+        // 从左上角开始一列从上往下排满再往右。坐标换成桌面列表自己的坐标再设（多屏时列表的原点在最左边那块屏，不能直接用屏幕坐标）
+        static bool DesktopWinLayoutCommand(string[] args)
+        {
+            if (args.Length < 1 || args[0] != "desktop-win-layout") return false;
+            int moved = 0, count = 0;
+            string err = "";
+            try
+            {
+                var v = (args.Length > 1 ? args[1] : "").Split(',');
+                var pb = System.Windows.Forms.Screen.PrimaryScreen.WorkingArea;
+                int L = pb.Left, T = pb.Top, R = pb.Right, B = pb.Bottom;
+                int a0, a1, a2, a3;
+                if (v.Length == 4 && int.TryParse(v[0], out a0) && int.TryParse(v[1], out a1) && int.TryParse(v[2], out a2) && int.TryParse(v[3], out a3) && a2 > a0 && a3 > a1) { L = a0; T = a1; R = a2; B = a3; }
+                IntPtr defView = FindDesktopDefView();
+                IntPtr lv = defView == IntPtr.Zero ? IntPtr.Zero : FindWindowEx(defView, IntPtr.Zero, "SysListView32", "FolderView");
+                if (lv == IntPtr.Zero && defView != IntPtr.Zero) lv = FindWindowEx(defView, IntPtr.Zero, "SysListView32", null);
+                if (lv == IntPtr.Zero) throw new Exception("no desktop list");
+                count = (int)SendMessage(lv, 0x1004, IntPtr.Zero, IntPtr.Zero);
+                int spacing = (int)SendMessage(lv, 0x1033, IntPtr.Zero, IntPtr.Zero);
+                int cellW = Math.Max(64, spacing & 0xFFFF), cellH = Math.Max(64, (spacing >> 16) & 0xFFFF);
+                int pad = 8;
+                int rows = Math.Max(1, (B - T - pad) / cellH);
+                uint pid;
+                GetWindowThreadProcessId(lv, out pid);
+                IntPtr hProc = OpenProcess(0x0008 | 0x0010 | 0x0020, false, pid);
+                if (hProc == IntPtr.Zero) throw new Exception("open explorer");
+                IntPtr remote = VirtualAllocEx(hProc, IntPtr.Zero, (UIntPtr)1024, 0x1000 | 0x2000, 0x04);
+                try
+                {
+                    if (remote == IntPtr.Zero) throw new Exception("alloc");
+                    RECT lvRect;
+                    GetWindowRect(lv, out lvRect);
+                    byte[] buf = new byte[8];
+                    IntPtr read;
+                    int ox = 0, oy = 0;
+                    SendMessage(lv, 0x1029 /* LVM_GETORIGIN */, IntPtr.Zero, remote);
+                    if (ReadProcessMemory(hProc, remote, buf, 8, out read)) { ox = BitConverter.ToInt32(buf, 0); oy = BitConverter.ToInt32(buf, 4); }
+                    for (int i = 0; i < count; i++)
+                    {
+                        int x = L + pad + (i / rows) * cellW, y = T + pad + (i % rows) * cellH;
+                        if (x + cellW > R) { x = R - cellW; }
+                        SetItemPos(lv, hProc, remote, i, x - lvRect.Left + ox, y - lvRect.Top + oy);
+                        moved++;
+                    }
+                }
+                finally
+                {
+                    if (remote != IntPtr.Zero) VirtualFreeEx(hProc, remote, UIntPtr.Zero, 0x8000);
+                    CloseHandle(hProc);
+                }
+                InvalidateRect(lv, IntPtr.Zero, true);
+            }
+            catch (Exception ex) { err = ex.Message; }
+            Console.WriteLine(Json.Serialize(new Dictionary<string, object> { { "ok", err.Length == 0 }, { "count", count }, { "moved", moved }, { "error", err } }));
+            return true;
+        }
+
         static bool DesktopLayoutCommand(string[] args)
         {
             if (args.Length < 1 || args[0] != "desktop-mac-layout") return false;
@@ -193,6 +252,30 @@ namespace MacGlassBridge
             return "";
         }
 
+        [DllImport("user32.dll", EntryPoint = "UpdateWindow")] static extern bool DkUpdateWindow(IntPtr h);
+
+        // 一起滑过去：约 0.32 秒，先快后慢地停进格子（缓入缓出），每帧把每个图标挪到插值的位置并马上画出来
+        static void AnimateIconMoves(IntPtr lv, IntPtr hProc, IntPtr remote, Dictionary<int, int[]> from, int[] sx, int[] sy, int offX, int offY)
+        {
+            const double ms = 320;
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            while (true)
+            {
+                double t = Math.Min(1, sw.Elapsed.TotalMilliseconds / ms);
+                double e = t < 0.5 ? 4 * t * t * t : 1 - Math.Pow(-2 * t + 2, 3) / 2;
+                foreach (var kv in from)
+                {
+                    int i = kv.Key;
+                    int x = (int)Math.Round(kv.Value[0] + (sx[i] - kv.Value[0]) * e);
+                    int y = (int)Math.Round(kv.Value[1] + (sy[i] - kv.Value[1]) * e);
+                    SetItemPos(lv, hProc, remote, i, x + offX, y + offY);
+                }
+                DkUpdateWindow(lv);
+                if (t >= 1) break;
+                System.Threading.Thread.Sleep(8);
+            }
+        }
+
         static bool SetItemPos(IntPtr lv, IntPtr hProc, IntPtr remote, int index, int vx, int vy)
         {
             byte[] pt = new byte[8];
@@ -278,6 +361,15 @@ namespace MacGlassBridge
             if (lv == IntPtr.Zero) return 0;
             count = (int)SendMessage(lv, 0x1004 /* LVM_GETITEMCOUNT */, IntPtr.Zero, IntPtr.Zero);
             if (count <= 0) return 0;
+            // 「将图标与网格对齐」「自动排列」开着时，工作区一变（开了某些窗口、任务栏 / 应用栏动了一下）资源管理器就把图标重新吸格子：
+            // 一整列往上跳、压到菜单栏下面，窗口关了又跳回来。Mac 排法下一直保持关着（便宜的检查，每次都看）
+            try
+            {
+                bool autoArr = (GetWindowLong(lv, -16) & 0x0100) != 0;
+                bool snapGrid = ((long)SendMessage(lv, 0x1037 /* LVM_GETEXTENDEDLISTVIEWSTYLE */, IntPtr.Zero, IntPtr.Zero) & 0x00080000) != 0;
+                if (autoArr || snapGrid) snap = DisableDesktopSnap(lv);
+            }
+            catch { }
 
             var pb = System.Windows.Forms.Screen.PrimaryScreen.Bounds;
             int spacing = (int)SendMessage(lv, 0x1033 /* LVM_GETITEMSPACING */, IntPtr.Zero, IntPtr.Zero);
@@ -375,13 +467,24 @@ namespace MacGlassBridge
                 {
                     if (x + cellW / 2 < vs.Left || x + cellW / 2 >= vs.Right || y + cellH / 2 < vs.Top || y + cellH / 2 >= vs.Bottom) return false;
                     bool prim = x + cellW / 2 >= pb.Left && x + cellW / 2 < pb.Right && y + cellH / 2 >= pb.Top && y + cellH / 2 < pb.Bottom;
-                    if (prim && (y < startY - 2 || y + cellH > pb.Bottom - bottomPx + cellH / 2 || x < pb.Left - cellW / 4 || x + cellW > pb.Right + cellW / 4)) return false;
+                    // 和 macOS 一样桌面哪里都能放，程序坞后面也行（以前底部整条不让放，拖过去会弹回上面）；只是不能出屏幕、不能压到菜单栏下面。
+                    // bottomPx 只管自动排列（新图标从上往下排时不排到程序坞那一行）
+                    if (prim && (y < startY - 2 || y + cellH > pb.Bottom + cellH / 4 || x < pb.Left - cellW / 4 || x + cellW > pb.Right + cellW / 4)) return false;
                     if (prim && blocked(x, y)) return false;
                     return true;
                 };
+                // 用户点「整理」「整理方式」时图标滑到新位置（和访达一样），不是一下跳过去：先只记下要去哪，算完一起播
+                bool animMoves = false;
+                var animFrom = new Dictionary<int, int[]>();
                 Func<int, int, int, bool> moveTo = (i, x, y) =>
                 {
                     if (Math.Abs(x - sx[i]) <= 2 && Math.Abs(y - sy[i]) <= 2) return false;
+                    if (animMoves)
+                    {
+                        if (!animFrom.ContainsKey(i)) animFrom[i] = new[] { sx[i], sy[i] };
+                        sx[i] = x; sy[i] = y;
+                        return true;
+                    }
                     if (!SetItemPos(lv, hProc, remote, i, x - lvRect.Left + ox, y - lvRect.Top + oy)) return false;
                     sx[i] = x; sy[i] = y;
                     return true;
@@ -448,6 +551,7 @@ namespace MacGlassBridge
                 {
                     // 整理 / 排序方式「对齐网格」
                     snap = DisableDesktopSnap(lv);
+                    animMoves = sortKey == "cleanup";
                     moved = cleanUp(false, true);
                     needed = moved > 0;
                 }
@@ -568,6 +672,7 @@ namespace MacGlassBridge
                     if (any)
                     {
                         snap = DisableDesktopSnap(lv);
+                        animMoves = sortKey.Length > 0 && !keepSort && lastCount >= 0 && prevNames != null; // 用户点的「整理方式」；第一次排不播
                         for (int k = 0; k < mine.Count && cells.Count > 0; k++)
                         {
                             int[] cxy = cells[Math.Min(k, cells.Count - 1)];
@@ -576,6 +681,7 @@ namespace MacGlassBridge
                     }
                     needed = any;
                 }
+                if (animFrom.Count > 0) AnimateIconMoves(lv, hProc, remote, animFrom, sx, sy, ox - lvRect.Left, oy - lvRect.Top);
                 if (moved > 0) InvalidateRect(lv, IntPtr.Zero, true);
                 // 记下现在每个图标的位置（用户拖过的也记）：下次放回这里
                 SaveDeskPositions(posFile, saved, names, sx, sy, pb.Right, pb.Top);

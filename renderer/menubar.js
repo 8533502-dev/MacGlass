@@ -15,7 +15,7 @@ let state = null;
 let openWindows = [];
 let trayApps = [];
 let lastTrayFingerprint = '';
-let lastSysInfo = { foregroundApp: '访达', foregroundHwnd: '' };
+let lastSysInfo = { foregroundApp: '桌面', foregroundHwnd: '' };
 let lastWinFingerprint = '';
 let expanded = false;
 let openMenuKey = null;
@@ -23,6 +23,8 @@ let notifOpen = false;
 let winNotifs = []; // Windows 应用通知（主进程读系统通知数据库，services/notifications-service.js）
 let nbDragging = false; // 正在拖右上角的通知横幅
 let trayOpen = false;
+let trayEdit = false; // 「›」抽屉里点了「编辑」：图标可以拖进拖出
+let trayDragging = false; // 正在拖菜单栏图标（编辑图标时）
 let aboutOpen = false;
 // 灵动岛的状态（计时、镜子、提示队列）在 island.js
 
@@ -41,6 +43,14 @@ const ICON_PATHS = {
   speaker: '<path d="M4 9.2h3.2L12 5v14l-4.8-4.2H4z" fill="currentColor" stroke-linejoin="round"/>',
   speakerWave: '<path d="M3 9.2h3.2L11 5v14l-4.8-4.2H3z" fill="currentColor" stroke-linejoin="round"/><path d="M14.5 9a4.2 4.2 0 0 1 0 6"/><path d="M17.2 6.5a7.8 7.8 0 0 1 0 11"/>',
   speakerSlash: '<path d="M3 9.2h3.2L11 5v14l-4.8-4.2H3z" fill="currentColor" stroke-linejoin="round"/><line x1="14.5" y1="9" x2="20.5" y2="15"/><line x1="20.5" y1="9" x2="14.5" y2="15"/>',
+  // 音量分档（和 macOS 一样三道声波，没到的那几道淡淡显示）：speakerLv0 静音 / 0%，没有声波；1 一道；2 两道；3 满
+  ...(() => {
+    const body = '<path d="M2.5 9.2h3.2L10.5 5v14l-4.8-4.2H2.5z" fill="currentColor" stroke-linejoin="round"/>';
+    const waves = ['M13.6 9.7a3.3 3.3 0 0 1 0 4.6', 'M16.1 7.5a6.4 6.4 0 0 1 0 9', 'M18.6 5.3a9.5 9.5 0 0 1 0 13.4'];
+    const o = {};
+    for (let n = 0; n <= 3; n++) o['speakerLv' + n] = body + (n ? waves.map((d, i) => `<path d="${d}"${i < n ? '' : ' opacity="0.28"'}/>`).join('') : '');
+    return o;
+  })(),
   sun: '<circle cx="12" cy="12" r="4" fill="currentColor"/><g stroke-width="2"><line x1="12" y1="2.5" x2="12" y2="4.5"/><line x1="12" y1="19.5" x2="12" y2="21.5"/><line x1="2.5" y1="12" x2="4.5" y2="12"/><line x1="19.5" y1="12" x2="21.5" y2="12"/><line x1="5.3" y1="5.3" x2="6.7" y2="6.7"/><line x1="17.3" y1="17.3" x2="18.7" y2="18.7"/><line x1="5.3" y1="18.7" x2="6.7" y2="17.3"/><line x1="17.3" y1="6.7" x2="18.7" y2="5.3"/></g>',
   folder: '<path d="M3 7.5a2 2 0 0 1 2-2h4.2l2 2.2H19a2 2 0 0 1 2 2v8.3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
   doc: '<path d="M6.5 3h7.5l4.5 4.5V19a2 2 0 0 1-2 2h-10a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><polyline points="13.5 3 13.5 8 18.5 8"/>',
@@ -175,7 +185,7 @@ setInterval(syncTips, 250);
 
 function updatePointerPassThrough(clientX = -1, clientY = -1) {
   // 正在拖横幅（往右甩掉）：手指移出横幅也不能穿透
-  if (nbDragging) { setTopIgnore(false); return; }
+  if (nbDragging || trayDragging) { setTopIgnore(false); return; }
   syncTips();
   const modalOpen = anyOverlayOpen();
   // 通知中心 / 关于本机开着时窗口拉到了整屏高：不能整块挡住鼠标（以前鼠标移到程序坞上，程序坞收不到、要等一会才缩回去），
@@ -206,9 +216,12 @@ function updatePointerPassThrough(clientX = -1, clientY = -1) {
   }
 }
 
+let lastPtrX = -1, lastPtrY = -1;
 document.addEventListener('mousemove', (e) => {
+  lastPtrX = e.clientX; lastPtrY = e.clientY;
   updatePointerPassThrough(e.clientX, e.clientY);
 });
+document.addEventListener('mousedown', (e) => { lastPtrX = e.clientX; lastPtrY = e.clientY; }, true);
 
 [menubar, islandAnchor, dropdown, submenu, notifDrawer, trayDrawer, aboutModal, document.getElementById('power-dialog')].forEach((el) => {
   el.addEventListener('mouseenter', () => setTopIgnore(false));
@@ -246,6 +259,12 @@ setInterval(() => {
   const open = anyOverlayOpen() || Boolean(traySess);
   if (open === lastOverlayOpen) return;
   lastOverlayOpen = open;
+  // 菜单 / 面板刚收起：马上按鼠标现在的位置恢复穿透。以前要等鼠标动一下才恢复——
+  // 点桌面关掉菜单后原地再点一下（显示桌面、点桌面图标），这一下被透明的菜单栏窗口吃掉，看着像「点了没反应」
+  if (!open) {
+    updatePointerPassThrough(lastPtrX, lastPtrY);
+    if (lastPtrX < 0) setTopIgnore(true);
+  }
   if (window.macShell.topMenuOpen) window.macShell.topMenuOpen(open);
 }, 80);
 if (window.macShell.onOutsideDown) {
@@ -263,6 +282,12 @@ if (window.macShell.onOutsideDown) {
     }
     if (m.inside) return; // 窗口里面的点击上面已经处理
     if (!anyOverlayOpen() && !(traySess && traySess.mode === 'native')) return;
+    // 抽屉里右键出来的应用菜单开着：这一下只收菜单（可能正点在应用自己的菜单上），抽屉留着，再点一下外面才收
+    if (trayOpen && traySess) {
+      if (openMenuKey) closeDropdown('quick');
+      if (traySess.mode === 'native') endTraySession(true);
+      return;
+    }
     closeAllPopovers();
   });
 }
@@ -632,6 +657,7 @@ function resetDropdownSkin() {
 function closeDropdown(fade = false) {
   const prevKey = openMenuKey || '';
   openMenuKey = null;
+  menuEsc(false);
   clearTimeout(swapTimer);
   setTimeout(() => { if (!openMenuKey) dropdown.classList.remove('swapping'); }, 200);
   closeSubmenu();
@@ -671,13 +697,36 @@ function fgInfo() {
     const fw = openWindows.find((w) => w.isForeground);
     if (fw) fgHwnd = fw.hwnd;
   }
-  const fgApp = (lastSysInfo && lastSysInfo.foregroundApp) || '访达';
+  const fgApp = fgDisplayName(lastSysInfo);
   return { fgHwnd, fgApp };
+}
+
+// 菜单栏左上角的应用名。资源管理器（Mac 上的访达）：在桌面上叫「桌面」，开着文件夹窗口时用程序坞第一个图标的名字（默认「计算机」），
+// 两边叫法一样；Windows 用户看不懂「访达」
+function isExplorerFg(info) {
+  if (!info) return true;
+  const p = String(info.foregroundProcess || '').toLowerCase();
+  return !p || p === 'explorer' || info.foregroundApp === '访达';
+}
+function explorerFgIsWindow(info) {
+  const h = info && info.foregroundHwnd;
+  return Boolean(h) && openWindows.some((w) => String(w.hwnd) === String(h));
+}
+function fgDisplayName(info) {
+  if (!isExplorerFg(info)) return (info && info.foregroundApp) || '桌面';
+  if (!explorerFgIsWindow(info)) return '桌面';
+  const f = ((state && state.pinnedApps) || []).find((a) => a && a.id === 'finder');
+  return f && f.name && !/^访达/.test(f.name) ? f.name : '计算机';
 }
 
 function buildMenuItems(key) {
   if (key.startsWith('st:') || key.startsWith('trayfb:') || key.startsWith('trayforce:')) return buildStatusItems(key);
-  if (key.startsWith('tray:')) return (traySess && traySess.id === key.slice(5) && traySess.menuItems) || [];
+  if (key.startsWith('tray:')) {
+    const items = (traySess && traySess.id === key.slice(5) && traySess.menuItems) || [];
+    const ic = trayById(key.slice(5));
+    // 应用自己的菜单最后加一项「在菜单栏中隐藏 / 显示」（和 macOS 的 ⌘ 拖出菜单栏一个意思，这里点一下就行）
+    return items.length && ic ? items.concat([{ sep: true }, trayBarToggleItem(ic)]) : items;
+  }
   const s = (state && state.settings) || {};
   const { fgHwnd, fgApp } = fgInfo();
   const noWin = !fgHwnd;
@@ -688,6 +737,8 @@ function buildMenuItems(key) {
     return [
       { label: '关于本机', run: () => setAboutOpen(true) },
       { label: '反馈问题…', run: () => window.macShell.openFeedback() },
+      // 有没处理的冲突：在这里一直找得到（灵动岛上的提示一闪就过去了）
+      ...(liveConflicts.length ? [{ label: `⚠︎ ${liveConflicts.length} 个冲突需要处理…`, run: () => window.macShell.openSettings('conflicts') }] : []),
       { sep: true },
       { label: '系统设置…', run: () => window.macShell.openSettings('general') },
       { label: 'App Store…', run: () => window.macShell.launchTarget('ms-windows-store:') },
@@ -706,31 +757,39 @@ function buildMenuItems(key) {
     ];
   }
   if (key === 'app') {
-    const others = openWindows.filter((w) => !w.isForeground && !w.isMinimized && String(w.hwnd) !== String(fgHwnd));
-    // 隐藏应用 = 把这个应用的所有窗口都最小化
+    // 和 macOS 一样：隐藏（窗口一下收起来，不进程序坞右边、不播最小化动画，点程序坞图标就回来）/ 隐藏其他 / 全部显示
     const fgWin = openWindows.find((w) => String(w.hwnd) === String(fgHwnd));
     const fgProc = fgWin && (fgWin.processName || '').toLowerCase();
-    const appWins = fgProc ? openWindows.filter((w) => (w.processName || '').toLowerCase() === fgProc && !w.isMinimized) : [];
-    return [
-      {
-        label: `隐藏 ${fgApp}`,
-        shortcut: 'Alt+H',
-        disabled: noWin,
-        run: () => {
-          if (appWins.length) appWins.forEach((w) => window.macShell.minimizeWindow(w.hwnd));
-          else window.macShell.minimizeWindow(fgHwnd);
-        },
-      },
-      {
-        label: '隐藏其他',
-        disabled: others.length === 0,
-        run: () => others.forEach((w) => window.macShell.minimizeWindow(w.hwnd)),
-      },
+    const shown = (w) => !w.isMinimized;
+    const appWins = fgProc ? openWindows.filter((w) => (w.processName || '').toLowerCase() === fgProc && shown(w)) : [];
+    const others = openWindows.filter((w) => shown(w) && (fgProc ? (w.processName || '').toLowerCase() !== fgProc : String(w.hwnd) !== String(fgHwnd)));
+    const hide = (list) => window.macShell.hideAppWindows(list.map((w) => String(w.hwnd)));
+    const hideOthers = { label: '隐藏其他', disabled: others.length === 0, run: () => hide(others) };
+    const showAll = { label: '全部显示', disabled: !(window.macShell.hiddenCount && window.macShell.hiddenCount()), run: () => window.macShell.showHiddenApps() };
+    const explorer = isExplorerFg(lastSysInfo);
+    if (explorer && !explorerFgIsWindow(lastSysInfo)) {
+      // 桌面：没有可隐藏的应用，只有「隐藏其他」（让开桌面）和「全部显示」
+      return [
+        hideOthers,
+        showAll,
+        { sep: true },
+        { label: '桌面与程序坞设置…', run: () => window.macShell.openSettings('desktop') },
+        { sep: true },
+        { label: '清倒废纸篓…', run: () => window.macShell.emptyRecycleBin() },
+      ];
+    }
+    const items = [
+      { label: `隐藏「${fgApp}」`, shortcut: 'Alt+H', disabled: noWin, run: () => hide(appWins.length ? appWins : fgWin ? [fgWin] : []) },
+      hideOthers,
+      showAll,
       { sep: true },
       { label: '最大化 / 还原窗口', disabled: noWin, run: () => window.macShell.toggleMaximizeWindow(fgHwnd) },
       { sep: true },
-      { label: `退出 ${fgApp}`, shortcut: 'Alt+Q', disabled: noWin, run: () => window.macShell.closeWindow(fgHwnd) },
     ];
+    // 资源管理器不能退出（和访达一样），给「关闭全部窗口」
+    if (explorer) items.push({ label: '关闭全部窗口', disabled: !appWins.length, run: () => appWins.forEach((w) => window.macShell.closeWindow(w.hwnd)) });
+    else items.push({ label: `退出「${fgApp}」`, shortcut: 'Alt+Q', disabled: noWin, run: () => window.macShell.closeWindow(fgHwnd) });
+    return items;
   }
   if (key === 'file') {
     return [
@@ -858,7 +917,8 @@ function buildMenuItems(key) {
       ];
     }
     return [
-      { info: ['<b>内存</b>', `已使用 ${info.memoryLoad ?? '--'}%`] },
+      { info: ['<b>内存</b>', `${info.memoryLoad ?? '--'}%`] },
+      { info: ['已使用', escapeHtml(memText(info).replace(/^已使用 |（.*$/g, ''))] },
       { sep: true },
       { label: '打开活动监视器…', run: () => window.macShell.toggleForceQuit() },
     ];
@@ -1009,11 +1069,13 @@ dropdown.addEventListener('mouseleave', (e) => {
 });
 submenu.addEventListener('mouseleave', () => setActiveRow(submenu, null));
 
+let trayKeepDrawer = false; // 在抽屉里右键图标：菜单弹出来时抽屉不收
 function openDropdown(key, anchorEl) {
   if (!String(key || '').startsWith('tray:')) menuEsc(false);
   if (expanded) setExpanded(false);
   if (notifOpen) setNotifOpen(false);
-  if (trayOpen) setTrayOpen(false);
+  const fromDrawer = trayOpen && anchorEl && anchorEl.closest && anchorEl.closest('#tray-drawer');
+  if (trayOpen && !fromDrawer) setTrayOpen(false);
   if (aboutOpen) setAboutOpen(false);
   closeSubmenu();
   // 别的托盘应用菜单开着：先关掉（打开的是它自己的兜底菜单时除外）
@@ -1041,11 +1103,26 @@ function openDropdown(key, anchorEl) {
   dropdown.classList.add('visible');
   const rect = anchorEl.getBoundingClientRect();
   const w = dropdown.offsetWidth;
-  const left = Math.min(Math.round(rect.left), window.innerWidth - w - 6);
-  dropdown.style.left = `${Math.max(6, left)}px`;
-  dropdown.style.transformOrigin = `${Math.round(rect.left + rect.width / 2 - Math.max(6, left))}px 0px`;
+  if (fromDrawer) {
+    // 抽屉里右键的：菜单从这一行旁边弹出来（和子菜单一样，左边放得下放左边），顶部和这一行对齐。
+    // 以前按菜单栏上的图标摆，固定在菜单栏下面、左边对齐这一行，结果盖在抽屉左上角
+    const d = trayDrawer.getBoundingClientRect();
+    const x = d.left - w - 2 >= 6 ? d.left - w - 2 : Math.min(d.right + 2, window.innerWidth - w - 6);
+    const h = dropdown.offsetHeight;
+    const y = Math.max(6, Math.min(Math.round(rect.top - 5), window.innerHeight - h - 6));
+    dropdown.style.left = `${Math.round(x)}px`;
+    dropdown.style.top = `${y}px`;
+    dropdown.style.transformOrigin = `${x < d.left ? w : 0}px ${Math.round(rect.top + rect.height / 2 - y)}px`;
+  } else {
+    dropdown.style.top = '';
+    const left = Math.min(Math.round(rect.left), window.innerWidth - w - 6);
+    dropdown.style.left = `${Math.max(6, left)}px`;
+    dropdown.style.transformOrigin = `${Math.round(rect.left + rect.width / 2 - Math.max(6, left))}px 0px`;
+  }
   syncVib(dropdown);
   updatePointerPassThrough();
+  // 菜单栏窗口没拿到键盘焦点（托盘的兜底菜单、从别的应用前台直接点开的）：临时接管 Esc，关菜单时释放
+  if (!document.hasFocus()) menuEsc(true);
 }
 
 // macOS 的菜单栏：按下即打开；打开后鼠标滑到别的标题会跟着切换；按住拖到菜单项上松手即执行
@@ -1063,11 +1140,7 @@ menuAnchors.forEach((el) => {
     menuPressAt = Date.now();
     openDropdown(key, el);
   });
-  el.addEventListener('mouseenter', () => {
-    // 只在左边的文字菜单之间滑动切换（苹果 / 应用 / 文件 / 编辑…）；右边的状态项要点才开
-    const isLeft = (k) => leftMenuAnchors.some((x) => x.getAttribute('data-menu') === k);
-    if (openMenuKey && openMenuKey !== key && isLeft(openMenuKey) && isLeft(key)) openDropdown(key, el);
-  });
+  // 阿宁要的：点哪个开哪个，鼠标滑过别的菜单标题不自动切过去（macOS 会切，这里不跟）
 });
 
 // 键盘：↑↓ 选择，→ 进子菜单/下一个菜单，← 退出子菜单/上一个菜单，回车执行，Esc 关闭
@@ -1201,6 +1274,20 @@ function trayAppName(ic) {
   if (nameLike(tip)) return tip;
   return cleanAppLabel(proc) || proc || '应用';
 }
+function trayHiddenOnBar(ic) {
+  return ((state && state.hiddenTrayApps) || []).some((x) => String(x).toLowerCase() === trayIconKey(ic));
+}
+function trayBarToggleItem(ic) {
+  const hidden = trayHiddenOnBar(ic);
+  return {
+    label: hidden ? '在菜单栏中显示' : '收进「›」（在菜单栏中隐藏）',
+    run: () => {
+      // 这一项是我们自己加的：应用的菜单还开着（藏在屏幕外抓着鼠标）就先关掉
+      if (traySess && traySess.id === ic.id) endTraySession(true);
+      window.macShell.setTrayAppVisibility(trayIconKey(ic), hidden ? 'show' : 'hide');
+    },
+  };
+}
 function trayById(id) {
   return (trayIcons || []).find((ic) => ic.id === id) || null;
 }
@@ -1215,11 +1302,17 @@ function systemKind(ic) {
   if (/网络|Internet|Wi-?Fi|WLAN|以太网|Ethernet|无线|Network/i.test(tip)) return 'wifi';
   return '';
 }
+// 音量档位：静音或 0% → 0（没有声波），1–33% → 1，34–66% → 2，67–100% → 3（满）
+function volumeLevel(v = lastVolume, muted = lastMuted) {
+  return muted || v <= 0 ? 0 : v < 34 ? 1 : v < 67 ? 2 : 3;
+}
+// 音量变了：菜单栏 / 抽屉里的音量图标跟着换档（以前 19% 和静音长得一样）
+function syncVolumeGlyphs() {
+  const html = systemGlyph('volume');
+  document.querySelectorAll('[data-sys-kind="volume"]').forEach((el) => { if (el.innerHTML !== html) el.innerHTML = html; });
+}
 function systemGlyph(kind) {
-  if (kind === 'volume') {
-    const v = lastVolume;
-    return icon(v === 0 ? 'speakerSlash' : v < 34 ? 'speaker' : 'speakerWave', 17, 1.6);
-  }
+  if (kind === 'volume') return icon('speakerLv' + volumeLevel(), 17, 1.6);
   if (kind === 'bluetooth') return icon('bluetooth', 16, 1.7);
   if (kind === 'wifi') return icon('wifi', 17, 1.8);
   return '';
@@ -1263,8 +1356,22 @@ function buildStatusItems(key) {
       { label: `打开 ${name}`, run: () => pressTray(ic, el, 'left') },
       { label: `${name} 的完整菜单…`, onPick: () => { trayKeepNativeOnce = true; }, run: () => { if (window.macShell.trayNativeNext) window.macShell.trayNativeNext(); setTimeout(() => pressTray(ic, el, 'right'), 60); } },
       { sep: true },
-      { label: '在菜单栏中隐藏', run: () => window.macShell.setTrayAppVisibility(trayIconKey(ic), 'hide') },
+      trayBarToggleItem(ic),
       { label: `退出 ${name}`, run: () => quitTrayApp(ic, el) },
+    ];
+  }
+  if (key.startsWith('trayguard:')) {
+    const id = key.slice(10);
+    const g = trayGuarded.get(id);
+    const ic = trayById(id);
+    if (!g) return [];
+    const name = ic ? trayAppName(ic) : '这个应用';
+    return [
+      { info: [`<b>「${escapeHtml(name)}」被它的后台服务重新打开了</b>`, ''] },
+      { info: ['要彻底退出，需要连它的后台服务一起停掉', ''] },
+      { sep: true },
+      { label: '彻底退出（需要管理员权限）', run: () => { trayGuarded.delete(id); window.macShell.stopGuardService(g.services, g.root); } },
+      { label: '保持运行', run: () => { trayGuarded.delete(id); } },
     ];
   }
   if (key.startsWith('trayforce:')) {
@@ -1281,12 +1388,20 @@ function buildStatusItems(key) {
 }
 
 // 托盘菜单的「退出」：真正退出；软件不理关闭、窗口又开在眼前时问要不要强制退出（和 Dock 一样）
+const trayGuarded = new Map(); // 托盘图标 id -> { services, root }
 async function quitTrayApp(ic, el) {
   if (!ic.pid || !window.macShell.trayQuitAppAsync) {
     if (window.macShell.trayQuitApp) window.macShell.trayQuitApp(ic.id, ic.pid);
     return;
   }
   const r = await window.macShell.trayQuitAppAsync(ic.pid).catch(() => null);
+  if (r && r.guarded && window.macShell.stopGuardService) {
+    // 退出后被它自己的后台服务马上又打开了：问要不要连服务一起停（要管理员权限）
+    trayGuarded.set(ic.id, r.guarded);
+    const anchor = document.querySelector(`#mb-tray-strip .mb-tray-icon[data-id="${CSS.escape(ic.id)}"]`) || el || document.getElementById('mb-tray-toggle');
+    openDropdown(`trayguard:${ic.id}`, anchor);
+    return;
+  }
   if (r && r.stubborn) {
     const anchor = document.querySelector(`#mb-tray-strip .mb-tray-icon[data-id="${CSS.escape(ic.id)}"]`) || el || document.getElementById('mb-tray-toggle');
     openDropdown(`trayforce:${ic.id}`, anchor);
@@ -1302,7 +1417,9 @@ function refreshVolume() {
     const val = v && typeof v === 'object' ? (v.muted ? 0 : v.volume) : v;
     if (typeof val === 'number' && Number.isFinite(val)) {
       lastVolume = Math.max(0, Math.min(100, Math.round(val)));
+      lastMuted = Boolean(v && typeof v === 'object' && v.muted);
       volumeKnown = true;
+      syncVolumeGlyphs();
     }
     return lastVolume;
   }).catch(() => lastVolume).finally(() => { setTimeout(() => { volumeFetch = null; }, 800); });
@@ -1337,6 +1454,7 @@ function renderVolumePanel(el) {
     try { await window.macShell.setVolume(val); } catch { }
     lastVolume = val;
     volumeKnown = true;
+    syncVolumeGlyphs();
     busy = false;
     if (pending != null) push();
   };
@@ -1360,6 +1478,7 @@ function setTrayOpen(next) {
     trayDrawer.style.right = `${rightOffset}px`;
   }
   trayOpen = Boolean(next);
+  if (!trayOpen && trayEdit) setTrayEdit(false);
   trayDrawer.classList.toggle('visible', trayOpen);
   if (trayOpen) syncVib(trayDrawer);
   document.getElementById('mb-tray-toggle').classList.toggle('open', trayOpen);
@@ -1444,10 +1563,10 @@ function pressTray(ic, el, button) {
     swapTimer = setTimeout(() => { if (openMenuKey === 'swap') closeDropdown('quick'); }, 900);
   }
   if (notifOpen) setNotifOpen(false);
-  if (trayOpen) setTrayOpen(false);
+  if (trayOpen && !trayKeepDrawer) setTrayOpen(false);
   if (aboutOpen) setAboutOpen(false);
   if (expanded) setExpanded(false);
-  traySess = { id: ic.id, ic, el, button, mode: 'wait', t0: performance.now() };
+  traySess = { id: ic.id, ic, el, button, mode: 'wait', t0: performance.now(), fromDrawer: trayKeepDrawer };
   el.classList.add('open');
   reportTrayRects(true);
   syncTips();
@@ -1486,6 +1605,9 @@ function bindTrayClicks(el, ic, beforeClick) {
   el.addEventListener('mousedown', (e) => {
     if (e.button !== 0 && e.button !== 2) return;
     e.stopPropagation();
+    // 编辑图标时：菜单栏上的图标只拖动（拖进抽屉收起、左右换位置），不打开。
+    // 不在编辑时按住 ⌘（Alt）拖：和 macOS 一样直接换位置 / 拖进「›」
+    if (trayEdit || (e.button === 0 && (e.altKey || e.metaKey))) { if (e.button === 0) trayDragBegin(e, ic, 'bar', el); return; }
     if (beforeClick) beforeClick();
     if (e.button === 2) pressTray(ic, el, 'right');
     else pressTray(ic, el, e.detail === 2 ? 'double' : 'left');
@@ -1502,6 +1624,8 @@ function bindTrayClicks(el, ic, beforeClick) {
 let menuRectTimer = null;
 let lastMenuRectsKey = '';
 
+// 「退出」「退出QQ音乐」「完全退出」「Exit」「Quit xxx」这类菜单项
+const TRAY_QUIT_RE = /^(完全|彻底)?(退出|关闭程序|结束程序)|^(exit|quit)\b/i;
 function nativeToItems(list, parentPath) {
   return (list || []).map((n, i) => {
     const path = parentPath.concat(i);
@@ -1519,7 +1643,15 @@ function nativeToItems(list, parentPath) {
       it.onOpen = () => window.macShell.trayMenuExpand && window.macShell.trayMenuExpand(path);
     } else {
       it.onPick = () => { if (traySess) traySess.selecting = true; };
-      it.run = () => window.macShell.trayMenuSelect && window.macShell.trayMenuSelect(path);
+      const quitLike = TRAY_QUIT_RE.test(String(n.label || '').replace(/\(&?\w\)|&/g, '').trim());
+      const icAtBuild = traySess && traySess.ic; // 选中时会话已经结束了（先收菜单再执行），图标要在这里记下
+      it.run = () => {
+        const ic = icAtBuild || (traySess && traySess.ic);
+        if (window.macShell.trayMenuSelect) window.macShell.trayMenuSelect(path);
+        // 点的是软件自己的「退出」：有的软件的菜单代点不灵 / 点了只是缩回去（各家菜单实现不一样，没法一个个适配）。
+        // 3 秒后它的图标还在，就由 MacGlass 正常退出它（先请它自己关，弹出「是否保存」这类窗口时停手，不硬关）
+        if (quitLike && ic && ic.pid) setTimeout(() => { if (trayById(ic.id) && window.macShell.trayQuitAppAsync) quitTrayApp(ic, null); }, 3000);
+      };
     }
     return it;
   });
@@ -1871,11 +2003,13 @@ function trayLeftLimit() {
 const TRAY_ORDER_KEY = 'mg-tray-order-v1';
 let trayOrder = {};
 try { trayOrder = JSON.parse(localStorage.getItem(TRAY_ORDER_KEY) || '{}') || {}; } catch { trayOrder = {}; }
+// 系统自带的图标（音量、Wi‑Fi、蓝牙…）和 macOS 一样靠右、挨着控制中心；应用的图标在它们左边。
+// 第一次见到时排号：系统图标排到最右（号最小），应用排到最左（号最大）
 function trayRank(ic) {
   const k = trayIconKey(ic);
   if (!(k in trayOrder)) {
     const vals = Object.values(trayOrder);
-    trayOrder[k] = vals.length ? Math.max(...vals) + 1 : 0;
+    trayOrder[k] = !vals.length ? 0 : systemKind(ic) ? Math.min(...vals) - 1 : Math.max(...vals) + 1;
     try { localStorage.setItem(TRAY_ORDER_KEY, JSON.stringify(trayOrder)); } catch { }
   }
   return trayOrder[k];
@@ -1909,6 +2043,7 @@ function fitTrayStrip() {
     toggle.title = '更多菜单栏图标';
   }
   lastTrayFitKey = trayFitKey();
+  renderTrayDrawer(); // 挤掉的图标变了：抽屉跟着变（没变时什么都不做）
 }
 function trayFitKey() {
   const right = document.querySelector('.mb-right');
@@ -1926,12 +2061,21 @@ function renderRealTray() {
   const hasBattery = Boolean(lastSysInfo && lastSysInfo.hasBattery);
   // 先按系统给的顺序给新图标排号（第一次见到时的相对顺序不变），再按号排
   trayIcons.forEach((ic) => trayRank(ic));
+  // 以前排过号的：系统图标挪到最右边一次（之后用户自己拖的位置不再动）
+  if (!IS_SECONDARY && localStorage.getItem('mg-tray-sys-right-v1') !== '1') {
+    const sys = trayIcons.filter((ic) => systemKind(ic)).sort((a, b) => trayRank(a) - trayRank(b));
+    if (sys.length) {
+      const min = Math.min(...Object.values(trayOrder));
+      sys.forEach((ic, i) => { trayOrder[trayIconKey(ic)] = min - sys.length + i; });
+      try { localStorage.setItem(TRAY_ORDER_KEY, JSON.stringify(trayOrder)); localStorage.setItem('mg-tray-sys-right-v1', '1'); } catch { }
+    }
+  }
   const shown = trayIcons.filter((ic) => !ic.hidden && !(systemKind(ic) === 'battery' && hasBattery))
     .slice().sort((a, b) => trayRank(a) - trayRank(b));
   // 结构（有哪些图标、顺序、隐藏、系统图标样式）没变时只换变了的图片和提示文字，不重建：
   // 像 TrafficMonitor「内存 21%」这种每秒都在变的图标，以前每秒把整排图标拆了重建，菜单栏右侧就一直在抖
   const colorMode = trayColorMode();
-  const fp = JSON.stringify(['real', shown.map((ic) => [ic.id, systemKind(ic)]), Array.from(hiddenKeys), lastVolume === 0 ? 0 : lastVolume < 34 ? 1 : 2, colorMode]);
+  const fp = JSON.stringify(['real', shown.map((ic) => [ic.id, systemKind(ic)]), Array.from(hiddenKeys), volumeLevel(), colorMode]);
   if (fp === lastTrayFingerprint) {
     updateTrayContentInPlace(shown);
     return;
@@ -1948,9 +2092,9 @@ function renderRealTray() {
     btn.className = 'mb-tray-icon' + (kind ? ' sys' : '');
     btn.dataset.id = ic.id;
     btn.title = trayIconName(ic);
-    if (kind) btn.innerHTML = systemGlyph(kind);
+    if (kind) { btn.innerHTML = systemGlyph(kind); btn.dataset.sysKind = kind; }
     else setTrayIconContent(btn, ic, colorMode);
-    if (traySess && traySess.id === ic.id) {
+    if (traySess && traySess.id === ic.id && !traySess.fromDrawer) { // 抽屉里右键出来的：菜单留在那一行下面
       btn.classList.add('open');
       traySess.el = btn;
     }
@@ -1960,44 +2104,201 @@ function renderRealTray() {
   });
   fitTrayStrip();
 
-  // 2. 抽屉：全部图标；点按/右键/双击和菜单栏上一样，眼睛按钮 = 在菜单栏隐藏/显示
-  document.getElementById('tray-count-badge').textContent = `${shown.length} 个图标`;
+  // 2. 抽屉：只放菜单栏上没有的（收起的 + 菜单栏放不下的），和外面不重复
+  renderTrayDrawer(true);
+  reportTrayRects();
+  noteNewTrayIcons(shown);
+}
+
+// 抽屉里的图标 = 被收起的 + 菜单栏放不下（挤掉）的；菜单栏上看得见的不再列（以前全部列一遍，和外面重复）
+let lastDrawerKey = '';
+function renderTrayDrawer(force) {
+  if (!trayIcons) return;
+  const hiddenKeys = new Set(((state && state.hiddenTrayApps) || []).map((x) => String(x).toLowerCase()));
+  const shown = trayShownIcons().sort((a, b) => trayRank(a) - trayRank(b));
+  const squeezed = new Set(Array.from(document.querySelectorAll('#mb-tray-strip .mb-tray-icon[data-id]')).filter((el) => el.style.display === 'none').map((el) => el.dataset.id));
+  const inDrawer = shown.slice().reverse().filter((ic) => hiddenKeys.has(trayIconKey(ic)) || squeezed.has(String(ic.id)));
+  const key = JSON.stringify([inDrawer.map((ic) => [ic.id, hiddenKeys.has(trayIconKey(ic))]), shown.length]);
+  if (!force && key === lastDrawerKey && document.getElementById('tray-drawer-list').childElementCount) return;
+  lastDrawerKey = key;
   const list = document.getElementById('tray-drawer-list');
   list.innerHTML = '';
-  if (shown.length === 0) {
-    list.innerHTML = '<div class="tray-empty">没有托盘图标</div>';
+  if (!inDrawer.length) {
+    list.innerHTML = `<div class="tray-empty">${shown.length ? '图标都在菜单栏上了。点「编辑」再点菜单栏上的图标，就能收进这里' : '没有托盘图标'}</div>`;
   }
-  shown.slice().reverse().forEach((ic) => {
+  inDrawer.forEach((ic) => {
     const key = trayIconKey(ic);
     const isHidden = hiddenKeys.has(key);
     const kind = systemKind(ic);
     const row = document.createElement('div');
     row.className = 'tray-row' + (isHidden ? ' folded' : '');
+    row.dataset.id = ic.id;
     row.innerHTML = `
-      <div class="tray-row-left">${kind ? `<span class="tray-sys">${systemGlyph(kind)}</span>` : trayImg(ic.png, ic.appName || ic.processName)}<span class="tray-row-name"></span></div>
-      <div class="tray-row-actions">
-        <button class="tray-mini-btn" data-act="bar" title="${isHidden ? '在菜单栏显示' : '在菜单栏隐藏'}">${icon(isHidden ? 'arrowUp' : 'eyeSlash', 13, 1.9)}</button>
-      </div>
+      <div class="tray-row-left">${kind ? `<span class="tray-sys" data-sys-kind="${kind}">${systemGlyph(kind)}</span>` : trayImg(ic.png, ic.appName || ic.processName)}<span class="tray-row-name"></span></div>
+      <div class="tray-sw${isHidden ? '' : ' on'}" data-act="bar" title="${isHidden ? '收在这里（点一下显示到菜单栏）' : '显示在菜单栏（点一下收进来）'}"></div>
     `;
     row.querySelector('.tray-row-name').textContent = kind ? trayIconName(ic) : trayAppName(ic); // 应用用统一的名字（「WPS」不是「WPS服务程序，提供…」），完整提示放在悬停里
     row.title = [ic.appName, ic.tip].filter(Boolean).join('\n');
     row.addEventListener('mousedown', (e) => {
-      if (e.target.closest('button')) return;
+      if (e.target.closest('button, [data-act]')) return;
       if (e.button !== 0 && e.button !== 2) return;
       e.stopPropagation();
+      // 编辑时：点一下 = 切换显示/收起，按住拖 = 拖到菜单栏上
+      if (trayEdit) { if (e.button === 0) trayDragBegin(e, ic, 'drawer', row); return; }
+      if (e.button === 2) {
+        // 右键：抽屉留着，菜单就在这一行下面出来（选完「退出」这类还能接着操作别的图标）
+        trayKeepDrawer = true;
+        try { pressTray(ic, row, 'right'); } finally { trayKeepDrawer = false; }
+        return;
+      }
       setTrayOpen(false);
       // 抽屉收起后，菜单/弹窗对齐到 › 按钮
       const anchor = document.getElementById('mb-tray-toggle');
-      pressTray(ic, anchor, e.button === 2 ? 'right' : 'left');
+      pressTray(ic, anchor, 'left');
     });
     row.addEventListener('contextmenu', (e) => e.preventDefault());
-    row.querySelector('[data-act="bar"]').addEventListener('click', (e) => {
+    const sw = row.querySelector('[data-act="bar"]');
+    sw.addEventListener('mousedown', (e) => e.stopPropagation());
+    sw.addEventListener('click', (e) => {
       e.stopPropagation();
+      sw.classList.toggle('on', isHidden); // 先动开关，状态回来再重画
       window.macShell.setTrayAppVisibility(key, isHidden ? 'show' : 'hide');
     });
     list.appendChild(row);
   });
-  reportTrayRects();
+  document.getElementById('tray-count-badge').textContent = inDrawer.length ? `· ${inDrawer.length} 个` : '';
+}
+
+function trayShownIcons() {
+  const hasBattery = Boolean(lastSysInfo && lastSysInfo.hasBattery);
+  return (trayIcons || []).filter((ic) => !ic.hidden && !(systemKind(ic) === 'battery' && hasBattery));
+}
+
+// 「新出现的图标先收进 ›」（设置 → 菜单栏）：记住见过的图标，没见过的按设置收起。第一次用时把现有的都记成见过（不动它们）
+const TRAY_KNOWN_KEY = 'mg-tray-known-v1';
+let trayKnown = null;
+function noteNewTrayIcons(shown) {
+  if (IS_SECONDARY || !shown.length) return;
+  if (!trayKnown) {
+    try { trayKnown = new Set(JSON.parse(localStorage.getItem(TRAY_KNOWN_KEY) || 'null') || []); } catch { trayKnown = new Set(); }
+    if (!trayKnown.size) { shown.forEach((ic) => trayKnown.add(trayIconKey(ic))); localStorage.setItem(TRAY_KNOWN_KEY, JSON.stringify([...trayKnown])); return; }
+  }
+  const fresh = shown.map(trayIconKey).filter((k) => !trayKnown.has(k));
+  if (!fresh.length) return;
+  fresh.forEach((k) => trayKnown.add(k));
+  try { localStorage.setItem(TRAY_KNOWN_KEY, JSON.stringify([...trayKnown].slice(-400))); } catch { }
+  if (state && state.settings && state.settings.trayNewHidden === true && window.macShell.setTrayAppVisibilityBulk) {
+    window.macShell.setTrayAppVisibilityBulk(fresh, 'hide');
+  }
+}
+
+// ── 编辑菜单栏图标：拖进抽屉 = 收起，拖到菜单栏 = 显示，在菜单栏上左右拖 = 换位置 ──
+function setTrayEdit(on) {
+  trayEdit = Boolean(on);
+  trayDrawer.classList.toggle('editing', trayEdit);
+  document.body.classList.toggle('tray-editing', trayEdit);
+  if (trayEdit && !trayOpen) setTrayOpen(true);
+}
+let trayDrag = null;
+function trayDragBegin(e, ic, from, srcEl) {
+  trayDrag = { ic, key: trayIconKey(ic), from, src: srcEl, x0: e.clientX, y0: e.clientY, moved: false, target: null };
+  window.addEventListener('mousemove', trayDragMove, true);
+  window.addEventListener('mouseup', trayDragEnd, true);
+}
+// 排到菜单栏图标的最右边（最不容易被挤掉的位置）
+function trayMoveToEnd(key) {
+  const min = Math.min(0, ...Object.values(trayOrder));
+  trayOrder[key] = min - 1;
+  try { localStorage.setItem(TRAY_ORDER_KEY, JSON.stringify(trayOrder)); } catch { }
+  lastTrayFingerprint = '';
+  renderTrayApps();
+}
+function trayDropTarget(x, y) {
+  const toggle = document.getElementById('mb-tray-toggle').getBoundingClientRect();
+  const d = trayDrawer.getBoundingClientRect();
+  const inR = (r, pad = 0) => x >= r.left - pad && x <= r.right + pad && y >= r.top - pad && y <= r.bottom + pad;
+  if (inR(d) || inR(toggle, 4)) return { kind: 'hide' };
+  const barBottom = menubar.getBoundingClientRect().bottom;
+  const strip = document.getElementById('mb-tray-strip');
+  const sr = strip.getBoundingClientRect();
+  if (y <= barBottom + 6 && x >= sr.left - 60 && x <= toggle.left) {
+    // 插到哪两个图标之间（看得见的那些）
+    const vis = Array.from(strip.children).filter((el) => el.style.display !== 'none' && el !== trayDrag.src);
+    let idx = vis.length;
+    for (let i = 0; i < vis.length; i++) { const r = vis[i].getBoundingClientRect(); if (x < r.left + r.width / 2) { idx = i; break; } }
+    const ref = vis[idx] ? vis[idx].getBoundingClientRect() : (vis.length ? vis[vis.length - 1].getBoundingClientRect() : null);
+    const markX = ref ? (vis[idx] ? ref.left - 1 : ref.right + 1) : sr.right;
+    return { kind: 'bar', idx, vis, markX, markY: (ref ? ref.top + ref.height / 2 : barBottom / 2) };
+  }
+  return null;
+}
+function trayDragMove(e) {
+  const d = trayDrag;
+  if (!d) return;
+  if (!d.moved) {
+    if (Math.hypot(e.clientX - d.x0, e.clientY - d.y0) < 5) return;
+    d.moved = true;
+    const g = document.createElement('div');
+    g.id = 'tray-drag-ghost';
+    const kind = systemKind(d.ic);
+    g.innerHTML = kind ? systemGlyph(kind) : trayImg(d.ic.png, d.ic.appName || d.ic.processName);
+    document.body.appendChild(g);
+    const m = document.createElement('div');
+    m.id = 'tray-drop-mark';
+    document.body.appendChild(m);
+    d.ghost = g; d.mark = m;
+    d.src.classList.add('tray-drag-src');
+    trayDragging = true;
+    setTopIgnore(false);
+  }
+  d.ghost.style.left = `${e.clientX}px`;
+  d.ghost.style.top = `${e.clientY}px`;
+  d.target = trayDropTarget(e.clientX, e.clientY);
+  trayDrawer.classList.toggle('drop-hi', Boolean(d.target && d.target.kind === 'hide' && d.from === 'bar'));
+  if (d.target && d.target.kind === 'bar') {
+    d.mark.style.display = 'block';
+    d.mark.style.left = `${Math.round(d.target.markX)}px`;
+    d.mark.style.top = `${Math.round(d.target.markY - 9)}px`;
+  } else d.mark.style.display = 'none';
+}
+function trayDragEnd(e) {
+  const d = trayDrag;
+  trayDrag = null;
+  window.removeEventListener('mousemove', trayDragMove, true);
+  window.removeEventListener('mouseup', trayDragEnd, true);
+  if (!d) return;
+  if (!d.moved) {
+    // 没拖动：抽屉里的行点一下 = 切换显示/收起；菜单栏上的图标点一下什么都不做（编辑中）
+    // 没拖动 = 点了一下：菜单栏上的收进来；抽屉里的拿出去（被挤掉、本来就是「显示」的，先把它排到最右边再显示）
+    if (d.from === 'bar') { if (trayEdit) window.macShell.setTrayAppVisibility(d.key, 'hide'); return; }
+    if (trayHiddenOnBar(d.ic)) window.macShell.setTrayAppVisibility(d.key, 'show');
+    else trayMoveToEnd(d.key);
+    return;
+  }
+  e.stopPropagation();
+  if (d.ghost) d.ghost.remove();
+  if (d.mark) d.mark.remove();
+  d.src.classList.remove('tray-drag-src');
+  trayDrawer.classList.remove('drop-hi');
+  trayDragging = false;
+  const t = d.target || trayDropTarget(e.clientX, e.clientY);
+  if (!t) return;
+  if (t.kind === 'hide') {
+    if (!trayHiddenOnBar(d.ic)) window.macShell.setTrayAppVisibility(d.key, 'hide');
+    return;
+  }
+  // 放到菜单栏：重新排号（菜单栏从左到右 = 号从大到小），再显示
+  const strip = document.getElementById('mb-tray-strip');
+  const overflow = Array.from(strip.children).filter((el) => el.style.display === 'none' && el !== d.src);
+  const order = overflow.concat(t.vis).map((el) => trayById(el.dataset.id)).filter(Boolean).map(trayIconKey).filter((k) => k !== d.key);
+  order.splice(overflow.length + t.idx, 0, d.key);
+  const base = Math.max(0, ...Object.values(trayOrder)) + 1;
+  order.forEach((k, i) => { trayOrder[k] = base + (order.length - 1 - i); });
+  try { localStorage.setItem(TRAY_ORDER_KEY, JSON.stringify(trayOrder)); } catch { }
+  // 先按新顺序重画；要从「›」里拿出来的，状态回来时 renderState 还会再画一次
+  lastTrayFingerprint = '';
+  renderTrayApps();
+  if (trayHiddenOnBar(d.ic)) window.macShell.setTrayAppVisibility(d.key, 'show');
 }
 
 function updateTrayContentInPlace(shown) {
@@ -2011,9 +2312,8 @@ function updateTrayContentInPlace(shown) {
   });
   // 抽屉开着才更新里面的图片（关着的下次打开会重画）
   if (trayOpen) {
-    const rows = document.querySelectorAll('#tray-drawer-list .tray-row');
-    shown.slice().reverse().forEach((ic, i) => {
-      const row = rows[i];
+    shown.forEach((ic) => {
+      const row = document.querySelector(`#tray-drawer-list .tray-row[data-id="${CSS.escape(String(ic.id))}"]`);
       if (!row) return;
       const img = row.querySelector('.tray-row-left img');
       if (img && ic.png && img.getAttribute('src') !== ic.png) img.setAttribute('src', ic.png);
@@ -2112,11 +2412,18 @@ document.getElementById('mb-tray-toggle').addEventListener('mousedown', (e) => {
   setTrayOpen(!trayOpen);
 });
 
-document.getElementById('btn-peek-taskbar').addEventListener('click', () => {
+document.getElementById('btn-tray-settings').addEventListener('click', () => {
   setTrayOpen(false);
-  window.macShell.peekNativeTaskbar();
-  showIslandAlert({ source: '托盘', title: '已临时显示 Windows 任务栏', body: '6 秒后自动隐藏' });
+  window.macShell.openSettings('menubar');
 });
+document.getElementById('tray-edit-btn').addEventListener('click', (e) => { e.stopPropagation(); setTrayEdit(true); });
+document.querySelectorAll('#tray-foot-edit [data-bulk]').forEach((btn) => btn.addEventListener('click', (e) => {
+  e.stopPropagation();
+  const act = btn.dataset.bulk;
+  if (act === 'done') { setTrayEdit(false); return; }
+  const keys = trayShownIcons().map(trayIconKey);
+  if (keys.length && window.macShell.setTrayAppVisibilityBulk) window.macShell.setTrayAppVisibilityBulk(keys, act === 'show' ? 'show' : 'hide');
+}));
 
 document.getElementById('mb-clock').addEventListener('mousedown', (e) => {
   if (e.button !== 0) return;
@@ -2664,6 +2971,24 @@ function batteryGlyph(pct, charging) {
     ${charging ? '<path d="M12.8 1.6 8.6 7h3l-1 4.4L15 6h-3.1z" fill="currentColor" stroke="rgba(0,0,0,0.55)" stroke-width="0.8" stroke-linejoin="round"/>' : ''}
   </svg>`;
 }
+// 内存条（SF Symbols 的 memorychip 的样子）：上下两排针脚，芯片里按占用从左往右填
+function memGlyph(pct) {
+  const w = Math.max(1, (pct / 100) * 14);
+  const color = pct >= 90 ? '#ff453a' : pct >= 80 ? '#ff9f0a' : 'currentColor';
+  const pins = [4.5, 7.5, 10.5, 13.5].map((x) => `<rect x="${x}" y="0.6" width="1.3" height="2.1" rx="0.4"/><rect x="${x}" y="11.3" width="1.3" height="2.1" rx="0.4"/>`).join('');
+  return `<svg class="mem-glyph" width="20" height="14" viewBox="0 0 20 14" aria-hidden="true">
+    <g fill="currentColor" fill-opacity="0.55">${pins}</g>
+    <rect x="1.1" y="3.1" width="17.8" height="7.8" rx="2" fill="none" stroke="currentColor" stroke-opacity="0.6" stroke-width="1.2"/>
+    <rect x="3" y="5" width="${w.toFixed(1)}" height="4" rx="1" fill="${color}"/>
+  </svg>`;
+}
+function memText(info) {
+  const m = Math.round(info.memoryLoad ?? info.mem ?? 0);
+  const tot = Number(info.memTotalMb) || 0;
+  if (!tot) return `已使用 ${m}%`;
+  const used = (tot - (Number(info.memAvailMb) || 0)) / 1024;
+  return `已使用 ${used.toFixed(1)} GB / ${(tot / 1024).toFixed(0)} GB（${m}%）`;
+}
 let lastSysFp = '';
 function renderSysItem(info) {
   const el = document.getElementById('mb-sys');
@@ -2676,8 +3001,8 @@ function renderSysItem(info) {
   } else if (typeof info.memoryLoad === 'number' || typeof info.mem === 'number') {
     const m = Math.round(info.memoryLoad ?? info.mem);
     fp = `m${m}`;
-    if (fp !== lastSysFp) el.innerHTML = `<span class="mb-mini-stat"><span>内存</span><span>${m}%</span></span>`;
-    el.title = `内存已使用 ${m}%`;
+    if (fp !== lastSysFp) el.innerHTML = `${memGlyph(m)}<span class="mem-pct">${m}%</span>`;
+    el.title = `内存 ${memText(info)}`;
   } else {
     el.hidden = true;
     return;
@@ -2690,12 +3015,15 @@ function renderSysItem(info) {
 let osdShownAt = 0;
 let osdTimer = null;
 let lastVolume = 50;
+var lastMuted = false; // var：上面的 volumeLevel 可能在这行之前被调用
 function showOsd(payload) {
   const osdHud = document.getElementById('mac-osd-hud');
   if (!osdHud || !payload) return;
   if (payload.kind !== 'brightness') {
     lastVolume = Math.max(0, Math.min(100, Math.round(Number(payload.value || 0))));
+    lastMuted = Boolean(payload.muted);
     volumeKnown = !payload.muted;
+    syncVolumeGlyphs();
   }
   // 主屏：音量 / 亮度显示在灵动岛里（Boring Notch 那样），副屏才用右上角的指示器
   if (islandHud(payload)) { osdShownAt = Date.now(); return; }
@@ -2712,7 +3040,7 @@ function showOsd(payload) {
     volumeKnown = !muted;
     document.getElementById('osd-title').textContent = '声音';
     document.getElementById('osd-value').textContent = muted ? '静音' : `${pct}%`;
-    ic = muted || pct === 0 ? 'speakerSlash' : pct < 34 ? 'speaker' : 'speakerWave';
+    ic = 'speakerLv' + volumeLevel(pct, muted);
   }
   document.getElementById('osd-icon').innerHTML = icon(ic, 15, 1.9);
   document.getElementById('osd-fill').style.width = `${muted ? 0 : pct}%`;
@@ -2801,7 +3129,7 @@ async function init() {
     lastSysInfo = info;
     if (fgChanged && lastNowPlaying && lastNowPlaying.kind === 'video' && typeof islRender === 'function') islRender();
     if (info.foregroundApp) {
-      pendingFgApp = info.foregroundApp;
+      pendingFgApp = fgDisplayName(info);
       if (!trayInteracting()) applyFgApp();
     }
     renderSysItem(info);
@@ -2876,7 +3204,7 @@ async function init() {
     const info = await window.macShell.getSystemInfo();
     if (info) {
       lastSysInfo = { ...lastSysInfo, ...info };
-      if (info.foregroundApp) document.getElementById('mb-app').textContent = info.foregroundApp;
+      if (info.foregroundApp) document.getElementById('mb-app').textContent = fgDisplayName(lastSysInfo);
       renderSysItem(info);
       applySolidBar(info);
     }
@@ -2889,3 +3217,28 @@ init();
 
 // 快捷键 ⇧⌘Q（Shift+Alt+Q）从主进程打开退出登录确认框
 if (window.macShell.onOpenPowerDialog) window.macShell.onOpenPowerDialog((action) => openPowerDialog(action));
+
+
+// 自检巡逻：菜单关了 Esc 还占着（别的程序按 Esc 没反应）、菜单画面留在屏幕上，当场纠正并记日志
+(() => {
+  const heal = (what) => { try { if (window.macShell.selfHeal) window.macShell.selfHeal(what); } catch { } };
+  let escLeak = 0, ddStale = 0;
+  setInterval(() => {
+    if (menuEscOn && !openMenuKey && !traySess) {
+      if (++escLeak >= 2) { escLeak = 0; menuEsc(false); heal('esc-leak'); }
+    } else escLeak = 0;
+    if (!openMenuKey && dropdown.classList.contains('visible') && !dropdown.classList.contains('fade-out')) {
+      if (++ddStale >= 2) { ddStale = 0; closeSubmenu(); dropdown.classList.remove('visible', 'panel'); updatePointerPassThrough(); heal('dropdown-stale'); }
+    } else ddStale = 0;
+  }, 1500);
+})();
+
+
+// 冲突与兼容：苹果菜单里显示「N 个冲突需要处理…」
+let liveConflicts = [];
+if (window.macShell.getConflicts) {
+  const setC = (r) => { liveConflicts = Array.isArray(r) ? r.filter((c) => !c.ignored) : []; };
+  window.macShell.getConflicts().then(setC).catch(() => { });
+  window.macShell.onConflictsUpdate((r) => setC(r));
+}
+

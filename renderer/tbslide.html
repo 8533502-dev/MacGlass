@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self' file: data:; img-src 'self' file: data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'">
+<style>
+  /* 启动 / 退出时 Windows 任务栏滑走 / 滑进来：一张和任务栏一模一样的图（main.js 的 slideTaskbar） */
+  html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: transparent; }
+  img { position: absolute; left: 0; top: 0; width: 100%; height: 100%; display: none; user-select: none; -webkit-user-drag: none; }
+  #fg { will-change: transform; }
+</style>
+</head>
+<body>
+<img id="bg" alt=""><img id="fg" alt="">
+<script>
+  const bg = document.getElementById('bg');
+  const fg = document.getElementById('fg');
+  const frames = (n) => new Promise((r) => { const step = () => (n-- <= 0 ? r(1) : requestAnimationFrame(step)); requestAnimationFrame(step); });
+  const load = (img, src) => new Promise((r) => {
+    if (!src) { img.style.display = 'none'; img.removeAttribute('src'); return r(1); }
+    img.onload = img.onerror = () => r(1);
+    img.src = src;
+    img.style.display = 'block';
+  }).then(() => img.decode && img.src ? img.decode().catch(() => { }) : null);
+  // 摆好：前景（任务栏图）在 y=at（0 = 原位，1 = 整条在下面看不见），背景是那块桌面（可以没有）
+  window.prep = async ({ fgSrc, bgSrc, at }) => {
+    fg.style.transition = 'none';
+    fg.style.transform = `translateY(${(at || 0) * 100}%)`;
+    await Promise.all([load(fg, fgSrc), load(bg, bgSrc)]);
+    await frames(2);
+    return true;
+  };
+  // 滑：滑走用渐快（和 macOS 程序坞藏起来一样），滑进来用渐慢
+  window.play = async ({ to, ms }) => {
+    fg.getBoundingClientRect();
+    fg.style.transition = `transform ${ms}ms ${to > 0 ? 'cubic-bezier(0.4, 0, 0.9, 0.6)' : 'cubic-bezier(0.15, 0.7, 0.25, 1)'}`;
+    fg.style.transform = `translateY(${to * 100}%)`;
+    await new Promise((r) => setTimeout(r, ms + 20));
+    await frames(1);
+    return true;
+  };
+</script>
+</body>
+</html>

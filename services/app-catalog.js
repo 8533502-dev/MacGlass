@@ -7,6 +7,19 @@
 // 识别顺序：先排除垃圾项 → 认管理工具 → 按名字/程序名查已知应用表 → 按安装位置判断是不是系统自带 → 其余归「其他」。
 
 const path = require('path');
+const fs = require('fs');
+
+// 同一个文件可能有好几条路径（目录联接 / 符号链接：D:\应用 → D:\02 软件\常用软件），比较前都换成真实路径
+const realCache = new Map();
+function realPath(p) {
+  const k = String(p || '');
+  if (!k || !/^([a-z]:\\|\\\\)/i.test(k)) return k;
+  if (realCache.has(k)) return realCache.get(k);
+  let r = k;
+  try { r = fs.realpathSync.native(k); } catch { }
+  realCache.set(k, r);
+  return r;
+}
 
 const CATEGORIES = [
   { id: 'all', name: '全部' },
@@ -134,6 +147,9 @@ const DEV_FOLDER = /^(python|anaconda|miniconda|miniforge|git\b|node\.?js|nodejs
 const DEV_NAME = /^(idle\b|python\s*\d|python$|python \(|pip\b|jupyter|anaconda (prompt|powershell|navigator)|spyder|git (bash|cmd|gui)|git$|node\.?js|npm\b|nvm\b|ubuntu|debian|kali linux|opensuse|oracle linux|alma linux|fedora|arch\b|wsl\b|mysql .*(command line|shell|client|installer|notifier)|mysql shell|mysql workbench|mariadb|psql|sql shell|pgadmin|stack builder|redis|mongo(db)? ?(shell|compass)?|mongosh|powershell 7|pwsh|msys2|mingw|ucrt64|clang64|clangarm64|cygwin|cmake|jshell|java\b|jconsole|javaw|ruby|irb\b|perl\b|go\b|rustup|cargo\b|r \d|rgui|rterm|php\b|xampp|phpstudy)/i;
 const HW_NAME = /(nvidia|geforce|realtek|intel.*(graphics|command center|optane|rapid storage|arc control|driver|unison|connectivity)|intel®|amd (software|radeon|ryzen)|radeon|dolby|\bdts\b|waves maxxaudio|synaptics|elan smart|thunderbolt|驱动|driver|音频控制台|audio console|hd audio|smart sound|killer (control|intelligence)|armoury|奥创|myasus|glidex|lenovo (vantage|now|pc manager)|联想(电脑管家|应用商店)|legion|dell (update|command|supportassist|power manager|digital delivery|optimizer)|alienware|hp (support|smart|command|pc hardware|audio)|omen gaming hub|huawei pc manager|华为电脑管家|荣耀电脑管家|小米电脑管家|msi center|dragon center|gigabyte|aorus|asrock|g hub|lghub|razer synapse|corsair icue|steelseries gg|雷蛇|罗技|ghub|显卡|声卡|网卡|触控板|touchpad|fingerprint|指纹)/i;
 
+// AI 相关的软件：聊天助手、AI 编程工具、本地模型、AI 绘图（启动台里单独一个「AI」文件夹）。开始菜单里用户自己建的「人工智能 / AI」文件夹也算
+const AI_APP = /(claude|chatgpt|openai|\bcodex\b|workbuddy|codebuddy|cursor|windsurf|\btrae\b|\bkiro\b|antigravity|豆包(?!输入法)|doubao(?!ime)|\bkimi\b|月之暗面|元宝|通义|\bqwen|千问|文心|deepseek|智谱|chatglm|清言|秘塔|天工 ?ai|星火|copilot|gemini|perplexity|ollama|lm ?studio|cherry ?studio|chatbox|gpt4all|anythingllm|comfyui|stable ?diffusion|即梦|可灵|海螺 ?ai|minimax|\bcoze\b|扣子|\bdify\b|lobechat|nextchat|ai ?助手)/i;
+const AI_FOLDER = /(人工智能|\bai\b|aigc|大模型)/i;
 // 自己装的开发工具（编辑器、IDE、终端、远程连接、数据库客户端）
 const DEV_APP = /(visual studio|vs ?code|\bcode\b|cursor|windsurf|antigravity|trae|kiro|zed\b|sublime|notepad\+\+|atom\b|arduino|platformio|android studio|intellij|pycharm|webstorm|phpstorm|goland|clion|rider|datagrip|rustrover|jetbrains|eclipse|netbeans|xcode|unity hub|godot|unreal|postman|insomnia|apifox|docker|podman|winscp|putty|xshell|xftp|mobaxterm|termius|tabby|filezilla|navicat|dbeaver|heidisql|github desktop|sourcetree|gitkraken|fork\b|tortoise(git|svn)|windows terminal|windows software development kit|\bsdk\b|hbuilder|微信开发者工具|开发者工具)/i;
 // 硬件、外设、显示器的控制程序
@@ -175,6 +191,7 @@ function groupOf(entry, item) {
   if (entry.kind === 'app' && (HELPER.test(name) || /\\(uninst|unins\d*|uninstall)[^\\]*\.exe$/i.test(target))) return 'other';
   if (HW_NAME.test(name) || HW_NAME.test(top) || HW_EXTRA.test(name) || (item.aumid && HW_NAME.test(String(item.aumid)))) return 'hw';
   if (entry.kind === 'app') {
+    if (AI_APP.test(name) || (top && AI_FOLDER.test(top) && !/输入法|ime\b/i.test(name))) return 'ai';
     if (DEV_NAME.test(name) || DEV_APP.test(name) || entry.category === 'dev' || (top && DEV_FOLDER.test(top))) return 'dev';
     return '';
   }
@@ -212,7 +229,16 @@ function buildCatalog(raw) {
   const byTarget = new Map();
   // 开始菜单 / 商店已经收了的程序所在的目录：别的来源指向同一个安装目录的（名字带版本号、主程序不同）算同一个软件
   const knownDirs = new Set();
-  const dirOf = (t) => lower(path.win32.dirname(String(t || '')));
+  const dirOf = (t) => lower(path.win32.dirname(realPath(t)));
+  // 启动器在软件根目录下的一个子目录里（游戏的 WeGameLauncher、bin、x64…）：同一个根目录下别的程序（游戏本体、客户端）也算这个软件
+  const LAUNCH_SUB = /^(\w*launcher|bin(32|64)?|x(64|86)|app|current|client|program)$/i;
+  const addKnown = (t) => {
+    const d = dirOf(t);
+    if (!d) return;
+    knownDirs.add(d);
+    const up = path.win32.dirname(d);
+    if (LAUNCH_SUB.test(path.win32.basename(d)) && !shallow(up)) knownDirs.add(up);
+  };
   const shallow = (d) => d.split('\\').filter(Boolean).length < 3; // C:\Program Files 这种太浅的目录不算
   const coveredDir = (d) => {
     if (!d || shallow(d)) return false;
@@ -227,6 +253,11 @@ function buildCatalog(raw) {
       // 指向安装包缓存、安装程序的（卸载信息里登记的是安装器，不是软件本身）
       if (/\\(package cache|installer|downloaded installations)\\|(setup|install|installer|bootstrapper)[^\\]*\.exe$/i.test(String(item.target || ''))) continue;
       if (/\.exe$/i.test(String(item.target || '')) && coveredDir(dirOf(item.target))) continue;
+      // 用过的软件里，别的软件带的组件 / 宿主（微信小程序跑在 XPlugin\…\runtime\WeChatAppEx.exe 里，窗口标题是小程序名）：不是一个应用
+      if (item.source === 'seen') {
+        const rt = realPath(item.target);
+        if (/\\appdata\\/i.test(rt) && /\\(x?plugins?|extensions?|extracted|runtime|webview|cef)\\/i.test(rt)) continue;
+      }
     }
     const c = classify(item);
     const name = String(item.name || '').trim();
@@ -243,7 +274,9 @@ function buildCatalog(raw) {
     if (item.source === 'steam' && entry.kind === 'app' && entry.category === 'other') entry.category = 'game';
     if (item.icon) entry.iconPath = item.icon; // .url / Steam 自带的图标文件
     if (item.iconFrom) entry.iconFrom = item.iconFrom; // 从这个程序取图标（steam://… 本身取不到）
-    if (!extra && entry.kind !== 'hidden' && /\.exe$/i.test(entry.target)) knownDirs.add(dirOf(entry.target));
+    if (!extra && entry.kind !== 'hidden' && /\.exe$/i.test(entry.target)) addKnown(entry.target);
+    entry.args = item.args || '';
+    if (item.product) entry.product = item.product;
     entry.group = groupOf(entry, item);
     entry.name = localName(entry);
     // 同名只留一个（用户目录和公共目录各有一份、商店和快捷方式重复）；优先留不是 hidden 的
@@ -254,12 +287,13 @@ function buildCatalog(raw) {
       continue;
     }
     // 指向同一个 exe、参数也一样的快捷方式只留一个
-    const tk = entry.target ? `${lower(entry.target)}|${lower(item.args)}` : '';
+    const tk = entry.target ? `${lower(realPath(entry.target))}|${lower(item.args)}` : '';
     if (tk && byTarget.has(tk) && entry.kind !== 'hidden') continue;
     if (tk) byTarget.set(tk, entry);
     byName.set(nk, entry);
     out.push(entry);
   }
+  foldSubEntries(out);
   const collator = new Intl.Collator('zh-CN', { sensitivity: 'base', numeric: true });
   const rank = { app: 0, system: 1, utility: 2, hidden: 3 };
   out.sort((a, b) => (rank[a.kind] - rank[b.kind]) || collator.compare(a.name, b.name));
@@ -268,6 +302,42 @@ function buildCatalog(raw) {
   for (const e of out) if (e.group && e.kind !== 'hidden') cnt[e.group] = (cnt[e.group] || 0) + 1;
   for (const e of out) if (e.group && !(cnt[e.group] >= 2)) e.group = '';
   return out;
+}
+
+// 一个软件的附带入口收起来，只留主程序（启动台里一个软件一个图标）：
+//   1. 同一个程序、只是参数不同的快捷方式（QQ 音乐的「听歌识曲」= QQMusic.exe -songrecognition）。
+//      浏览器装的网页应用（--app-id、--app=）、Steam 的 -applaunch 是独立的应用，不收
+//   2. 同一个安装目录里、产品名一样的另一个程序，而且有一条入口的名字就是产品名（腾讯电脑管家目录里的「软件市场」，产品名也是腾讯电脑管家）。
+//      Office 这种（Word、Excel 的产品名都是 Microsoft Office，但没有一条叫 Microsoft Office）不收
+function foldSubEntries(list) {
+  const APP_ARGS = /(--app-id|--app=|-applaunch|--profile-directory|steam:\/\/|--launch-app|shell:appsfolder)/i;
+  const live = list.filter((e) => e.kind === 'app' && /\.exe$/i.test(e.target || ''));
+  const norm = (s) => lower(String(s || '')).replace(/[\s·・_\-（）()]/g, '');
+  const byExe = new Map();
+  for (const e of live) {
+    const k = lower(realPath(e.target));
+    if (!byExe.has(k)) byExe.set(k, []);
+    byExe.get(k).push(e);
+  }
+  for (const group of byExe.values()) {
+    if (group.length < 2) continue;
+    const main = group.find((e) => !e.args) || group.find((e) => e.product && norm(e.name).includes(norm(e.product))) || group[0];
+    for (const e of group) if (e !== main && e.args && !APP_ARGS.test(e.args)) e.kind = 'hidden';
+  }
+  const byDir = new Map();
+  for (const e of live) {
+    if (e.kind !== 'app' || !e.product) continue;
+    const d = lower(path.win32.dirname(realPath(e.target)));
+    if (!byDir.has(d)) byDir.set(d, []);
+    byDir.get(d).push(e);
+  }
+  for (const group of byDir.values()) {
+    if (group.length < 2) continue;
+    const isMain = (e) => norm(e.product).length >= 2 && (norm(e.name).includes(norm(e.product)) || norm(e.product).includes(norm(e.name)));
+    const main = group.find(isMain);
+    if (!main) continue;
+    for (const e of group) if (e !== main && !isMain(e) && norm(e.product) === norm(main.product)) e.kind = 'hidden';
+  }
 }
 
 module.exports = { buildCatalog, classify, CATEGORIES };

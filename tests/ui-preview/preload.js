@@ -60,6 +60,14 @@ for (const n of ['widgetsSetMode', 'widgetsRects', 'widgetsTouch', 'widgetsOpen'
 for (const [m, ch] of [['onWinNotifications', 'win-notif-list'], ['onWinNotifBanner', 'win-notif-banner']]) if (!api[m]) api[m] = (cb) => { (listeners[ch] = listeners[ch] || []).push(cb); };
 if (!api.getWinNotifications) api.getWinNotifications = async () => [];
 if (!api.activateWinNotification) api.activateWinNotification = async (id) => { calls.push('activateWinNotification:' + id); return { ok: true }; };
+// 开始菜单（renderer/startmenu）
+for (const [m, ch] of [['onStartMenuOpen', 'startmenu-open'], ['onStartMenuClose', 'startmenu-close'], ['onInstalledAppsUpdate', 'installed-apps-update']]) if (!api[m]) api[m] = (cb) => { (listeners[ch] = listeners[ch] || []).push(cb); };
+for (const n of ['hideStartMenu', 'toggleStartMenu', 'setStartAnchor', 'runAsAdmin', 'uninstallApp', 'pinApp']) if (!api[n]) api[n] = async () => { calls.push(n); return { ok: true }; };
+if (!api.startRecent) api.startRecent = async () => [];
+if (!api.startUser) api.startUser = async () => ({ name: 'User', avatar: '' });
+if (!api.startFileIcon) api.startFileIcon = async () => '';
+if (!api.listInstalledApps) api.listInstalledApps = async () => [];
+if (!api.listLocalFiles) api.listLocalFiles = async () => [];
 contextBridge.exposeInMainWorld('macShell', api);
 contextBridge.exposeInMainWorld('__preview', {
   emit: (ch, data) => (listeners[ch] || []).forEach((cb) => { try { cb(clone(data)); } catch (e) { console.error(e); } }),

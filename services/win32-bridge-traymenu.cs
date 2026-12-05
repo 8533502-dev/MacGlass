@@ -135,6 +135,7 @@ namespace MacGlassBridge
             {
                 public int ReadMs, ReadAt, ShownAt;
                 public TIcon Icon; public string Button; public DateTime Start; public HashSet<IntPtr> PreVisible;
+                public HashSet<uint> AppPids = new HashSet<uint>(); // 图标进程和它的子进程（菜单可能由子进程画）
                 public int Phase; // 0 等待, 5 正在读, 1 我们的菜单开着, 2 显示应用原来的菜单, 4 正在执行选择
                 public IntPtr Popup; public string PopupClass = ""; public string Method = "none"; public int ItemCount;
                 public List<IntPtr> Hidden = new List<IntPtr>();
@@ -165,6 +166,7 @@ namespace MacGlassBridge
             static Session session;
             static int savedMenuAnim = -1;
             static IntPtr winHookMenu = IntPtr.Zero, winHookShow = IntPtr.Zero, winHookLoc = IntPtr.Zero, mouseHook = IntPtr.Zero;
+            static readonly List<IntPtr> familyHooks = new List<IntPtr>();
             static WinEventFn winEventFn;
             static HookFn mouseFn;
             static readonly System.Collections.Concurrent.ConcurrentQueue<ReadResult> readQueue = new System.Collections.Concurrent.ConcurrentQueue<ReadResult>();
@@ -201,7 +203,7 @@ namespace MacGlassBridge
             {
                 if (s.Button != "right" || s.Select.Length > 0 || s.PrevFg == IntPtr.Zero) return;
                 IntPtr prev = s.PrevFg;
-                if (!IsWindow(prev) || !IsWindowVisible(prev) || PidOf(prev) == s.Icon.Pid) return;
+                if (!IsWindow(prev) || !IsWindowVisible(prev) || s.AppPids.Contains(PidOf(prev))) return;
                 var ic = s.Icon;
                 System.Threading.Timer t = null;
                 t = new System.Threading.Timer((o) =>
@@ -257,7 +259,9 @@ namespace MacGlassBridge
                 var s = new Session { Icon = ic, Button = button, Start = DateTime.UtcNow, AnchorX = anchorX, AnchorY = anchorY, PrevFg = GetForegroundWindow() };
                 s.ForceNative = (DateTime.UtcNow - forceNativeAt).TotalMilliseconds < 3000;
                 forceNativeAt = DateTime.MinValue;
-                s.PreVisible = new HashSet<IntPtr>(VisibleTopWindows(ic.Pid));
+                s.AppPids = AppFamilyPids(ic.Pid);
+                s.PreVisible = new HashSet<IntPtr>();
+                foreach (var fp in s.AppPids) foreach (var h in VisibleTopWindows(fp)) s.PreVisible.Add(h);
                 session = s;
                 try
                 {
@@ -281,6 +285,16 @@ namespace MacGlassBridge
                     winHookMenu = SetWinEventHook(EVENT_SYSTEM_MENUPOPUPSTART, EVENT_SYSTEM_MENUPOPUPSTART, IntPtr.Zero, winEventFn, ic.Pid, 0, 0);
                     winHookShow = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, IntPtr.Zero, winEventFn, ic.Pid, 0, 0);
                     winHookLoc = SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, IntPtr.Zero, winEventFn, ic.Pid, 0, 0);
+                    // 子进程也听（WinEvent 只能按单个进程过滤；全局听「位置变化」太频繁）。最多 12 个
+                    int extra = 0;
+                    foreach (var fp in s.AppPids)
+                    {
+                        if (fp == ic.Pid || extra >= 12) continue;
+                        extra++;
+                        familyHooks.Add(SetWinEventHook(EVENT_SYSTEM_MENUPOPUPSTART, EVENT_SYSTEM_MENUPOPUPSTART, IntPtr.Zero, winEventFn, fp, 0, 0));
+                        familyHooks.Add(SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, IntPtr.Zero, winEventFn, fp, 0, 0));
+                        familyHooks.Add(SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, IntPtr.Zero, winEventFn, fp, 0, 0));
+                    }
                 }
                 SetTimer(hwnd, new IntPtr(TIMER_SESSION), 30, IntPtr.Zero);
             }
@@ -290,6 +304,8 @@ namespace MacGlassBridge
                 if (winHookMenu != IntPtr.Zero) { UnhookWinEvent(winHookMenu); winHookMenu = IntPtr.Zero; }
                 if (winHookShow != IntPtr.Zero) { UnhookWinEvent(winHookShow); winHookShow = IntPtr.Zero; }
                 if (winHookLoc != IntPtr.Zero) { UnhookWinEvent(winHookLoc); winHookLoc = IntPtr.Zero; }
+                foreach (var h in familyHooks) if (h != IntPtr.Zero) UnhookWinEvent(h);
+                familyHooks.Clear();
                 RemoveMouseHook();
             }
 
@@ -474,7 +490,7 @@ namespace MacGlassBridge
                 {
                     IntPtr fg = GetForegroundWindow();
                     IntPtr popup = s.Popup;
-                    if ((fg == IntPtr.Zero || PidOf(fg) != s.Icon.Pid) && popup != IntPtr.Zero && IsWindow(popup) && IsWindowVisible(popup))
+                    if ((fg == IntPtr.Zero || !s.AppPids.Contains(PidOf(fg))) && popup != IntPtr.Zero && IsWindow(popup) && IsWindowVisible(popup))
                     {
                         GrantForeground(s.Icon, popup);
                         System.Threading.Thread.Sleep(30);
@@ -490,9 +506,9 @@ namespace MacGlassBridge
                 try
                 {
                     IntPtr fg = GetForegroundWindow();
-                    if (fg != IntPtr.Zero && PidOf(fg) != s.Icon.Pid) return; // 应用已经不在前台了
+                    if (fg != IntPtr.Zero && !s.AppPids.Contains(PidOf(fg))) return; // 应用已经不在前台了
                     IntPtr target = s.PrevFg;
-                    if (target == IntPtr.Zero || !IsWindow(target) || !IsWindowVisible(target) || PidOf(target) == s.Icon.Pid)
+                    if (target == IntPtr.Zero || !IsWindow(target) || !IsWindowVisible(target) || s.AppPids.Contains(PidOf(target)))
                         target = FindWindowW("Progman", null);
                     if (target != IntPtr.Zero) GrantForeground(s.Icon, target);
                     IntPtr after = GetForegroundWindow();
@@ -661,13 +677,53 @@ namespace MacGlassBridge
                 catch { }
                 return set;
             }
+            // 一个应用的「全家」：同一个程序的进程 + 它开出来的子进程、孙进程。
+            // 新版 Steam 的托盘图标属于 steam.exe，右键菜单却是子进程 steamwebhelper.exe 画的：以前只认图标那个进程，
+            // 等不到菜单就弹出 MacGlass 的兜底菜单，Steam 自己的菜单随后也出来，屏幕上两个菜单
+            [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+            struct FamPE32 { public uint dwSize, cntUsage, th32ProcessID; public IntPtr th32DefaultHeapID; public uint th32ModuleID, cntThreads, th32ParentProcessID; public int pcPriClassBase; public uint dwFlags; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string szExeFile; }
+            [DllImport("kernel32.dll", EntryPoint = "CreateToolhelp32Snapshot")] static extern IntPtr FamSnap(uint flags, uint pid);
+            [DllImport("kernel32.dll", EntryPoint = "Process32FirstW", CharSet = CharSet.Unicode)] static extern bool FamFirst(IntPtr snap, ref FamPE32 pe);
+            [DllImport("kernel32.dll", EntryPoint = "Process32NextW", CharSet = CharSet.Unicode)] static extern bool FamNext(IntPtr snap, ref FamPE32 pe);
+            [DllImport("kernel32.dll", EntryPoint = "CloseHandle")] static extern bool FamClose(IntPtr h);
+            static HashSet<uint> AppFamilyPids(uint pid)
+            {
+                var set = SameAppPids(pid);
+                if (pid == 0) return set;
+                try
+                {
+                    // 资源管理器的子进程是用户开的所有程序，不算
+                    if ((GetProcInfo(pid).Name ?? "").Equals("explorer", StringComparison.OrdinalIgnoreCase)) return set;
+                    var parentOf = new Dictionary<uint, uint>();
+                    IntPtr snap = FamSnap(0x2 /* TH32CS_SNAPPROCESS */, 0);
+                    if (snap == IntPtr.Zero || snap == new IntPtr(-1)) return set;
+                    try
+                    {
+                        var pe = new FamPE32 { dwSize = (uint)Marshal.SizeOf(typeof(FamPE32)) };
+                        if (FamFirst(snap, ref pe))
+                            do { parentOf[pe.th32ProcessID] = pe.th32ParentProcessID; } while (FamNext(snap, ref pe));
+                    }
+                    finally { FamClose(snap); }
+                    // 一层层往下找（最多 4 层，防止 pid 复用形成环）
+                    for (int depth = 0; depth < 4; depth++)
+                    {
+                        bool added = false;
+                        foreach (var kv in parentOf)
+                            if (!set.Contains(kv.Key) && kv.Key != kv.Value && set.Contains(kv.Value)) { set.Add(kv.Key); added = true; }
+                        if (!added) break;
+                    }
+                }
+                catch { }
+                return set;
+            }
+
             delegate bool NwEnumProc(IntPtr h, IntPtr l);
             [DllImport("user32.dll", EntryPoint = "EnumWindows")] static extern bool NwEnum(NwEnumProc cb, IntPtr l);
 
             static void StartNativeWatch(TIcon ic, int anchorX, int anchorY)
             {
                 nwIcon = ic; nwX = anchorX; nwY = anchorY; nwStart = DateTime.UtcNow; nwWnd = IntPtr.Zero; nwMoves = 0;
-                nwPids = SameAppPids(ic.Pid);
+                nwPids = AppFamilyPids(ic.Pid);
                 // 右键前就开着的窗口（应用的悬浮窗、通知小窗…）不是这次的菜单，别去挪它
                 var pre = new HashSet<IntPtr>();
                 NwEnum((h, l) => { if (IsWindowVisible(h) && nwPids.Contains(PidOf(h))) pre.Add(h); return true; }, IntPtr.Zero);
@@ -942,7 +998,14 @@ namespace MacGlassBridge
             static bool LooksLikeMenu(Session s, IntPtr w, string cls, bool checkNear)
             {
                 int st = GetWindowLongW(w, GWL_STYLE);
-                if ((st & WS_CAPTION) == WS_CAPTION) return false;
+                // 带标题栏样式的一般是普通窗口；但「置顶 + 工具窗口 + WS_POPUP」的是自绘菜单（Steam 新版的 SDL 菜单带着 WS_CAPTION，
+                // 画的时候自己去掉边框）。以前按普通窗口放过去，等它挪位置才认出来，原菜单先闪一下
+                if ((st & WS_CAPTION) == WS_CAPTION)
+                {
+                    int ex0 = GetWindowLongW(w, -20 /* GWL_EXSTYLE */);
+                    bool selfDrawnMenu = (st & unchecked((int)WS_POPUP)) != 0 && (ex0 & 0x80 /* TOOLWINDOW */) != 0 && (ex0 & 0x8 /* TOPMOST */) != 0;
+                    if (!selfDrawnMenu) return false;
+                }
                 // WinUI 3 的托盘弹窗（罗技 G HUB）是不带 WS_POPUP 的无边框窗口
                 if ((st & unchecked((int)WS_POPUP)) == 0 && !IsWinUI(cls)) return false;
                 RECTI r;
@@ -1120,7 +1183,7 @@ namespace MacGlassBridge
                     // 带 WS_CHILD 的「顶层」窗口是过渡状态：应用先单独显示菜单的内容层，马上再装进菜单外框（抖音的 FLUTTERVIEW → LynxContextMenu）。
                     // 以前把它当成菜单挪到屏幕外，装进外框后内容停在外面，菜单就成了一圈白边。不碰它，等外框出现
                     if ((GetWindowLongW(w, GWL_STYLE) & 0x40000000 /* WS_CHILD */) != 0) return;
-                    if (PidOf(w) != s.Icon.Pid || s.PreVisible.Contains(w) || s.Hidden.Contains(w)) return;
+                    if (!s.AppPids.Contains(PidOf(w)) || s.PreVisible.Contains(w) || s.Hidden.Contains(w)) return;
                     string cls = ClassOf(w);
                     if (cls.StartsWith("tooltips") || cls == "IME" || cls == "MSCTFIME UI") return;
                     if (s.Phase == 2) return; // 已经在显示应用自己的菜单了
@@ -1919,7 +1982,9 @@ namespace MacGlassBridge
                         int msg = wParam.ToInt32();
                         int x = Marshal.ReadInt32(lParam, 0), y = Marshal.ReadInt32(lParam, 4);
                         int flags = Marshal.ReadInt32(lParam, 12);
-                        if ((flags & 0x1) == 0) // 不管注入的输入
+                        // 以前注入的输入一律不管：远程控制（ToDesk、向日葵）发来的点击全是「注入的」，远程操作时托盘菜单点不了。
+                        // 我们自己只注入零位移的移动（GrantForeground），按键照常处理
+                        if ((flags & 0x1) == 0 || wParam.ToInt32() != 0x0200)
                         {
                             bool inMenu = InMenuRects(s, x, y);
                             if (msg == 0x0200)
@@ -2166,7 +2231,7 @@ namespace MacGlassBridge
                             if (!IsWindow(sw0)) continue;
                             // 已经被装进别的窗口里了：用它所在的顶层窗口
                             IntPtr sw = GetAncestor(sw0, 2 /* GA_ROOT */);
-                            if (sw == IntPtr.Zero || (GetWindowLongW(sw, GWL_STYLE) & 0x40000000) != 0 || PidOf(sw) != s.Icon.Pid) continue;
+                            if (sw == IntPtr.Zero || (GetWindowLongW(sw, GWL_STYLE) & 0x40000000) != 0 || !s.AppPids.Contains(PidOf(sw))) continue;
                             if (IsWindowVisible(sw)) { if (!Unify(s, sw, ClassOf(sw), "native-skipped")) UseNativeAsIs(s, sw, ClassOf(sw), "native-skipped"); return; }
                         }
                         s.FallbackSent = true;

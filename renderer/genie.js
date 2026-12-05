@@ -94,8 +94,8 @@ function initGl() {
   return true;
 }
 
-function uploadTexture(img) {
-  gl.bindTexture(gl.TEXTURE_2D, tex);
+function uploadTexture(img, into) {
+  gl.bindTexture(gl.TEXTURE_2D, into || tex);
   gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
   gl.generateMipmap(gl.TEXTURE_2D); // 缩成 Dock 小图时不闪烁、不出锯齿
@@ -105,7 +105,9 @@ function uploadTexture(img) {
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
   const ext = gl.getExtension('EXT_texture_filter_anisotropic');
   if (ext) gl.texParameterf(gl.TEXTURE_2D, ext.TEXTURE_MAX_ANISOTROPY_EXT, 8);
-  texSize = [img.naturalWidth || img.width, img.naturalHeight || img.height];
+  const size = [img.naturalWidth || img.width, img.naturalHeight || img.height];
+  if (!into) texSize = size;
+  return size;
 }
 
 function resizeCanvas() {
@@ -200,11 +202,13 @@ function scaleGeometry(win, thumb, t) {
   }
 }
 
-function drawFrame(anim, t) {
+function drawFrame(anim, t, noClear) {
   resizeCanvas();
   gl.viewport(0, 0, canvas.width, canvas.height);
-  gl.clearColor(0, 0, 0, 0);
-  gl.clear(gl.COLOR_BUFFER_BIT);
+  if (!noClear) {
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+  }
   if (anim.effect === 'scale') scaleGeometry(anim.win, anim.thumb, t);
   else genieGeometry(anim.win, anim.thumb, t);
 
@@ -220,11 +224,13 @@ function drawFrame(anim, t) {
   gl.vertexAttribPointer(loc.aUv, 2, gl.FLOAT, false, 0, 0);
   gl.uniform2f(loc.uView, window.innerWidth, window.innerHeight);
   gl.activeTexture(gl.TEXTURE0);
-  gl.bindTexture(gl.TEXTURE_2D, tex);
+  const tx = anim.tex || tex;
+  const ts = anim.texSize || texSize;
+  gl.bindTexture(gl.TEXTURE_2D, tx);
   gl.uniform1i(loc.uTex, 0);
-  gl.uniform2f(loc.uTexSize, texSize[0], texSize[1]);
+  gl.uniform2f(loc.uTexSize, ts[0], ts[1]);
   // 圆角按截图像素算：窗口 DIP 圆角 × (截图宽 / 窗口 DIP 宽)
-  gl.uniform1f(loc.uRadius, (anim.radius || 0) * (texSize[0] / anim.win.w));
+  gl.uniform1f(loc.uRadius, (anim.radius || 0) * (ts[0] / anim.win.w));
   gl.uniform1f(loc.uAlpha, 1);
   gl.drawArrays(gl.TRIANGLE_STRIP, 0, (ROWS + 1) * 2);
 }
@@ -357,7 +363,78 @@ if (window.macShell.onGenieStart) {
     if (syncStart.size > 20) syncStart.delete(syncStart.keys().next().value);
   });
 }
+// 显示桌面：好几个窗口一起缩进各自应用的程序坞图标 / 一起飞回来（同一个起点、同一段时长，和 macOS 一样一齐动）
+// payload: { id, direction, effect, radius, duration?, sync, items: [{ imgPath, card, rect, target }] }
+let multiTex = [];
+function freeMultiTex() {
+  for (const t of multiTex) { try { gl.deleteTexture(t); } catch { } }
+  multiTex = [];
+}
+async function playMulti(payload) {
+  if (raf) cancelAnimationFrame(raf);
+  raf = 0;
+  const id = payload && payload.id;
+  currentId = id;
+  currentAnim = null;
+  const done = () => window.macShell.genieDone(id);
+  try {
+    if (!initGl() || !payload || !Array.isArray(payload.items) || !payload.items.length) throw new Error('bad payload');
+    const effect = payload.effect === 'scale' ? 'scale' : 'genie';
+    const out = payload.direction === 'out';
+    const imgs = await Promise.all(payload.items.map(async (it) => {
+      if (!it || !it.rect || !it.target) return null;
+      try {
+        if (it.card) return await makeCard(it);
+        const img = await loadImage(window.macShell.fileUrl(it.imgPath, Date.now()));
+        if (img.decode) await img.decode().catch(() => { });
+        return img;
+      } catch { try { return await makeCard({ ...it, imgPath: '' }); } catch { return null; } }
+    }));
+    if (currentId !== id) return;
+    freeMultiTex();
+    const anims = [];
+    payload.items.forEach((it, i) => {
+      const img = imgs[i];
+      if (!img) return;
+      const t = gl.createTexture();
+      multiTex.push(t);
+      const size = uploadTexture(img, t);
+      const r = it.rect;
+      const win = { x: r.left, y: r.top, w: Math.max(40, r.right - r.left), h: Math.max(40, r.bottom - r.top) };
+      anims.push({ win, thumb: thumbBox(win, it.target), effect, radius: payload.radius || 0, tex: t, texSize: size });
+    });
+    if (!anims.length) throw new Error('nothing');
+    const drawAll = (t) => anims.forEach((a, i) => drawFrame(a, t, i > 0));
+    const duration = payload.duration || (effect === 'scale' ? (out ? 300 : 320) : (out ? 470 : 540));
+    drawAll(out ? 1 : 0);
+    requestAnimationFrame(() => requestAnimationFrame(() => { if (currentId === id) window.macShell.genieReady(id); }));
+    let startTs = 0;
+    const step = (now) => {
+      if (currentId !== id) return;
+      let raw;
+      if (payload.sync) {
+        const t0 = syncStart.get(id);
+        if (!t0) { raf = requestAnimationFrame(step); return; }
+        raw = clamp01((Date.now() - t0) / duration);
+      } else {
+        if (!startTs) startTs = now;
+        raw = clamp01((now - startTs) / duration);
+      }
+      drawAll(out ? 1 - raw : raw);
+      if (raw < 1) raf = requestAnimationFrame(step);
+      else { raf = 0; done(); }
+    };
+    raf = requestAnimationFrame(step);
+  } catch {
+    clear();
+    window.macShell.genieReady(id);
+    done();
+  }
+}
+if (window.macShell.onPlayGenieMulti) window.macShell.onPlayGenieMulti((payload) => playMulti(payload));
+
 window.macShell.onGenieClear(() => {
+  freeMultiTex();
   if (window.__genieLast && !window.__genieLast.clearAt) window.__genieLast.clearAt = Date.now();
   if (raf) cancelAnimationFrame(raf);
   raf = 0;

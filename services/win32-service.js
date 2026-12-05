@@ -217,7 +217,13 @@ async function stopWatchdog() {
   watchdogProc = null;
   if (!p) return;
   await runBridge(['watchdog-stop'], 3000).catch(() => null);
-  setTimeout(() => { try { p.kill(); } catch { } }, 1500);
+  // 等它自己收尾退出（关掉守卫、按原样恢复任务栏），1.5 秒还没退才强杀
+  await new Promise((res) => {
+    if (p.exitCode !== null) return res();
+    const t = setTimeout(res, 1500);
+    p.once('exit', () => { clearTimeout(t); res(); });
+  });
+  try { if (p.exitCode === null) p.kill(); } catch { }
 }
 
 // origAutoHide：任务栏原来是不是「自动隐藏」（1/0，-1 不知道），守护进程退出时按它恢复
@@ -631,6 +637,15 @@ async function killPid(pid) {
   return viaServer(quickServer, ['kill-pid', String(pid)]);
 }
 
+// 动态壁纸截图：bridge 自己截、自己压 JPEG（不占 Electron 主进程）
+async function wallSnap(rect, maxW, outPath) {
+  return runBridge(['wall-snap', String(rect.l), String(rect.t), String(rect.r - rect.l), String(rect.b - rect.t), String(maxW || 1600), String(outPath)], 8000);
+}
+
+async function desktopWinLayout(rect) {
+  return runBridge(['desktop-win-layout', String(rect || '-')]);
+}
+
 async function arrangeDesktop(mode = 'mac') {
   const valid = ['mac', 'mac-grouped', 'win'].includes(mode) ? mode : 'mac';
   return runBridge(['arrange-desktop', valid]);
@@ -890,6 +905,7 @@ function startMacKeys(onEvent) {
         try {
           const msg = JSON.parse(line);
           if (msg.event === 'key' && onEvent) onEvent(msg.action);
+          else if (msg.event === 'selfheal' && onEvent) onEvent(`selfheal:${msg.what}`);
         } catch { }
       }
     });
@@ -903,6 +919,10 @@ function startMacKeys(onEvent) {
       }
     });
   } catch { macKeysProc = null; }
+}
+// 给常驻键盘钩子回话（比如 sw-ack：切换器收到了，不用交给 Windows）
+function macKeysSend(line) {
+  try { if (macKeysProc && macKeysProc.stdin && macKeysProc.stdin.writable) macKeysProc.stdin.write(`${line}\n`); } catch { }
 }
 function stopMacKeys() {
   macKeysWanted = false;
@@ -934,7 +954,8 @@ async function launchTarget(target) {
   if (!target) return { ok: false };
   try {
     if (target === 'explorer') {
-      spawn('explorer.exe', [], { detached: true, stdio: 'ignore' }).unref();
+      // 程序坞「计算机」：打开「此电脑」（以前不带参数，打开的是「主文件夹 / 快速访问」）
+      spawn('explorer.exe', ['shell:MyComputerFolder'], { detached: true, stdio: 'ignore' }).unref();
       return { ok: true };
     }
     // 商店应用：shell:AppsFolder\<AUMID>
@@ -949,6 +970,12 @@ async function launchTarget(target) {
     if (target.startsWith('http://') || target.startsWith('https://') || target.startsWith('ms-')) {
       await shell.openExternal(target);
       return { ok: true };
+    }
+    // 文件路径：先看还在不在（软件卸载了 / 挪走了 / 移动硬盘没插）。不在就告诉调用方，别假装打开了
+    if (/^([a-z]:[\\/]|\\\\)/i.test(target)) {
+      let exists = false;
+      try { exists = require('fs').existsSync(target); } catch { exists = true; }
+      if (!exists) return { ok: false, missing: true };
     }
     const err = await shell.openPath(target);
     if (err) {
@@ -1075,6 +1102,7 @@ module.exports = {
   runBridge,
   startMacKeys,
   stopMacKeys,
+  macKeysSend,
   stopBridgeServers,
   warmBridgeServers,
   setHighPriority,
@@ -1115,6 +1143,8 @@ module.exports = {
   arrangeDesktop,
   getSystemInfo,
   focusWindow,
+  desktopWinLayout,
+  wallSnap,
   minimizeWindow,
   setKeyStateHandler,
   toggleMaximizeWindow,
@@ -1354,3 +1384,49 @@ function trayMenuExpand(path) {
 module.exports.trayMenuRects = trayMenuRects;
 module.exports.trayMenuSelect = trayMenuSelect;
 module.exports.trayMenuExpand = trayMenuExpand;
+
+// 任务栏「滑下去 / 滑上来」用的截图（见 win32-bridge-tbslide.cs）：shot = 任务栏现在的样子，bg = 任务栏位置上露出来的桌面
+async function taskbarSnap(mode = 'shot') {
+  const dir = path.join(os.tmpdir(), 'mac-glass-tbslide');
+  const r = await runBridge(['taskbar-snap', dir, mode === 'bg' ? 'bg' : 'shot'], 3000);
+  return Array.isArray(r) ? r.filter((x) => x && x.ok && x.path) : [];
+}
+module.exports.taskbarSnap = taskbarSnap;
+
+// 退出时任务栏滑上来：这段时间里任务栏一冒出来就把盖板提回最上面（见 win32-bridge-tbslide.cs 的 topmost-guard）
+function startTopmostGuard(hwnds, ms = 3000) {
+  const list = (hwnds || []).filter(Boolean).map(String);
+  if (!list.length || !fs.existsSync(BRIDGE_PATH)) return null;
+  try {
+    const p = spawn(BRIDGE_PATH, ['topmost-guard', String(ms), ...list], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
+    boost(p);
+    p.on('error', () => { });
+    p.ready = new Promise((res) => {
+      const t = setTimeout(res, 600);
+      p.stdout.once('data', () => { clearTimeout(t); res(); });
+      p.once('exit', () => { clearTimeout(t); res(); });
+    });
+    return p;
+  } catch { return null; }
+}
+module.exports.startTopmostGuard = startTopmostGuard;
+
+// 程序坞「再开一个」：关掉正在运行的那份的「单实例标记」互斥体再启动一次（见 win32-bridge-multiopen.cs）
+async function multiOpen(exe, pids = []) {
+  return runBridge(['multi-open', String(exe), ...pids.map((p) => String(Number(p) || 0)).filter((p) => p !== '0')], 15000);
+}
+module.exports.multiOpen = multiOpen;
+
+// macOS「隐藏」/「全部显示」（见 win32-bridge-hide.cs）
+async function hideWindows(hwnds) { return runBridge(['hide-windows', ...hwnds.map(String)], 5000); }
+async function unhideWindows(hwnds) { return runBridge(['unhide-windows', ...hwnds.map(String)], 5000); }
+module.exports.hideWindows = hideWindows;
+// 控制中心详情页：声音输出设备、Wi-Fi、蓝牙（只放行这几个命令）
+const CC_SYS_CMDS = new Set(['audio-devices', 'audio-set-default', 'wifi-list', 'wifi-connect', 'wifi-join', 'wifi-disconnect', 'wifi-radio', 'bt-list']);
+async function ccSys(cmd, args) {
+  if (!CC_SYS_CMDS.has(cmd)) return { error: 'not allowed' };
+  const a = Array.isArray(args) ? args.map((x) => String(x)) : [];
+  return runBridge([cmd, ...a], cmd === 'wifi-join' ? 15000 : cmd === 'wifi-list' && a[0] === 'scan' ? 6000 : 4000);
+}
+module.exports.ccSys = ccSys;
+module.exports.unhideWindows = unhideWindows;

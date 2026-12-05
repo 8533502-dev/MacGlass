@@ -640,6 +640,7 @@ function islAlertClick() {
     return;
   }
   if (a.action === 'open-update') window.macShell.openSettings('update');
+  else if (a.action === 'open-conflicts') window.macShell.openSettings('conflicts');
   else if (a.kind === 'download' && a.path) window.macShell.revealInExplorer(a.path);
   else if (a.source === '文件架') {
     ISL.alert = null;
@@ -888,6 +889,27 @@ function islandSetup() {
       setExpanded(true);
     }
   });
+  // 想直接进「工作台」（日程、待办、天气…全部菜单）：右键灵动岛直接打开；放音乐时展开的是音乐页，
+  // 在音乐页往下滚一下也进工作台，在工作台顶部往上滚回音乐页（不用非得点左下角的小按钮）
+  island.addEventListener('contextmenu', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (ISL.mode === 'alert' || ISL.mode === 'hud') return;
+    setExpanded(true, 'home');
+  });
+  let viewWheel = 0, viewWheelAt = 0;
+  island.addEventListener('wheel', (e) => {
+    if (!expanded || Math.abs(e.deltaY) < Math.abs(e.deltaX)) return;
+    const inHubTop = Boolean(e.target.closest && e.target.closest('.hub-top'));
+    if (ISL.view === 'music' || (ISL.view === 'home' && inHubTop && islHasMusic())) {
+      e.preventDefault();
+      if (Date.now() - viewWheelAt > 600) viewWheel = 0;
+      viewWheelAt = Date.now();
+      viewWheel += e.deltaY;
+      if (ISL.view === 'music' && viewWheel > 60) { viewWheel = 0; setExpanded(true, 'home'); }
+      else if (ISL.view === 'home' && viewWheel < -60) { viewWheel = 0; setExpanded(true, 'music'); }
+    }
+  }, { passive: false });
   $isl('island-minimal').addEventListener('click', (e) => {
     e.stopPropagation();
     const a = ISL.acts[1];

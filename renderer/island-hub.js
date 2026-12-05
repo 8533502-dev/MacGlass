@@ -108,6 +108,7 @@
     calsync: '<path d="M7.5 18.5a4.5 4.5 0 0 1-.6-8.96 6 6 0 0 1 11.5 1.46 3.75 3.75 0 0 1-.4 7.5"/><path d="m9.5 15.5 2.5-2.5 2.5 2.5M12 13v7"/>',
     envelope: '<rect x="3" y="5.5" width="18" height="13" rx="2.6"/><path d="m3.8 7 8.2 6.2L20.2 7"/>',
     back: '<path d="M15 5.5 8.5 12l6.5 6.5"/>',
+    chevD: '<path d="m6 9.5 6 6 6-6"/>',
     capslock: '<path d="M12 4 4.5 12H9v4h6v-4h4.5z"/><path d="M9 19.5h6"/>',
     wifiSlash: '<path d="M2.5 9.2a14 14 0 0 1 19 0M5.8 12.6a9.2 9.2 0 0 1 12.4 0M9.1 16a4.4 4.4 0 0 1 5.8 0"/><path d="M4 4l16 16"/>',
     chat: '<path d="M12 4.5c4.7 0 8.5 3.1 8.5 7s-3.8 7-8.5 7c-1 0-2-.1-2.9-.4L5 20l1-3.6c-1.6-1.3-2.5-3-2.5-4.9 0-3.9 3.8-7 8.5-7z"/>',
@@ -1740,7 +1741,7 @@
     p.appendChild(grid);
   }
 
-  // ── 每日简报：今天的天气、日程、到期待办（都是本机已有的数据），交给 MiniMax 写成一两句 ──
+  // ── 每日简报：今天的天气、日程、到期待办（都是本机已有的数据），交给用户选的 AI 写成一两句 ──
   function briefCtx() {
     const now = new Date();
     const wx = H.wx && H.wx.res && H.wx.res.ok ? H.wx.res : null;
@@ -1760,29 +1761,59 @@
     showIslandAlert({ source: '今日简报', title: h < 11 ? '早上好' : h < 14 ? '中午好' : h < 18 ? '下午好' : '晚上好', body: text, icon: 'sparkle', bg: '#5e5ce6', multi: true, ms: 9000, onClick: () => { setExpanded(true, 'home'); select('cal'); } });
   }
 
-  // ── 「AI」页最上面的 MiniMax 卡片：在这里填 Key、测试、开关每日简报 / 休息时解乏，还能马上试一下 ──
-  const MM = { st: null, msg: '', busy: '' };
+  // ── 「AI」页最上面的灵动岛 AI 卡片：选服务商、填 Key（以及接口地址 / 模型）、测试、开关每日简报 / 休息时解乏，还能马上试一下 ──
+  const MM = { st: null, msg: '', busy: '', pick: false, adv: false };
+  const AI_ORB = () => `<span class="ai-logo ai-orb">${icon('sparkle', 13, 2)}</span>`;
   function mmCard() {
     const s = (state && state.settings) || {};
     const st = MM.st || {};
+    const name = st.name || 'MiniMax';
+    const showAdv = MM.adv || st.needBase || st.needModel;
     const card = el('div', 'hub-card ai-card mm-card');
-    card.innerHTML = `<div class="hub-h"><span class="ai-logo" style="background:#5e5ce6">${icon('sparkle', 13, 2)}</span>灵动岛 AI<span class="ai-tag">MiniMax</span><span class="sp"></span>
+    card.innerHTML = `<div class="hub-h">${AI_ORB()}灵动岛 AI<button class="ai-prov${MM.pick ? ' open' : ''}" data-a="pick" title="换服务商">${esc(name)}${icon('chevD', 10, 2.2)}</button><span class="sp"></span>
         <span class="hlab">每日简报</span><div class="hsw${s.aiBrief !== false ? ' on' : ''}" data-k="aiBrief"></div>
         <span class="hlab" style="margin-left:10px">休息时解乏</span><div class="hsw${s.aiRelief !== false ? ' on' : ''}" data-k="aiRelief"></div></div>
-      <div class="hlab" style="white-space:normal;line-height:1.55">每天第一次用电脑时，用一两句话说今天的天气、日程和待办；番茄钟专注结束休息时，给一句轻松的话或一个小拉伸动作。用你自己的 MiniMax API Key，加密存在这台电脑上。</div>
+      ${MM.pick ? `<div class="ai-provs">${(st.providers || []).map((p) => `<button class="ai-pv${p.id === st.provider ? ' on' : ''}" data-pv="${esc(p.id)}">${esc(p.name)}${p.has ? '<i></i>' : ''}</button>`).join('')}</div>` : ''}
+      <div class="hlab" style="white-space:normal;line-height:1.55">每天第一次用电脑时，用一两句话说今天的天气、日程和待办；番茄钟专注结束休息时，给一句轻松的话或一个小拉伸动作。用你自己的 ${esc(name)} API Key，加密存在这台电脑上。</div>
       <div class="hrow" style="gap:6px">
-        <input class="hin" data-k="key" type="password" spellcheck="false" autocomplete="off" style="flex:1" placeholder="${st.hasKey ? `已保存（${esc(st.masked)}），要换就粘贴新的` : '在这里粘贴 MiniMax API Key'}" />
+        <input class="hin" data-k="key" type="password" spellcheck="false" autocomplete="off" style="flex:1" placeholder="${st.hasKey ? `已保存（${esc(st.masked)}），要换就粘贴新的` : `在这里粘贴 ${esc(name)} 的 API Key`}" />
         <button class="hb blue" data-a="save">保存</button>
         <button class="hb ghost" data-a="test"${st.hasKey ? '' : ' disabled'}>测试</button>
       </div>
+      ${showAdv ? `<div class="hrow" style="gap:6px">
+        <input class="hin" data-k="base" type="text" spellcheck="false" autocomplete="off" style="flex:1.4" value="${esc(st.base || '')}" placeholder="${st.needBase ? '接口地址（必填，OpenAI 兼容，一般以 /v1 结尾）' : `接口地址（默认 ${esc(st.defaultBase || '')}）`}" />
+        <input class="hin" data-k="model" type="text" spellcheck="false" autocomplete="off" style="flex:1" value="${esc(st.userModel || '')}" placeholder="${st.needModel ? '模型 / 接入点（必填）' : `模型（留空自动${st.model ? `：${esc(st.model)}` : ''}）`}" />
+        <button class="hb ghost" data-a="cfg">保存</button>
+      </div>` : ''}
       <div class="hrow" style="gap:6px">
         <button class="hb ghost" data-a="brief"${st.hasKey ? '' : ' disabled'}>${MM.busy === 'brief' ? '正在写…' : '现在来一份简报'}</button>
         <button class="hb ghost" data-a="relief"${st.hasKey ? '' : ' disabled'}>${MM.busy === 'relief' ? '正在写…' : '来一句解乏'}</button>
         <span class="sp"></span>
-        ${st.hasKey ? '' : '<button class="hb ghost" data-a="get">没有 Key？去创建</button>'}
+        ${showAdv && !(st.needBase || st.needModel) ? '<button class="hb ghost" data-a="adv">收起</button>' : !showAdv ? '<button class="hb ghost" data-a="adv">接口地址 / 模型</button>' : ''}
+        ${!st.hasKey && st.keyUrl ? '<button class="hb ghost" data-a="get">没有 Key？去创建</button>' : ''}
       </div>
       ${MM.msg ? `<div class="ai-foot" style="white-space:normal">${MM.msg}</div>` : ''}`;
     card.querySelectorAll('.hsw[data-k]').forEach((sw) => { sw.onclick = () => { const k = sw.dataset.k; const on = !sw.classList.contains('on'); sw.classList.toggle('on', on); window.macShell.updateSettings({ [k]: on }); }; });
+    card.querySelector('[data-a="pick"]').onclick = () => { MM.pick = !MM.pick; renderAi(); };
+    card.querySelectorAll('[data-pv]').forEach((b) => {
+      b.onclick = async () => {
+        MM.st = await window.macShell.hub('assist-config', { provider: b.dataset.pv });
+        MM.pick = false; MM.adv = false; MM.msg = '';
+        renderAi();
+      };
+    });
+    const adv = card.querySelector('[data-a="adv"]');
+    if (adv) adv.onclick = () => { MM.adv = !MM.adv; renderAi(); };
+    const cfg = card.querySelector('[data-a="cfg"]');
+    if (cfg) {
+      const saveCfg = async () => {
+        const r = await window.macShell.hub('assist-config', { base: card.querySelector('[data-k="base"]').value, model: card.querySelector('[data-k="model"]').value });
+        if (r && r.error) { MM.msg = `<span style="color:#ff6961">${esc(r.error)}</span>`; renderAi(); return; }
+        MM.st = r; MM.msg = '已保存，点「测试」看看能不能连上'; renderAi();
+      };
+      cfg.onclick = saveCfg;
+      card.querySelectorAll('[data-k="base"],[data-k="model"]').forEach((x) => x.addEventListener('keydown', (e) => { if (e.key === 'Enter') saveCfg(); }));
+    }
     const inp = card.querySelector('[data-k="key"]');
     const saveKey = async () => {
       const v = inp.value.trim();
@@ -1795,7 +1826,7 @@
     inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') saveKey(); });
     const run = async (kind) => {
       if (MM.busy) return;
-      MM.busy = kind; MM.msg = kind === 'test' ? '正在连接 MiniMax…' : ''; renderAi();
+      MM.busy = kind; MM.msg = kind === 'test' ? `正在连接 ${esc((MM.st && MM.st.name) || 'AI 服务')}…` : ''; renderAi();
       let r = null;
       try {
         if (kind === 'test') r = await window.macShell.hub('assist-test');
@@ -1804,7 +1835,7 @@
       } catch (e) { r = { ok: false, error: String(e) }; }
       MM.busy = '';
       if (!r || !r.ok) MM.msg = `<span style="color:#ff6961">没成功</span>：${esc((r && r.error) || '未知错误')}`;
-      else if (kind === 'test') MM.msg = `<span style="color:#30d158">连接正常</span> · MiniMax 回复：${esc(r.text)}`;
+      else if (kind === 'test') { MM.msg = `<span style="color:#30d158">连接正常</span> · ${esc(r.model || (MM.st && MM.st.name) || '')} 回复：${esc(r.text)}`; window.macShell.hub('assist-status').then((x) => { MM.st = x || MM.st; }).catch(() => { }); }
       else {
         MM.msg = `<span style="color:#30d158">${kind === 'brief' ? '今日简报' : '解乏'}</span>：${esc(r.text)}`;
         setExpanded(false); // 收起来看灵动岛弹出的样子
@@ -1816,7 +1847,7 @@
     card.querySelector('[data-a="brief"]').onclick = () => run('brief');
     card.querySelector('[data-a="relief"]').onclick = () => run('relief');
     const g = card.querySelector('[data-a="get"]');
-    if (g) g.onclick = () => window.macShell.hub('open-url', 'https://platform.minimaxi.com/user-center/basic-information/interface-key');
+    if (g) g.onclick = () => { if (MM.st && MM.st.keyUrl) window.macShell.hub('open-url', MM.st.keyUrl); };
     return card;
   }
 

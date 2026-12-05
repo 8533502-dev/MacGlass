@@ -70,6 +70,7 @@
     }
     body.theme-light .cc-root { box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.9), 0 0 0 0.5px var(--cc-panel-edge), 0 3px 8px rgba(0, 0, 0, 0.12); }
     .cc-root.opening { animation: ccDrop 0.32s var(--spring); }
+    .cc-root.pre-open { opacity: 0; transform: translate3d(0, -8px, 0) scale(0.96); }
     /* macOS 控制中心里指针一直是箭头，不变小手（以前箭头、小手来回切，看着像在闪） */
     .cc-root, .cc-root * { cursor: default !important; }
 
@@ -83,7 +84,9 @@
     }
     body.has-bd .cc-bd { opacity: 1; }
     body.theme-light .cc-bd { filter: blur(26px) saturate(1.7) brightness(1.08); }
-    .cc-root > .cc-main, .cc-root > .cc-detail { position: relative; z-index: 1; }
+    /* 主网格叠在模糊底图上面；详情页是盖在主网格上的一层（absolute），别被这里改成 relative——那样详情会排到面板外面，点开是空的 */
+    .cc-root > .cc-main { position: relative; z-index: 1; }
+    .cc-root > .cc-detail { z-index: 1; }
     body.has-bd { --cc-panel: rgba(36, 36, 40, 0.5); --cc-mod: rgba(255, 255, 255, 0.1); }
     body.has-bd.theme-light { --cc-panel: rgba(246, 246, 249, 0.55); --cc-mod: rgba(255, 255, 255, 0.55); }
     /* Liquid Glass：边缘一圈左上亮、右下淡的高光，像玻璃边缘折射的光 */
@@ -336,6 +339,38 @@
     }
     .switch.on { background: var(--accent-blue); }
     .switch.on::after { transform: translateX(13px); }
+    /* 详情里的设备 / 网络列表（和 macOS 一样：左边圆形图标，选中的是蓝色） */
+    .detail-title .grow { flex: 1; }
+    .dev-list { display: flex; flex-direction: column; gap: 1px; max-height: 262px; overflow-y: auto; margin: -4px -4px; padding: 0 0 2px; }
+    .dev-list::-webkit-scrollbar { width: 0; }
+    .dev-row {
+      display: flex; align-items: center; gap: 9px;
+      padding: 5px 6px; border-radius: 8px; cursor: pointer;
+      font-size: 12.5px; color: var(--cc-label);
+    }
+    .dev-row:hover { background: var(--cc-mod-hover); }
+    .dev-row .circle { width: 26px; height: 26px; }
+    .dev-row .circle svg.g { width: 14px; height: 14px; }
+    .dev-row .nm { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .dev-row .st { font-size: 11px; color: var(--cc-sub); flex-shrink: 0; }
+    .dev-row .tail { width: 14px; height: 14px; color: var(--cc-sub); flex-shrink: 0; }
+    .dev-row .tail svg.g { width: 14px; height: 14px; }
+    .dev-row.busy .st::after { content: ''; display: inline-block; width: 10px; height: 10px; margin-left: 6px; vertical-align: -1px; border-radius: 50%; border: 1.6px solid var(--cc-sub); border-top-color: transparent; animation: ccspin 0.8s linear infinite; }
+    @keyframes ccspin { to { transform: rotate(360deg); } }
+    .dev-empty { font-size: 11.5px; color: var(--cc-sub); padding: 6px 4px; }
+    .join-box { display: flex; gap: 6px; padding: 2px 6px 8px 41px; }
+    .join-box input {
+      flex: 1; min-width: 0; height: 26px; border-radius: 7px; padding: 0 9px;
+      border: 1px solid var(--cc-mod-line); background: var(--cc-track); color: var(--cc-label);
+      font: inherit; font-size: 12px; outline: none;
+    }
+    .join-box input:focus { box-shadow: 0 0 0 3px rgba(10, 132, 255, 0.35); border-color: var(--accent-blue); }
+    .join-box button {
+      height: 26px; padding: 0 12px; border-radius: 7px; border: 0;
+      background: var(--accent-blue); color: #fff; font: inherit; font-size: 12px; font-weight: 600; cursor: pointer;
+    }
+    .join-box button:disabled { opacity: 0.5; }
+    .join-err { font-size: 11px; color: #ff6961; padding: 0 6px 6px 41px; }
     .detail-panel { display: none; }
     .detail-panel.show { display: flex; }
   </style>
@@ -347,11 +382,11 @@
       <div class="cc-grid">
         <!-- 网络：Windows 没给 Wi-Fi/蓝牙开关的接口，点了打开对应的 Windows 设置 -->
         <div class="mod w2 h2 conn">
-          <div id="row-wifi" class="conn-row" data-open="ms-settings:network-wifi">
+          <div id="row-wifi" class="conn-row" data-detail="wifi">
             <div class="circle" data-icon="wifi"></div>
             <div><div class="label">Wi-Fi</div><div id="wifi-sub" class="sub">网络设置</div></div>
           </div>
-          <div id="row-bt" class="conn-row" data-open="ms-settings:bluetooth">
+          <div id="row-bt" class="conn-row" data-detail="bt">
             <div class="circle" data-icon="bluetooth"></div>
             <div><div class="label">蓝牙</div><div id="bt-sub" class="sub">蓝牙设置</div></div>
           </div>
@@ -453,7 +488,28 @@
         <div class="sep"></div>
         <div id="row-mute" class="row-btn"><span>静音</span><div id="mute-switch" class="switch"></div></div>
         <div class="sep"></div>
+        <div class="sec-title">输出</div>
+        <div id="audio-out" class="dev-list"></div>
+        <div class="sep"></div>
         <div class="row-btn" data-open="ms-settings:sound"><span>声音设置…</span><span class="chev" data-icon="chev"></span></div>
+      </div>
+
+      <div id="detail-wifi" class="mod detail-card detail-panel">
+        <div class="detail-title"><div id="wifi-circle" class="circle on" data-icon="wifi"></div><span class="grow">Wi-Fi</span><div id="wifi-switch" class="switch on" title="打开 / 关闭 Wi-Fi"></div></div>
+        <div id="wifi-known-title" class="sec-title">已知网络</div>
+        <div id="wifi-known" class="dev-list"></div>
+        <div id="wifi-other-title" class="sec-title">其他网络</div>
+        <div id="wifi-other" class="dev-list"></div>
+        <div class="sep"></div>
+        <div class="row-btn" data-open="ms-settings:network-wifi"><span>Wi-Fi 设置…</span><span class="chev" data-icon="chev"></span></div>
+      </div>
+
+      <div id="detail-bt" class="mod detail-card detail-panel">
+        <div class="detail-title"><div class="circle on" data-icon="bluetooth"></div>蓝牙</div>
+        <div class="sec-title">设备</div>
+        <div id="bt-list" class="dev-list"></div>
+        <div class="sep"></div>
+        <div class="row-btn" data-open="ms-settings:bluetooth"><span>蓝牙设置…</span><span class="chev" data-icon="chev"></span></div>
       </div>
     </div>
   </div>

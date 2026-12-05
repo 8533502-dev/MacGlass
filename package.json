@@ -2,10 +2,11 @@
   "name": "mac-glass-shell",
   "license": "GPL-3.0-or-later",
   "author": "阿宁Neo (https://github.com/8533502-dev)",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Windows macOS 26 Tahoe Liquid Glass Desktop Shell — Dock, Menu Bar, Dynamic Island, Bento Workspace, Control Center & Spotlight",
-  "main": "main.js",
+  "main": "services/boot-guard.js",
   "scripts": {
+    "regress": "node tests/regress/run.mjs",
     "build:bridge": "powershell -ExecutionPolicy Bypass -File scripts/build-bridge.ps1",
     "start": "electron .",
     "build:exe": "npm run build:bridge && npx electron-builder --win nsis --x64 --publish never",

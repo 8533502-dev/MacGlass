@@ -378,6 +378,18 @@ input.hin[type="date"], input.hin[type="time"] { color-scheme: dark; padding-rig
 .ai-card { gap: 8px; min-height: 176px; }
 .ai-card.mm-card { grid-column: 1 / -1; min-height: 0; }
 .ai-logo { width: 22px; height: 22px; border-radius: 7px; display: grid; place-items: center; color: #fff; font-size: 12px; font-weight: 700; flex-shrink: 0; }
+.ai-orb { position: relative; overflow: hidden; background: conic-gradient(from 210deg, #ff9f0a, #ff375f, #bf5af2, #5e5ce6, #0a84ff, #64d2ff, #30d158, #ff9f0a); box-shadow: inset 0 0 0 0.5px rgba(255,255,255,.35), 0 1px 6px rgba(191,90,242,.35); }
+.ai-orb::before { content: ''; position: absolute; inset: 2.5px; border-radius: 5px; background: radial-gradient(circle at 50% 40%, rgba(40,30,70,.55), rgba(20,16,40,.82)); }
+.ai-orb svg { position: relative; color: #fff; filter: drop-shadow(0 0 3px rgba(255,255,255,.55)); }
+.ai-prov { margin-left: 6px; height: 20px; padding: 0 6px 0 8px; border: none; border-radius: 6px; background: rgba(255,255,255,.1); color: var(--t1); font: 600 11px/20px inherit; font-family: inherit; display: inline-flex; align-items: center; gap: 3px; cursor: default; }
+.ai-prov:hover, .ai-prov.open { background: rgba(255,255,255,.18); }
+.ai-prov svg { opacity: .7; transition: transform .2s ease; }
+.ai-prov.open svg { transform: rotate(180deg); }
+.ai-provs { display: flex; flex-wrap: wrap; gap: 6px; }
+.ai-pv { position: relative; height: 24px; padding: 0 10px; border: none; border-radius: 12px; background: rgba(255,255,255,.08); color: var(--t1); font-size: 11.5px; font-family: inherit; cursor: default; }
+.ai-pv:hover { background: rgba(255,255,255,.15); }
+.ai-pv.on { background: #0a84ff; color: #fff; }
+.ai-pv i { position: absolute; top: 3px; right: 3px; width: 5px; height: 5px; border-radius: 50%; background: #30d158; }
 .ai-tag { font-size: 10.5px; font-weight: 600; padding: 1px 6px; border-radius: 5px; background: rgba(255,255,255,.12); color: var(--t2); text-transform: capitalize; }
 .ai-q .t { display: flex; justify-content: space-between; font-size: 12px; color: var(--t2); }
 .ai-q .t b { color: #fff; font-size: 13px; }

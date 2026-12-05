@@ -179,6 +179,7 @@
     .ico-blue { --c1: #4aa3ff; --c2: #0a6cf0; }
     .ico-purple { --c1: #b28cff; --c2: #7b4fe0; }
     .ico-red { --c1: #ff6b6b; --c2: #e5383b; }
+    .ico-orange { --c1: #ffb340; --c2: #f08c00; }
     .ico-winblue { --c1: #3aa0ff; --c2: #0067c0; }
     .nav-ext { width: 9px; height: 9px; flex-shrink: 0; stroke: var(--label-3); stroke-width: 1.5; fill: none; stroke-linecap: round; stroke-linejoin: round; }
     .st-nav-item.active .nav-ext { stroke: rgba(255, 255, 255, 0.8); }
@@ -328,6 +329,26 @@
     .mac-switch.on:active::after { transform: translateX(6px); }
 
     /* macOS 按钮 */
+    .mb-bulk { display: flex; gap: 8px; flex-shrink: 0; }
+    .tray-vis-list .st-row { min-height: 44px; }
+    .tray-vis-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+    .tray-vis-ico { width: 20px; height: 20px; flex-shrink: 0; display: grid; place-items: center; border-radius: 5px; }
+    .tray-vis-ico img { width: 20px; height: 20px; object-fit: contain; }
+    .tray-vis-ico span { width: 20px; height: 20px; border-radius: 5px; background: var(--sep); display: grid; place-items: center; font-size: 11px; font-weight: 600; }
+    .tray-vis-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .tray-vis-sub { font-size: 11px; opacity: 0.55; margin-left: 6px; }
+    .tray-vis-empty { padding: 10px 12px; }
+    .conflict-list { display: flex; flex-direction: column; gap: 10px; }
+    .conflict-card { padding: 12px 14px; display: flex; flex-direction: column; gap: 6px; }
+    .conflict-card.ignored { opacity: 0.6; }
+    .conflict-head { display: flex; align-items: center; gap: 8px; }
+    .conflict-title { font-size: 13px; font-weight: 600; color: var(--label); flex: 1; min-width: 0; }
+    .conflict-time { font-size: 11px; color: var(--label-3); white-space: nowrap; }
+    .conflict-line { font-size: 12px; color: var(--label-2); line-height: 1.5; }
+    .conflict-line b { color: var(--label); font-weight: 600; margin-right: 4px; }
+    .conflict-btns { display: flex; gap: 8px; justify-content: flex-end; margin-top: 4px; flex-wrap: wrap; }
+    .conflict-ok { font-size: 13px; color: var(--label); display: flex; align-items: center; gap: 8px; }
+    .conflict-ok-dot { width: 18px; height: 18px; border-radius: 50%; background: #30c85a; color: #fff; font-size: 11px; display: grid; place-items: center; }
     .mac-btn {
       height: 24px; padding: 0 13px; border-radius: 12px; border: none;
       background: var(--ctl-bg); color: var(--label); box-shadow: var(--ctl-shadow);
@@ -473,12 +494,14 @@
       <symbol id="i-gear" viewBox="0 0 20 20"><circle cx="10" cy="10" r="6.1" fill="none" stroke="#fff" stroke-width="2.6" stroke-dasharray="2.45 2.34"/><circle cx="10" cy="10" r="3.7" fill="none" stroke="#fff" stroke-width="2.5"/></symbol>
       <symbol id="i-appear" viewBox="0 0 20 20"><circle cx="10" cy="10" r="6" fill="none" stroke="#fff" stroke-width="1.6"/><path d="M10 4a6 6 0 0 1 0 12z" fill="#fff"/></symbol>
       <symbol id="i-dock" viewBox="0 0 20 20"><rect x="3" y="4" width="14" height="11.5" rx="2.2" fill="none" stroke="#fff" stroke-width="1.5"/><rect x="6" y="11.6" width="8" height="2" rx="1" fill="#fff"/></symbol>
+      <symbol id="i-menubar" viewBox="0 0 20 20"><rect x="2.5" y="4" width="15" height="12" rx="2" fill="none" stroke="#fff" stroke-width="1.5"/><path d="M2.5 7.6h15" stroke="#fff" stroke-width="1.5"/><g fill="#fff"><circle cx="11.2" cy="5.8" r=".75"/><circle cx="13.4" cy="5.8" r=".75"/><circle cx="15.5" cy="5.8" r=".75"/></g></symbol>
       <symbol id="i-kbd" viewBox="0 0 20 20"><rect x="2.5" y="5.5" width="15" height="9" rx="1.8" fill="none" stroke="#fff" stroke-width="1.4"/><g fill="#fff"><rect x="5" y="8" width="1.6" height="1.4" rx=".3"/><rect x="7.6" y="8" width="1.6" height="1.4" rx=".3"/><rect x="10.2" y="8" width="1.6" height="1.4" rx=".3"/><rect x="12.8" y="8" width="1.6" height="1.4" rx=".3"/><rect x="6.5" y="10.8" width="7" height="1.4" rx=".5"/></g></symbol>
       <symbol id="i-update" viewBox="0 0 20 20"><g fill="none" stroke="#fff" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M15.2 8.4A5.4 5.4 0 0 0 5.3 7"/><path d="M4.8 11.6a5.4 5.4 0 0 0 9.9 1.4"/><path d="M5 4.2v2.9h2.9"/><path d="M15 15.8v-2.9h-2.9"/></g></symbol>
       <symbol id="i-pc" viewBox="0 0 20 20"><rect x="3" y="4" width="14" height="9.5" rx="1.6" fill="none" stroke="#fff" stroke-width="1.5"/><path d="M8 16.2h4M10 13.6v2.6" stroke="#fff" stroke-width="1.5" stroke-linecap="round"/></symbol>
       <symbol id="i-widgets" viewBox="0 0 20 20"><g fill="#fff"><rect x="3.5" y="3.5" width="5.6" height="5.6" rx="1.6"/><rect x="10.9" y="3.5" width="5.6" height="5.6" rx="1.6"/><rect x="3.5" y="10.9" width="13" height="5.6" rx="1.6"/></g></symbol>
       <symbol id="i-win" viewBox="0 0 20 20"><g fill="#fff"><rect x="4" y="4" width="5.6" height="5.6" rx=".6"/><rect x="10.4" y="4" width="5.6" height="5.6" rx=".6"/><rect x="4" y="10.4" width="5.6" height="5.6" rx=".6"/><rect x="10.4" y="10.4" width="5.6" height="5.6" rx=".6"/></g></symbol>
       <symbol id="i-bell" viewBox="0 0 20 20"><path d="M10 3.2a4.6 4.6 0 0 0-4.6 4.6v2.9L4 13.3h12l-1.4-2.6V7.8A4.6 4.6 0 0 0 10 3.2z" fill="#fff"/><path d="M8.2 14.7a1.9 1.9 0 0 0 3.6 0z" fill="#fff"/></symbol>
+      <symbol id="i-warn" viewBox="0 0 20 20"><path d="M10 3.4l7 12.4H3z" fill="#fff"/><path d="M10 8.2v3.6" stroke="#f08c00" stroke-width="1.7" stroke-linecap="round"/><circle cx="10" cy="13.9" r="0.95" fill="#f08c00"/></symbol>
       <symbol id="i-power" viewBox="0 0 20 20"><g fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round"><path d="M10 3.6v6"/><path d="M6.4 6.1a5.4 5.4 0 1 0 7.2 0"/></g></symbol>
       <symbol id="i-ext" viewBox="0 0 10 10"><path d="M3.5 2h4.5v4.5M8 2L2.5 7.5"/></symbol>
       <symbol id="i-chev" viewBox="0 0 7 11"><path d="M1.5 1.5l4 4-4 4"/></symbol>
@@ -532,9 +555,18 @@
             <span class="nav-ico ico-black"><svg><use href="#i-dock"/></svg></span>
             <span class="nav-lbl">桌面与程序坞</span>
           </div>
+          <div class="st-nav-item" data-pane="menubar" data-search="菜单栏 右上角 托盘 图标 显示 隐藏 收起 箭头 抽屉">
+            <span class="nav-ico ico-blue"><svg><use href="#i-menubar"/></svg></span>
+            <span class="nav-lbl">菜单栏</span>
+          </div>
           <div class="st-nav-item" data-pane="notif" data-search="通知 横幅 通知中心 勿扰 专注 弹窗 Windows 通知">
             <span class="nav-ico ico-red"><svg><use href="#i-bell"/></svg></span>
             <span class="nav-lbl">通知</span>
+          </div>
+          <div class="st-nav-item" data-pane="conflicts" data-search="冲突 兼容 打架 插件 软件冲突 TranslucentTB StartAllBack Fences 高对比度 桌面整理">
+            <span class="nav-ico ico-orange"><svg><use href="#i-warn"/></svg></span>
+            <span class="nav-lbl">冲突与兼容</span>
+            <span id="nav-conflict-badge" class="st-nav-badge">0</span>
           </div>
         </div>
         <div class="sb-sec">
@@ -605,6 +637,20 @@
                 <div class="st-row-label">自动检查更新</div>
               </div>
               <div id="sw-auto-check" class="mac-switch"></div>
+            </div>
+            <div class="st-row" data-search="自动更新 自动安装 空闲时 重启">
+              <div>
+                <div class="st-row-label">自动安装更新</div>
+                <div class="st-row-desc">有新版本时自动下载，在你一分半钟没动电脑时装好并重启 MacGlass</div>
+              </div>
+              <div id="sw-auto-install" class="mac-switch"></div>
+            </div>
+            <div class="st-row" data-search="测试版 beta 抢先 新功能 内测">
+              <div>
+                <div class="st-row-label">接收测试版</div>
+                <div class="st-row-desc">先收到还在试的新版本（可能有小问题）；关掉后只收正式版</div>
+              </div>
+              <div id="sw-beta" class="mac-switch"></div>
             </div>
           </div>
           <div id="upd-last-check" class="st-footnote"></div>
@@ -982,24 +1028,51 @@
             </div>
           </div>
 
-          <!-- 灵动岛 AI：用户自己的 MiniMax Key（加密存在本机，只发给 MiniMax） -->
+          <!-- 灵动岛 AI：用户自己的 Key（加密存在本机，只发给选的服务商）；服务商都是 OpenAI 兼容接口 -->
           <div class="st-section">
-            <div class="st-section-title">AI（MiniMax）</div>
+            <div class="st-section-title">AI</div>
             <div class="st-group">
-              <div class="st-row" data-search="AI MiniMax API Key 密钥 大模型">
+              <div class="st-row" data-search="AI 服务商 MiniMax DeepSeek 通义千问 Kimi 智谱 豆包 硅基流动 OpenAI 自定义 大模型">
+                <div>
+                  <div class="st-row-label">服务商</div>
+                  <div class="st-row-desc">都用你自己的 Key；不在列表里的选「自定义」，填 OpenAI 兼容的接口地址</div>
+                </div>
+                <button id="pop-aiprov" class="mac-popup"><span class="pop-text">MiniMax</span><svg><use href="#i-updown"/></svg></button>
+              </div>
+              <div class="st-row" data-search="AI API Key 密钥 大模型">
                 <div style="min-width:0">
                   <div class="st-row-label">API Key</div>
-                  <div class="st-row-desc" id="ai-key-desc">加密存在这台电脑上，只用来调用 MiniMax</div>
+                  <div class="st-row-desc" id="ai-key-desc">加密存在这台电脑上，只发给你选的服务商</div>
                 </div>
                 <div style="display:flex;align-items:center;gap:6px">
-                  <input id="ai-key" class="mac-field" type="password" placeholder="粘贴你的 MiniMax API Key" spellcheck="false" autocomplete="off" />
+                  <input id="ai-key" class="mac-field" type="password" placeholder="粘贴 API Key" spellcheck="false" autocomplete="off" />
                   <button id="ai-key-save" class="mac-btn">保存</button>
                 </div>
               </div>
-              <div class="st-row" data-search="AI MiniMax 测试 连接">
+              <div class="st-row" id="ai-base-row" data-search="AI 接口地址 Base URL 中转 自定义">
+                <div style="min-width:0">
+                  <div class="st-row-label">接口地址</div>
+                  <div class="st-row-desc" id="ai-base-desc">一般不用改；用中转或自建服务才填</div>
+                </div>
+                <div style="display:flex;align-items:center;gap:6px">
+                  <input id="ai-base" class="mac-field" type="text" placeholder="https://…/v1" spellcheck="false" autocomplete="off" />
+                  <button id="ai-base-save" class="mac-btn">保存</button>
+                </div>
+              </div>
+              <div class="st-row" data-search="AI 模型 model 模型名">
+                <div style="min-width:0">
+                  <div class="st-row-label">模型</div>
+                  <div class="st-row-desc" id="ai-model-desc">留空自动选这个 Key 能用的最新模型</div>
+                </div>
+                <div style="display:flex;align-items:center;gap:6px">
+                  <input id="ai-model" class="mac-field" type="text" placeholder="自动" spellcheck="false" autocomplete="off" />
+                  <button id="ai-model-save" class="mac-btn">保存</button>
+                </div>
+              </div>
+              <div class="st-row" data-search="AI 测试 连接">
                 <div>
                   <div class="st-row-label">测试连接</div>
-                  <div class="st-row-desc" id="ai-test-desc">还没有 Key？<a href="#" id="ai-get-key">去 MiniMax 开放平台创建一个</a></div>
+                  <div class="st-row-desc" id="ai-test-desc">还没有 Key？<a href="#" id="ai-get-key">去开放平台创建一个</a></div>
                 </div>
                 <button id="ai-test" class="mac-btn">测试</button>
               </div>
@@ -1081,6 +1154,13 @@
                   </div>
                 </div>
                 <div id="sw-fsauto" class="mac-switch"></div>
+              </div>
+              <div class="st-row" data-search="全屏 游戏 无边框 碰到边缘 滑出 程序坞 菜单栏">
+                <div>
+                  <div class="st-row-label">全屏时碰到屏幕边缘也显示</div>
+                  <div class="st-row-desc">关着时，游戏、无边框全屏、F11 全屏里鼠标碰到上下边缘，菜单栏和程序坞都不出来</div>
+                </div>
+                <div id="sw-fsedge" class="mac-switch"></div>
               </div>
             </div>
           </div>
@@ -1257,6 +1337,50 @@
         </div>
 
         <!-- 键盘快捷键 -->
+        <div id="pane-menubar" class="st-pane">
+          <div class="st-section">
+            <div class="st-section-title">右上角的应用图标</div>
+            <div class="st-group">
+              <div class="st-row" data-search="全部显示 全部收起 菜单栏 图标">
+                <div>
+                  <div class="st-row-label">在菜单栏中显示</div>
+                  <div class="st-row-desc">打开的显示在菜单栏右上角，关掉的收进「›」小箭头里</div>
+                </div>
+                <div class="mb-bulk">
+                  <button id="btn-tray-showall" class="mac-btn">全部显示</button>
+                  <button id="btn-tray-hideall" class="mac-btn">全部收起</button>
+                </div>
+              </div>
+              <div class="st-row" data-search="新图标 默认 收起 隐藏 菜单栏 图标 托盘">
+                <div>
+                  <div class="st-row-label">新出现的图标先收进「›」</div>
+                  <div class="st-row-desc">新装的软件放进托盘时不挤到菜单栏上，要显示的再打开</div>
+                </div>
+                <div id="sw-tray-newhidden" class="mac-switch"></div>
+              </div>
+              <div class="st-row" data-search="拖动 排列 菜单栏 图标 编辑">
+                <div class="st-row-desc" style="margin:0">也可以点右上角的「›」→「编辑」，把图标拖进拖出、左右换位置；右键图标也能直接收起</div>
+              </div>
+            </div>
+            <div id="tray-vis-list" class="st-group tray-vis-list"></div>
+            <div id="tray-vis-empty" class="st-row-desc tray-vis-empty" style="display:none;">现在右上角没有应用图标（打开的软件放进系统托盘后会出现在这里）</div>
+          </div>
+        </div>
+
+        <div id="pane-conflicts" class="st-pane">
+          <div class="st-section">
+            <div class="st-section-title">和 MacGlass 冲突的软件和设置</div>
+            <div id="conflict-list" class="conflict-list"></div>
+            <div id="conflict-empty" class="st-group" style="display:none;">
+              <div class="st-row">
+                <div class="conflict-ok"><span class="conflict-ok-dot">✓</span>没有发现冲突</div>
+                <button id="btn-conflict-recheck" class="mac-btn">重新检查</button>
+              </div>
+            </div>
+            <div class="st-footnote">MacGlass 打开后 15 秒检查一次，之后每 5 分钟检查一次：别的程序坞 / 菜单栏软件、改任务栏的软件（TranslucentTB、StartAllBack…）、桌面整理软件、平铺窗口管理器、高对比度模式，以及桌面图标被别的程序反复重排。冲突解决后会自动从这里消失。</div>
+          </div>
+        </div>
+
         <div id="pane-shortcuts" class="st-pane">
           <div class="st-group">
             <div class="st-row" data-search="Alt 当 Command ⌘ Alt+C 复制 Alt+V 粘贴 Alt+X 剪切 Alt+Z 撤销 Alt+A 全选 Alt+S 保存 Alt+F 查找 Alt+T 新标签页 Alt+W 关闭标签页 Alt+N 新建 Alt+Q 退出 Alt+H 隐藏 Alt+M 最小化 微信截图">
@@ -1273,7 +1397,7 @@
               <div class="st-row" data-search="Spotlight 拼音首字母"><span class="st-row-label">聚焦搜索</span><span class="keys"><kbd>Alt</kbd><kbd>Space</kbd></span></div>
               <div class="st-row"><span class="st-row-label">启动台</span><span class="keys"><kbd>F4</kbd><i>或</i><kbd>Alt</kbd><kbd>L</kbd></span></div>
               <div class="st-row"><span class="st-row-label">调度中心</span><span class="keys"><kbd>F3</kbd><i>或</i><kbd>Ctrl</kbd><kbd>Alt</kbd><kbd>↑</kbd></span></div>
-              <div class="st-row" data-search="Q 退出 H 隐藏"><span class="st-row-label">应用切换器</span><span class="keys"><kbd>Alt</kbd><kbd>~</kbd></span></div>
+              <div class="st-row" data-search="Q 退出 H 隐藏 Alt Tab 切换"><span class="st-row-label">应用切换器</span><span class="keys"><kbd>Alt</kbd><kbd>Tab</kbd></span></div>
               <div class="st-row"><span class="st-row-label">强制退出应用程序</span><span class="keys"><kbd>Ctrl</kbd><kbd>Alt</kbd><kbd>Esc</kbd></span></div>
             </div>
           </div>

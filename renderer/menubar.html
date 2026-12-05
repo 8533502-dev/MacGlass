@@ -253,6 +253,9 @@
     }
     #mb-sys { gap: 5px; font-size: 12px; font-variant-numeric: tabular-nums; }
     #mb-sys .sys-pct { font-size: 12px; }
+    /* 内存：macOS 菜单栏统计类图标的样子——内存条图标，里面按占用填满（>80% 橙、>90% 红）+ 百分比 */
+    #mb-sys .mem-glyph { display: block; flex-shrink: 0; }
+    #mb-sys .mem-pct { font-size: 12px; font-weight: 500; min-width: 3ch; text-align: right; }
     .mb-mini-stat {
       display: flex;
       flex-direction: column;
@@ -315,7 +318,8 @@
     #mb-spotlight svg { width: 15px; height: 15px; }
     #mb-cc svg { width: 17px; height: 15px; }
     #mb-nowplaying svg { width: 17px; height: 17px; }
-    #mb-tray-toggle svg { width: 10px; height: 14px; }
+    #mb-tray-toggle svg { width: 10px; height: 14px; transition: transform 0.22s cubic-bezier(0.32, 0.72, 0, 1); }
+    #mb-tray-toggle.open svg { transform: rotate(-90deg); } /* 展开时箭头朝下，收起朝左 */
     /* 图标多时收紧间距；放不下的收进箭头，箭头旁显示「+N」 */
     #mb-tray-strip.tight .mb-tray-icon { padding: 0 2px; margin: 0 1px; min-width: 22px; }
     #mb-tray-toggle.has-more { min-width: 0; padding: 0 5px; gap: 2px; }
@@ -544,6 +548,51 @@
     }
     .tray-mini-btn:hover { background: rgba(255, 255, 255, 0.24); }
     .tray-empty { color: var(--fg2); padding: 6px 10px 6px 9px; }
+    /* 标题栏：左边名字和个数，右边「编辑」 */
+    .tray-head { display: flex; justify-content: space-between; align-items: center; padding-left: 9px; padding-right: 4px; }
+    #tray-count-badge { font-weight: 500; opacity: 0.7; margin-left: 2px; }
+    .tray-head-btn {
+      border: none; background: transparent; color: var(--accent, #0a84ff); font: inherit; font-weight: 600; font-size: 12px;
+      padding: 1px 7px; border-radius: 5px; cursor: default;
+    }
+    .tray-head-btn:hover { background: var(--fill-hover); }
+    /* 每一行右边的小开关：开 = 显示在菜单栏上（一眼看全，点一下就改，不用悬停找按钮） */
+    .tray-sw {
+      width: 26px; height: 15px; border-radius: 8px; flex-shrink: 0; position: relative;
+      background: rgba(120, 120, 128, 0.36); transition: background 0.2s ease;
+    }
+    .tray-sw::after {
+      content: ''; position: absolute; top: 1.5px; left: 1.5px; width: 12px; height: 12px; border-radius: 6px; background: #fff;
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3); transition: transform 0.22s cubic-bezier(0.3, 1.3, 0.5, 1);
+    }
+    .tray-sw.on { background: var(--accent, #0a84ff); }
+    .tray-sw.on::after { transform: translateX(11px); }
+    .tray-row:hover .tray-sw.on { background: rgba(255, 255, 255, 0.45); }
+    .tray-row:hover .tray-sw:not(.on) { background: rgba(255, 255, 255, 0.22); }
+    .tray-foot-row { height: 24px; }
+    #tray-edit-hint { display: none; font-size: 11px; color: var(--fg2); padding: 0 9px 5px; line-height: 15px; }
+    #tray-foot-edit { display: none; gap: 6px; padding: 3px 4px 2px; justify-content: flex-end; }
+    #tray-drawer.editing #tray-edit-hint { display: block; }
+    #tray-drawer.editing #tray-foot-edit { display: flex; }
+    #tray-drawer.editing #tray-foot-normal { display: none; }
+    #tray-drawer.editing .tray-head-btn { display: none; }
+    .tray-bulk-btn {
+      border: none; border-radius: 6px; padding: 3px 10px; font: inherit; font-size: 12px; cursor: default;
+      background: var(--fill-hover); color: inherit;
+    }
+    .tray-bulk-btn.primary { background: var(--accent, #0a84ff); color: #fff; }
+    /* 编辑时：菜单栏上的图标可以拖（虚线框提示），抽屉里的行也能拖 */
+    body.tray-editing .mb-tray-icon { box-shadow: inset 0 0 0 1px rgba(160, 160, 160, 0.6); }
+    body.tray-editing .tray-row:not(.tray-foot-row) { cursor: grab; }
+    .tray-drag-src { opacity: 0.3 !important; }
+    #tray-drag-ghost {
+      position: fixed; z-index: 200; pointer-events: none; width: 26px; height: 22px; border-radius: 7px;
+      display: flex; align-items: center; justify-content: center; background: var(--fill-hover);
+      box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35); transform: translate(-50%, -50%) scale(1.15);
+    }
+    #tray-drag-ghost img { width: 16px; height: 16px; object-fit: contain; }
+    #tray-drop-mark { position: fixed; z-index: 199; width: 2px; height: 18px; border-radius: 1px; background: var(--accent, #0a84ff); pointer-events: none; display: none; }
+    #tray-drawer.drop-hi { box-shadow: var(--menu-edge), 0 0 0 2px var(--accent, #0a84ff), var(--menu-shadow); }
 
     /* ───────────── 通知横幅（右上角，344 宽，从右侧滑入，可叠放） ───────────── */
     #toast-stack {
@@ -1309,13 +1358,20 @@
 
   <!-- 后台托盘应用抽屉 -->
   <div id="tray-drawer" class="mg-menu">
-    <div class="mb-head" style="display:flex;justify-content:space-between;padding-left:9px;">
-      <span>菜单栏图标</span><span id="tray-count-badge" style="font-weight:500;">0 个</span>
+    <div class="mb-head tray-head">
+      <span>菜单栏图标 <span id="tray-count-badge"></span></span>
+      <button id="tray-edit-btn" class="tray-head-btn" title="把图标拖进拖出、左右换位置">编辑</button>
     </div>
+    <div id="tray-edit-hint">点菜单栏上的图标收进来，点这里的放回菜单栏；也可以直接拖，在菜单栏上左右拖换位置</div>
     <div id="tray-drawer-list"></div>
     <div class="mb-sep"></div>
-    <div id="btn-peek-taskbar" class="tray-row" style="height:24px;">
-      <div class="tray-row-left"><span class="tray-row-name">临时显示 Windows 任务栏（6 秒）</span></div>
+    <div id="tray-foot-normal">
+      <div id="btn-tray-settings" class="tray-row tray-foot-row"><div class="tray-row-left"><span class="tray-row-name">菜单栏图标设置…</span></div></div>
+    </div>
+    <div id="tray-foot-edit">
+      <button class="tray-bulk-btn" data-bulk="show">全部显示</button>
+      <button class="tray-bulk-btn" data-bulk="hide">全部收起</button>
+      <button class="tray-bulk-btn primary" data-bulk="done">完成</button>
     </div>
   </div>
 

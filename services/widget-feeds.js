@@ -178,7 +178,7 @@ function create({ app, shell, net, nativeImage, store, win32, focusWindow, toggl
 
   // 常用应用：程序坞里固定的应用（启动台除外），图标尽量用真的
   async function apps() {
-    const list = ((store.getState() || {}).pinnedApps || []).filter((a) => a && a.target && a.target !== '__spotlight__');
+    const list = ((store.getState() || {}).pinnedApps || []).filter((a) => a && a.target && a.target !== '__spotlight__' && a.target !== '__startmenu__');
     const inst = (typeof installedApps === 'function' ? installedApps() : []) || [];
     const out = [];
     for (const a of list.slice(0, 16)) {

@@ -3,7 +3,8 @@ const path = require('path');
 const { app } = require('electron');
 
 const DEFAULT_PINNED_APPS = [
-  { id: 'finder', name: '访达', icon: 'finder', target: 'explorer', processMatch: 'explorer' },
+  { id: 'start', name: '开始', icon: 'start', target: '__startmenu__', processMatch: '' }, // MacGlass 的开始菜单（最左边）
+  { id: 'finder', name: '计算机', icon: 'finder', target: 'explorer', processMatch: 'explorer' },
   { id: 'launchpad', name: '启动台', icon: 'launchpad', target: '__spotlight__', processMatch: '' },
   { id: 'browser', name: '浏览器', icon: 'browser', target: 'msedge', processMatch: 'msedge' },
   { id: 'terminal', name: '终端', icon: 'terminal', target: 'wt', processMatch: 'windowsterminal' },
@@ -26,6 +27,7 @@ const DEFAULT_STATE = {
     dockHideDelay: 1,
     hotCornersEnabled: true,
     fullscreenAutoHide: true,
+    fullscreenEdgeReveal: false, // 真全屏（游戏等）时碰边缘也滑出菜单栏和程序坞
     autoStart: true, // 默认开机启动（1.0.9 起）
     highPriority: true, // MacGlass 自己的进程用「高」优先级（不用实时，实时会抢系统本身）
     themeMode: 'dark',
@@ -38,6 +40,8 @@ const DEFAULT_STATE = {
     islandEnabled: true,
     clipboardEnabled: true,
     autoCheckUpdates: true,
+    autoInstallUpdates: true,
+    betaUpdates: false, // 接收测试版（阿宁和朋友的电脑打开）
     minimizeEffect: 'genie',
     macStyleNotifications: true, // 用 Mac 样式显示 Windows 应用通知（并隐藏 Windows 自带的弹窗）
     doNotDisturb: false, // 勿扰模式：通知只进通知中心，不弹横幅
@@ -120,6 +124,22 @@ class LocalStore {
           schemaVersion: DEFAULT_STATE.schemaVersion,
           settings: mergedSettings,
         };
+        // 程序坞第一个（资源管理器）以前叫「访达」「访达 (文件)」，Windows 用户看不懂：改叫「计算机」（自己改过名字的不动）
+        if (Array.isArray(this.state.pinnedApps)) {
+          this.state.pinnedApps.forEach((a) => { if (a && a.id === 'finder' && /^访达(\s*[（(]文件[)）])?$/.test(String(a.name || '').trim())) a.name = '计算机'; });
+        }
+        // 1.1.5：程序坞加「开始」（MacGlass 的开始菜单），放在最左边；只加一次、只挪一次，用户移除或挪走了就照用户的
+        if (Array.isArray(this.state.pinnedApps) && !this.state.settings.startPinAdded) {
+          this.state.settings.startPinAdded = true;
+          if (!this.state.pinnedApps.some((a) => a && a.target === '__startmenu__')) {
+            this.state.pinnedApps.unshift({ id: 'start', name: '开始', icon: 'start', target: '__startmenu__', processMatch: '' });
+          }
+        }
+        if (Array.isArray(this.state.pinnedApps) && !this.state.settings.startPinLeft) {
+          this.state.settings.startPinLeft = true;
+          const i = this.state.pinnedApps.findIndex((a) => a && a.target === '__startmenu__');
+          if (i > 0) this.state.pinnedApps.unshift(this.state.pinnedApps.splice(i, 1)[0]);
+        }
         // 1.0.11 及以前：Electron 45 的剪贴板改成异步后，剪贴板历史里会混进一条「[object Promise]」，这里清掉
         if (Array.isArray(this.state.clipboardHistory)) {
           this.state.clipboardHistory = this.state.clipboardHistory.filter((c) => c && typeof c.text === 'string' && c.text !== '[object Promise]');
@@ -276,6 +296,16 @@ class LocalStore {
     this.state.hiddenTrayApps = (this.state.hiddenTrayApps || []).filter((x) => x !== key);
     if (mode === 'pin') this.state.pinnedTrayApps.push(key);
     else if (mode === 'hide') this.state.hiddenTrayApps.push(key);
+    this.save();
+  }
+
+  // 一次改一批（设置里「全部显示 / 全部收起」），只存一次
+  setTrayAppVisibilityBulk(keys, mode) {
+    const set = new Set([].concat(keys || []).map((k) => String(k || '').toLowerCase()).filter(Boolean));
+    if (!set.size) return;
+    this.state.pinnedTrayApps = (this.state.pinnedTrayApps || []).filter((x) => !set.has(x));
+    this.state.hiddenTrayApps = (this.state.hiddenTrayApps || []).filter((x) => !set.has(x));
+    if (mode === 'hide') this.state.hiddenTrayApps.push(...set);
     this.save();
   }
 

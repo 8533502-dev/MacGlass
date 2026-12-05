@@ -213,6 +213,95 @@ function createGenieController({ getWindows, screen, win32, store, getScale, ref
     return { id, ready, done };
   }
 
+  // ───── 显示桌面：所有窗口一起缩进各自应用在程序坞上的图标（不在程序坞右边留缩略图），再按一次一起飞回来 ─────
+  const deskSnaps = new Map(); // hwnd -> { imgPath, rect, card, proc }
+  function appTarget(proc) {
+    const m = dockMetrics;
+    const box = m && m.apps && proc ? m.apps[String(proc).toLowerCase()] : null;
+    return box ? dockToDisplay(box) : targetFor('');
+  }
+  function playMulti(direction, items, fx) {
+    const id = ++seq;
+    let readyResolve, doneResolve;
+    const ready = new Promise((r) => { readyResolve = r; });
+    const done = new Promise((r) => { doneResolve = r; });
+    const wins = genieWins();
+    if (!wins.length || !items.length) { readyResolve(); doneResolve(); return { id, ready, done }; }
+    if (clearTimer) { clearTimeout(clearTimer); clearTimer = null; }
+    const entry = {
+      r: wins.length,
+      d: wins.length,
+      ready: (force) => {
+        if (force !== true && --entry.r > 0) return;
+        if (entry.started) return;
+        entry.started = true;
+        clearTimeout(entry.readyTimer);
+        if (wins.length > 1) {
+          const t0 = Date.now();
+          for (const { g } of wins) if (!g.isDestroyed()) g.webContents.send('genie-start', { id, t0 });
+        }
+        readyResolve();
+      },
+      done: (force) => { if (force !== true && --entry.d > 0) return; clearTimeout(entry.doneTimer); waiters.delete(id); readyResolve(); doneResolve(); },
+    };
+    entry.readyTimer = setTimeout(() => entry.ready(true), 500);
+    entry.doneTimer = setTimeout(() => entry.done(true), 1800);
+    waiters.set(id, entry);
+    const phys = items.map((it) => ({ it, pr: rectToPhys(it.rect), pt: targetToPhys(it.target) }));
+    for (const { g, d } of wins) {
+      const L = localFor(d);
+      g.setBounds({ x: d.bounds.x, y: d.bounds.y, width: d.bounds.width, height: d.bounds.height });
+      if (!g.isVisible()) g.showInactive();
+      const local = phys.map(({ it, pr, pt }) => ({
+        imgPath: it.imgPath, card: Boolean(it.card),
+        rect: { left: (pr.left - L.o.x) / L.sf, top: (pr.top - L.o.y) / L.sf, right: (pr.right - L.o.x) / L.sf, bottom: (pr.bottom - L.o.y) / L.sf },
+        target: { ...pt, x: (pt.x - L.o.x) / L.sf, y: (pt.y - L.o.y) / L.sf, w: pt.w / L.sf, h: pt.h / L.sf },
+      }));
+      g.webContents.send('play-genie-multi', { id, direction, effect: fx, radius: windowRadius, items: local, sync: wins.length > 1 });
+    }
+    return { id, ready, done };
+  }
+  // list: [{ hwnd, info }]。返回 null = 不播（减弱动态效果 / 没有显卡），调用方直接收起窗口
+  async function minimizeAllToApps(list) {
+    const fx = effect();
+    for (const { hwnd } of list) handledAt.set(String(hwnd), Date.now());
+    if (fx === 'none' || !list.length) return null;
+    const timeout = (ms) => new Promise((r) => setTimeout(() => r(null), ms));
+    const items = (await Promise.all(list.map(async ({ hwnd, info }) => {
+      const shot = await Promise.race([win32.captureWindow(hwnd).catch(() => null), timeout(700)]);
+      let rect = shot && shot.rect ? toDip(shot.rect) : null;
+      let imgPath = shot && shot.path;
+      let card = false;
+      if (!rect || !imgPath) {
+        let pr = null;
+        try { pr = await win32.windowNormalRect(hwnd); } catch { }
+        rect = pr ? toDip(pr) : null;
+        imgPath = (info && info.iconPath) || '';
+        card = true;
+      }
+      if (!rect) return null;
+      const proc = info && info.processName;
+      const it = { key: String(hwnd), imgPath, rect, card, proc, target: appTarget(proc) };
+      deskSnaps.set(it.key, it);
+      return it;
+    }))).filter(Boolean);
+    if (!items.length) return null;
+    for (const it of items) handledAt.set(it.key, Date.now());
+    return playMulti('in', items, fx);
+  }
+  // 飞回来：hwnds 是还收着的窗口；返回 null = 没有截图可播，直接还原
+  function restoreAllFromApps(hwnds) {
+    const fx = effect();
+    const items = hwnds.map((h) => deskSnaps.get(String(h))).filter(Boolean).map((it) => ({ ...it, target: appTarget(it.proc) }));
+    for (const h of hwnds) { handledAt.set(String(h), Date.now()); deskSnaps.delete(String(h)); }
+    if (fx === 'none' || !items.length) return null;
+    return playMulti('out', items, fx);
+  }
+  function holdSysWhile(fn) {
+    pauseSys();
+    return Promise.resolve().then(fn).finally(() => resumeSysSoon());
+  }
+
   // 台前调度：窗口缩到左边那一列（in）/ 从那一列飞回原位（out），缩放效果，不碰 Dock
   // snap: { path, rect(DIP) }，target: 左边那一格 { x(中心), y(顶), w, h }（DIP）
   async function stageMove(hwnd, snap, target, direction) {
@@ -347,6 +436,12 @@ function createGenieController({ getWindows, screen, win32, store, getScale, ref
   // info：窗口列表里这一项（有程序坞正在显示的缩略图 thumbPath、应用图标 iconPath）
   async function restore(hwnd, isMinimized, info) {
     const key = String(hwnd);
+    // 程序坞右边没有它的格子（点关闭收到后台的、附属窗口、超出 8 个没显示的）：不从格子飞出来，直接还原。
+    // 以前没格子也照样从「下一个格子」的位置飞出来，看着像从缩略图区弹出来的
+    if (isMinimized && dockMetrics && dockMetrics.tiles && !dockMetrics.tiles[key]) {
+      snapshots.delete(key);
+      return win32.focusWindow(hwnd);
+    }
     let snap = snapshots.get(key);
     // 没有「最小化那一刻」的快照（MacGlass 启动前就最小化的、程序坞补截图的、别的方式最小化的）：
     // 用程序坞格子上的那张图 + 窗口还原后的位置现凑一张，照样从格子飞回去（和 macOS 一样），不让窗口直接冒出来、格子突然没了
@@ -497,7 +592,7 @@ function createGenieController({ getWindows, screen, win32, store, getScale, ref
     };
   }
 
-  return { park: parkAll, zoom, expandFromTray, minimize, stageMove, restore, onNativeMinimize, onReady, onDone, onDockMetrics, onDockTileShown, syncSystemAnimation, shutdown, prune, toDip };
+  return { minimizeAllToApps, restoreAllFromApps, holdSysWhile, clearSoon, park: parkAll, zoom, expandFromTray, minimize, stageMove, restore, onNativeMinimize, onReady, onDone, onDockMetrics, onDockTileShown, syncSystemAnimation, shutdown, prune, toDip };
 }
 
 module.exports = { createGenieController };
