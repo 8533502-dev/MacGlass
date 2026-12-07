@@ -32,12 +32,47 @@ function isSensitiveTypes(list) {
     return s.includes('excludeclipboardcontentfrommonitorprocessing') || s.includes('canincludeinclipboardhistory') || s.includes('clipboard viewer ignore');
   });
 }
-async function isSensitive() { return isSensitiveTypes(await types()); }
+async function isSensitive() {
+  try {
+    if (!legacy && typeof clipboard.has === 'function') {
+      const osFmts = [
+        'electron application/osclipboard;format="ExcludeClipboardContentFromMonitorProcessing"',
+        'electron application/osclipboard;format="Clipboard Viewer Ignore"',
+        'electron application/osclipboard;format="CanIncludeInClipboardHistory"',
+      ];
+      for (const f of osFmts) {
+        try { if (await clipboard.has(f)) return true; } catch { }
+      }
+    }
+  } catch { }
+  return isSensitiveTypes(await types());
+}
 function hasFilesTypes(list) {
   return (list || []).some((x) => {
     const s = String(x).toLowerCase();
     return s.includes('filename') || s.includes('shell idlist') || s === 'text/uri-list';
   });
+}
+// 极速检查剪贴板里有没有文件：优先走 clipboard.has() 只问格式列表不读数据载荷（< 1ms），绝不像 clipboard.read() 那样把大截图整张读进内存
+async function hasFiles() {
+  try {
+    if (typeof clipboard.availableFormats === 'function') {
+      return hasFilesTypes(clipboard.availableFormats().map(String));
+    }
+    if (typeof clipboard.has === 'function') {
+      const fmts = [
+        'text/uri-list',
+        'electron application/osclipboard;format="FileNameW"',
+        'electron application/osclipboard;format="FileName"',
+        'electron application/osclipboard;format="Shell IDList Array"',
+      ];
+      for (const f of fmts) {
+        try { if (await clipboard.has(f)) return true; } catch { }
+      }
+      return false;
+    }
+    return hasFilesTypes(await types());
+  } catch { return false; }
 }
 async function readImage() {
   try {
@@ -47,8 +82,12 @@ async function readImage() {
       const t = (it.types || []).find((x) => /^image\//i.test(x));
       if (!t) continue;
       const b = await it.getType(t);
-      if (b && typeof b.arrayBuffer === 'function') return nativeImage.createFromBuffer(Buffer.from(await b.arrayBuffer()));
-      if (b && typeof b.isEmpty === 'function') return b;
+      if (b && typeof b.arrayBuffer === 'function') {
+        const img = nativeImage.createFromBuffer(Buffer.from(await b.arrayBuffer()));
+        if (img && !img.isEmpty()) return img;
+      } else if (b && typeof b.isEmpty === 'function' && !b.isEmpty()) {
+        return b;
+      }
     }
   } catch { }
   return nativeImage.createEmpty();
@@ -62,4 +101,4 @@ async function writeImage(img) {
   } catch { return false; }
 }
 
-module.exports = { readText, writeText, types, isSensitive, isSensitiveTypes, hasFilesTypes, readImage, writeImage };
+module.exports = { readText, writeText, types, isSensitive, isSensitiveTypes, hasFilesTypes, hasFiles, readImage, writeImage };

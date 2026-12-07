@@ -168,11 +168,11 @@
   document.addEventListener('mousedown', (e) => {
     const inMenu = e.target.closest('.lp-menu');
     if (open && !inMenu) {
-      // 点菜单外面：只收菜单
+      // 点菜单外面：只收菜单；仅左键关闭时吞掉紧随其后的 click，右键直接换开新菜单时不留脏标志
       hide();
       e.preventDefault();
       e.stopImmediatePropagation();
-      swallowClick = true;
+      if (e.button === 0) swallowClick = true;
       if (e.button !== 2) return;
     }
     if (inMenu) { e.stopImmediatePropagation(); return; } // 菜单里按下：不让启动台当成拖动翻页 / 长按

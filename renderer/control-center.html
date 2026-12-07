@@ -66,7 +66,8 @@
         0 0 0 0.5px var(--cc-panel-edge),
         0 3px 8px rgba(0, 0, 0, 0.3);
       transform-origin: 85% 0;
-      transition: height 0.36s var(--smooth);
+      will-change: transform, opacity;
+      transition: height 0.32s var(--smooth);
     }
     body.theme-light .cc-root { box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.9), 0 0 0 0.5px var(--cc-panel-edge), 0 3px 8px rgba(0, 0, 0, 0.12); }
     .cc-root.opening { animation: ccDrop 0.32s var(--spring); }
@@ -106,7 +107,16 @@
     svg.g { width: 100%; height: 100%; display: block; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 
     /* ---------- 主网格 ---------- */
-    .cc-main { transition: opacity 0.2s var(--smooth), transform 0.32s var(--spring), filter 0.2s; }
+    .cc-main {
+      transition: opacity 0.2s var(--smooth), transform 0.3s var(--spring);
+      will-change: transform, opacity;
+      max-height: calc(100vh - 42px);
+      overflow-y: auto;
+      overflow-x: hidden;
+      padding: 7px 7px 2px;
+      margin: -7px -7px 0;
+    }
+    .cc-main::-webkit-scrollbar { width: 0; height: 0; }
     .cc-root.detail-open .cc-main { opacity: 0; transform: scale(0.94); pointer-events: none; }
     .cc-grid {
       display: grid;
@@ -161,19 +171,47 @@
     .pill .circle { width: 32px; height: 32px; }
     .pill > div:last-child { min-width: 0; }
 
-    /* 1×1 小开关 */
+    /* 性能加速条形模块（左点击切加速，右按钮安全整理内存） */
+    .perf-pill { padding: 0 10px 0 12px; display: flex; align-items: center; gap: 9px; cursor: pointer; }
+    .perf-pill .circle { width: 32px; height: 32px; }
+    .perf-pill.on .circle {
+      background: #30d158;
+      color: #fff;
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), 0 1px 4px rgba(24, 150, 62, 0.38);
+    }
+    body.theme-light .perf-pill.on .circle { background: #28cd41; }
+    .perf-text { flex: 1; min-width: 0; }
+    .perf-trim-btn {
+      appearance: none; flex-shrink: 0;
+      height: 26px; padding: 0 10px; border-radius: 99px;
+      border: 1px solid var(--cc-mod-line);
+      background: var(--cc-circle);
+      color: var(--cc-label);
+      font: 600 11px var(--font-ui);
+      transition: background 0.15s, color 0.15s, transform 0.2s var(--spring);
+      white-space: nowrap;
+    }
+    .perf-trim-btn:hover { background: var(--cc-mod-hover); }
+    .perf-trim-btn:active { transform: scale(0.93); }
+    .perf-trim-btn.done { background: rgba(48, 209, 88, 0.22); color: #30d158; border-color: rgba(48, 209, 88, 0.35); }
+    body.theme-light .perf-trim-btn.done { background: rgba(40, 205, 65, 0.16); color: #1b8f34; border-color: rgba(40, 205, 65, 0.3); }
+    .perf-trim-btn:disabled { opacity: 0.6; }
+
+    /* 快捷开关：照 macOS 2×1 控制模块——左边圆形图标，右边名称 + 状态，两列排齐 */
     .tile {
       display: flex;
-      flex-direction: column;
+      flex-direction: row;
       align-items: center;
-      justify-content: center;
-      gap: 4px;
-      padding: 4px 3px;
+      justify-content: flex-start;
+      gap: 9px;
+      padding: 0 10px 0 11px;
       cursor: pointer;
     }
-    .tile .circle { width: 28px; height: 28px; }
+    .tile .circle { width: 30px; height: 30px; }
     .tile .circle svg.g { width: 15px; height: 15px; }
-    .tile .label { font-size: 10.5px; font-weight: 500; max-width: 100%; text-align: center; }
+    .tile-text { min-width: 0; flex: 1; }
+    .tile .label { font-size: 12px; font-weight: 600; text-align: left; }
+    .tile .sub:empty { display: none; }
     .mod.press:hover, .tile:hover, .pill:hover { background: var(--cc-mod-hover); }
 
     /* ---------- 滑块模块 ---------- */
@@ -373,13 +411,135 @@
     .join-err { font-size: 11px; color: #ff6961; padding: 0 6px 6px 41px; }
     .detail-panel { display: none; }
     .detail-panel.show { display: flex; }
+    .scene-strip {
+      margin-top: 8px;
+      height: 40px;
+      padding: 0 9px 0 12px;
+      border-radius: 15px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .scene-strip .scene-title { font-size: 11.5px; font-weight: 600; color: var(--cc-sub); white-space: nowrap; }
+    .scene-pills { display: flex; gap: 5px; flex: 1; justify-content: flex-end; }
+    .scene-pill {
+      appearance: none;
+      border: 1px solid var(--cc-mod-line);
+      background: var(--cc-track);
+      color: var(--cc-label);
+      font: 500 11.5px var(--font-ui);
+      height: 24px;
+      padding: 0 11px;
+      border-radius: 99px;
+      cursor: pointer;
+      transition: background 0.15s, color 0.15s, border-color 0.15s;
+    }
+    .scene-pill:hover { background: var(--cc-mod-hover); }
+    .scene-pill.on { background: var(--accent-blue); color: #fff; border-color: transparent; }
+
+    /* 可编辑控制中心：拖拽排序 + 显隐模块 */
+    .cc-strips { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+    .cc-strip-item { position: relative; transition: transform 0.18s var(--spring), opacity 0.16s ease; }
+    .cc-strip-item.cc-hidden, .cc-tile-item.cc-hidden { display: none !important; }
+    .cc-tiles-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      grid-auto-rows: 52px;
+      gap: 8px;
+    }
+    .cc-strip-item .slider-mod, .cc-strip-item .media, .cc-strip-item .perf-pill { height: 60px; }
+    .cc-strip-item .scene-strip { margin-top: 0; }
+    /* 编辑态（照 iOS / macOS 编辑控制中心）：模块不加虚线框，左上角一个灰色「−」，拖动排序 */
+    body.cc-editing .cc-strip-item, body.cc-editing .cc-tile-item { cursor: grab; }
+    body.cc-editing .cc-strip-item.cc-dragging, body.cc-editing .cc-tile-item.cc-dragging {
+      opacity: 0.4; transform: scale(0.97);
+    }
+    body.cc-editing .cc-strip-item.cc-drop-over > .mod, body.cc-editing .cc-tile-item.cc-drop-over {
+      box-shadow: inset 0 0 0 2px var(--accent-blue), 0 0 0 3px rgba(10, 132, 255, 0.22);
+    }
+    body.cc-editing .cc-hero { pointer-events: none; }
+    .cc-hide-btn {
+      position: absolute; top: -8px; left: -8px; z-index: 9;
+      width: 18px; height: 18px; border-radius: 50%; border: none; padding: 0;
+      background: rgba(118, 118, 128, 0.92); color: #fff;
+      display: none; align-items: center; justify-content: center;
+      box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.3), 0 2px 5px rgba(0, 0, 0, 0.3);
+      font-size: 0; cursor: pointer;
+      transition: transform 0.18s var(--spring), background 0.15s;
+    }
+    .cc-hide-btn::before { content: ''; width: 8px; height: 2px; border-radius: 1px; background: currentColor; }
+    body.theme-light .cc-hide-btn { background: rgba(142, 142, 147, 0.95); }
+    body.cc-editing .cc-hide-btn { display: flex; }
+    .cc-hide-btn:hover { background: #ff453a; transform: scale(1.08); }
+    #btn-cc-add-ctrl { display: none; padding-left: 5px; }
+    body.cc-editing #btn-cc-add-ctrl { display: inline-flex; order: 3; }
+    #btn-cc-add-ctrl .plus {
+      width: 18px; height: 18px; border-radius: 50%; background: var(--accent-blue); color: #fff;
+      display: flex; align-items: center; justify-content: center;
+    }
+    #btn-cc-add-ctrl .plus svg.g { width: 10px; height: 10px; stroke-width: 3; }
+    /* 编辑态底栏只留「重置」和「完成」 */
+    body.cc-editing #btn-lock, body.cc-editing #btn-spotlight, body.cc-editing #btn-settings, body.cc-editing #btn-quit { display: none; }
+    body.cc-editing #btn-cc-reset { order: 1; }
+    body.cc-editing .cc-footer .spacer { order: 2; }
+    body.cc-editing #btn-cc-edit { order: 4; padding: 0 16px; }
+    .fbtn.edit-on { background: var(--accent-blue); color: #fff; border-color: transparent; }
+    #btn-cc-reset { display: none; }
+    body.cc-editing #btn-cc-reset { display: inline-flex; }
+
+    /* ---------- 控制库（+ 添加控制，1:1 macOS Sequoia / iOS 18） ---------- */
+    .gal-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .gal-back {
+      height: 24px; padding: 0 10px; border-radius: 99px;
+      border: 1px solid var(--cc-mod-line); background: var(--cc-circle); color: var(--cc-label);
+      font: 600 11.5px var(--font-ui); cursor: pointer;
+    }
+    .gal-back:hover { background: var(--accent-blue); color: #fff; border-color: transparent; }
+    .gal-search {
+      width: 100%; height: 30px; border-radius: 10px; padding: 0 10px;
+      border: 1px solid var(--cc-mod-line); background: var(--cc-track); color: var(--cc-label);
+      font: 500 12px var(--font-ui); outline: none;
+    }
+    .gal-search:focus { border-color: var(--accent-blue); box-shadow: 0 0 0 2px rgba(10, 132, 255, 0.28); }
+    .gal-scroll {
+      display: flex; flex-direction: column; gap: 12px;
+      max-height: 520px; overflow-y: auto; margin: 0 -6px; padding: 6px 6px 2px;
+    }
+    .gal-scroll::-webkit-scrollbar { width: 0; }
+    .gal-cat-title { font-size: 11px; font-weight: 600; color: var(--cc-sub); margin: 0 2px 6px; }
+    /* 控制库里每一项就是它加进控制中心后的样子（2×1 模块），右上角一个 + / ✓ 角标，不挤占文字 */
+    .gal-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); grid-auto-rows: 48px; gap: 8px; }
+    .gal-card {
+      position: relative;
+      display: flex; align-items: center; gap: 9px; padding: 0 10px 0 10px; border-radius: 16px;
+      background: var(--cc-mod); border: 1px solid var(--cc-mod-line); box-shadow: inset 0 1px 0 var(--cc-mod-hi);
+      cursor: pointer; transition: background 0.14s, transform 0.18s var(--spring);
+      min-width: 0;
+    }
+    .gal-card:hover { background: var(--cc-mod-hover); }
+    .gal-card:active { transform: scale(0.97); }
+    .gal-card .circle { width: 28px; height: 28px; }
+    .gal-card .circle svg.g { width: 15px; height: 15px; }
+    .gal-card.added .circle { background: var(--accent-blue); color: #fff; }
+    .gal-name { flex: 1; min-width: 0; font-size: 12px; font-weight: 600; color: var(--cc-label); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .gal-badge {
+      position: absolute; top: -5px; right: -5px;
+      width: 18px; height: 18px; border-radius: 50%;
+      display: flex; align-items: center; justify-content: center;
+      background: rgba(118, 118, 128, 0.92); color: #fff;
+      box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.3), 0 2px 5px rgba(0, 0, 0, 0.28);
+    }
+    .gal-badge svg.g { width: 10px; height: 10px; stroke-width: 3; }
+    body.theme-light .gal-badge { background: rgba(142, 142, 147, 0.95); }
+    .gal-card.added .gal-badge { background: var(--accent-blue); }
   </style>
 </head>
 <body>
   <div id="cc-root" class="cc-root opening">
     <div class="cc-bd" id="cc-bd"></div>
     <div class="cc-main">
-      <div class="cc-grid">
+      <div class="cc-grid cc-hero">
         <!-- 网络：Windows 没给 Wi-Fi/蓝牙开关的接口，点了打开对应的 Windows 设置 -->
         <div class="mod w2 h2 conn">
           <div id="row-wifi" class="conn-row" data-detail="wifi">
@@ -392,7 +552,7 @@
           </div>
           <div id="row-share" class="conn-row" data-open="ms-settings:crossdevice">
             <div class="circle" data-icon="airdrop"></div>
-            <div><div class="label">隔空投送</div><div class="sub">附近共享</div></div>
+            <div><div class="label">就近共享</div><div class="sub">Windows 共享</div></div>
           </div>
         </div>
 
@@ -401,60 +561,98 @@
           <div><div class="label">专注模式</div><div id="focus-sub" class="sub">关闭</div></div>
         </div>
 
-        <div id="btn-stage" class="mod tile press">
-          <div class="circle" data-icon="stage"></div>
-          <div class="label">台前调度</div>
-        </div>
-        <div id="btn-theme" class="mod tile press">
+        <div id="btn-theme" class="mod w2 pill press" title="切换深色 / 浅色外观">
           <div class="circle" data-icon="appearance"></div>
-          <div id="theme-label" class="label">深色模式</div>
+          <div><div id="theme-label" class="label">深色模式</div><div id="theme-sub" class="sub">开</div></div>
         </div>
-
-        <div id="mod-display" class="mod w4 slider-mod">
-          <div class="slider-head" data-detail="display"><span>显示器</span><span id="bright-hint" class="hint"></span></div>
-          <div id="bright-slider" class="slider" tabindex="0" role="slider" aria-label="亮度">
-            <div class="fill"></div><div class="knob"></div>
-            <div class="glyph" data-icon="sun"></div>
-          </div>
-        </div>
-
-        <div id="mod-sound" class="mod w4 slider-mod">
-          <div class="slider-head" data-detail="sound"><span>声音</span><span id="vol-hint" class="hint"></span></div>
-          <div id="vol-slider" class="slider" tabindex="0" role="slider" aria-label="音量">
-            <div class="fill"></div><div class="knob"></div>
-            <div id="vol-glyph" class="glyph" data-icon="speaker" title="静音"></div>
-          </div>
-        </div>
-
-        <div id="mod-media" class="mod w4 media idle">
-          <div id="cc-art" class="art"><img id="cc-album" alt="" /><span data-icon="note" style="width:20px;height:20px"></span></div>
-          <div class="media-text">
-            <div id="cc-media-title" class="label">未在播放</div>
-            <div id="cc-media-artist" class="sub">网易云 / QQ 音乐 / Spotify</div>
-          </div>
-          <div class="transport">
-            <button class="tbtn" data-media="prev" title="上一曲" data-icon="prev"></button>
-            <button id="btn-playpause" class="tbtn big" data-media="playpause" title="播放/暂停" data-icon="play"></button>
-            <button class="tbtn" data-media="next" title="下一曲" data-icon="next"></button>
-          </div>
-        </div>
-
-        <div id="btn-taskbar" class="mod tile press"><div class="circle" data-icon="taskbar"></div><div class="label">隐藏任务栏</div></div>
-        <div id="btn-quicklook" class="mod tile press"><div class="circle" data-icon="eye"></div><div class="label">空格预览</div></div>
-        <div id="btn-autohide" class="mod tile press"><div class="circle" data-icon="dock"></div><div class="label">Dock 避让</div></div>
-        <div id="btn-hotcorners" class="mod tile press"><div class="circle" data-icon="corners"></div><div class="label">触发角</div></div>
-
-        <div id="btn-traffic" class="mod tile press" title="在每个窗口左上角加 macOS 的红黄绿按钮：红 = 关闭，黄 = 最小化，绿 = 放大（停在绿色上可分屏）"><div class="circle" data-icon="traffic"></div><div class="label">红黄绿按钮</div></div>
-        <div id="btn-widgets" class="mod tile press"><div class="circle" data-icon="widgets"></div><div class="label">桌面小组件</div></div>
-        <div id="btn-autostart" class="mod tile press"><div class="circle" data-icon="power"></div><div class="label">开机自启</div></div>
-        <div id="btn-screenshot" class="mod tile press"><div class="circle" data-icon="screenshot"></div><div class="label">截屏</div></div>
       </div>
+
+      <div id="cc-strips" class="cc-strips">
+        <div class="cc-strip-item" data-strip="display" data-strip-label="显示器">
+          <button class="cc-hide-btn" data-hide-strip="display" title="移除">−</button>
+          <div id="mod-display" class="mod slider-mod">
+            <div class="slider-head" data-detail="display"><span>显示器</span><span id="bright-hint" class="hint"></span></div>
+            <div id="bright-slider" class="slider" tabindex="0" role="slider" aria-label="亮度">
+              <div class="fill"></div><div class="knob"></div>
+              <div class="glyph" data-icon="sun"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="cc-strip-item" data-strip="sound" data-strip-label="声音">
+          <button class="cc-hide-btn" data-hide-strip="sound" title="移除">−</button>
+          <div id="mod-sound" class="mod slider-mod">
+            <div class="slider-head" data-detail="sound"><span>声音</span><span id="vol-hint" class="hint"></span></div>
+            <div id="vol-slider" class="slider" tabindex="0" role="slider" aria-label="音量">
+              <div class="fill"></div><div class="knob"></div>
+              <div id="vol-glyph" class="glyph" data-icon="speaker" title="静音"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="cc-strip-item" data-strip="media" data-strip-label="正在播放">
+          <button class="cc-hide-btn" data-hide-strip="media" title="移除">−</button>
+          <div id="mod-media" class="mod media idle">
+            <div id="cc-art" class="art"><img id="cc-album" alt="" /><span data-icon="note" style="width:20px;height:20px"></span></div>
+            <div class="media-text">
+              <div id="cc-media-title" class="label">未在播放</div>
+              <div id="cc-media-artist" class="sub">网易云 / QQ 音乐 / Spotify</div>
+            </div>
+            <div class="transport">
+              <button class="tbtn" data-media="prev" title="上一曲" data-icon="prev"></button>
+              <button id="btn-playpause" class="tbtn big" data-media="playpause" title="播放/暂停" data-icon="play"></button>
+              <button class="tbtn" data-media="next" title="下一曲" data-icon="next"></button>
+            </div>
+          </div>
+        </div>
+
+        <div class="cc-strip-item" data-strip="perf" data-strip-label="性能加速">
+          <button class="cc-hide-btn" data-hide-strip="perf" title="移除">−</button>
+          <div id="btn-perf" class="mod perf-pill press" title="开启后插电切高性能电源并降低后台开销；进入全屏游戏时默认自动开启">
+            <div class="circle" data-icon="bolt"></div>
+            <div class="perf-text">
+              <div class="label">性能加速</div>
+              <div id="perf-sub" class="sub">就绪 · 全屏游戏自动开启</div>
+            </div>
+            <button id="btn-perf-trim" class="perf-trim-btn" title="温和释放闲置内存，不会关闭任何软件">整理内存</button>
+          </div>
+        </div>
+
+        <div class="cc-strip-item" data-strip="tiles" data-strip-label="快捷开关">
+          <div id="cc-tiles-grid" class="cc-tiles-grid">
+            <div id="btn-taskbar" class="mod tile press cc-tile-item" data-tile="taskbar" data-tile-label="隐藏任务栏"><button class="cc-hide-btn" data-hide-tile="taskbar" title="移除">−</button><div class="circle" data-icon="taskbar"></div><div class="tile-text"><div class="label">隐藏任务栏</div><div class="sub tile-sub"></div></div></div>
+            <div id="btn-quicklook" class="mod tile press cc-tile-item" data-tile="quicklook" data-tile-label="空格预览"><button class="cc-hide-btn" data-hide-tile="quicklook" title="移除">−</button><div class="circle" data-icon="eye"></div><div class="tile-text"><div class="label">空格预览</div><div class="sub tile-sub"></div></div></div>
+            <div id="btn-autohide" class="mod tile press cc-tile-item" data-tile="autohide" data-tile-label="Dock 避让"><button class="cc-hide-btn" data-hide-tile="autohide" title="移除">−</button><div class="circle" data-icon="dock"></div><div class="tile-text"><div class="label">Dock 避让</div><div class="sub tile-sub"></div></div></div>
+            <div id="btn-island" class="mod tile press cc-tile-item" data-tile="island" data-tile-label="灵动岛" title="开关顶部灵动岛交互"><button class="cc-hide-btn" data-hide-tile="island" title="移除">−</button><div class="circle" data-icon="island"></div><div class="tile-text"><div class="label">灵动岛</div><div class="sub tile-sub"></div></div></div>
+            <div id="btn-cursor" class="mod tile press cc-tile-item" data-tile="cursor" data-tile-label="高分指针" title="一键切换 4× 超采样高分黑底白边鼠标指针，关闭或退出自动无损恢复原指针"><button class="cc-hide-btn" data-hide-tile="cursor" title="移除">−</button><div class="circle" data-icon="cursor"></div><div class="tile-text"><div class="label">高分指针</div><div class="sub tile-sub"></div></div></div>
+            <div id="btn-widgets" class="mod tile press cc-tile-item" data-tile="widgets" data-tile-label="桌面小组件"><button class="cc-hide-btn" data-hide-tile="widgets" title="移除">−</button><div class="circle" data-icon="widgets"></div><div class="tile-text"><div class="label">桌面小组件</div><div class="sub tile-sub"></div></div></div>
+            <div id="btn-autostart" class="mod tile press cc-tile-item" data-tile="autostart" data-tile-label="开机自启"><button class="cc-hide-btn" data-hide-tile="autostart" title="移除">−</button><div class="circle" data-icon="power"></div><div class="tile-text"><div class="label">开机自启</div><div class="sub tile-sub"></div></div></div>
+            <div id="btn-screenshot" class="mod tile press cc-tile-item" data-tile="screenshot" data-tile-label="截屏"><button class="cc-hide-btn" data-hide-tile="screenshot" title="移除">−</button><div class="circle" data-icon="screenshot"></div><div class="tile-text"><div class="label">截屏</div><div class="sub tile-sub"></div></div></div>
+          </div>
+        </div>
+
+        <div class="cc-strip-item" data-strip="scene" data-strip-label="程序坞场景">
+          <button class="cc-hide-btn" data-hide-strip="scene" title="移除">−</button>
+          <div id="mod-dock-scene" class="mod scene-strip" title="快速切换不同使用场景的程序坞固定应用布局">
+            <span class="scene-title" data-i18n="cc.dockScene">程序坞场景</span>
+            <div class="scene-pills" id="cc-scene-pills">
+              <button class="scene-pill" data-scene="default" data-i18n="scene.default">日常</button>
+              <button class="scene-pill" data-scene="work" data-i18n="scene.work">工作</button>
+              <button class="scene-pill" data-scene="game" data-i18n="scene.game">游戏</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
 
       <div class="cc-footer">
         <button id="btn-lock" class="fbtn icon" title="锁定屏幕" data-icon="lock"></button>
         <button id="btn-spotlight" class="fbtn icon" title="Spotlight" data-icon="search"></button>
+        <button id="btn-cc-edit" class="fbtn" title="自定义控制中心模块顺序与显隐">编辑</button>
+        <button id="btn-cc-reset" class="fbtn" title="恢复控制中心默认布局">重置</button>
+        <button id="btn-cc-add-ctrl" class="fbtn" title="从控制库添加台前调度、调度中心、待办、睡眠等更多控制"><span class="plus" data-icon="plus"></span>添加控制</button>
         <div class="spacer"></div>
-        <button id="btn-settings" class="fbtn"><span data-icon="gear" style="width:13px;height:13px"></span>MacGlass 设置…</button>
+        <button id="btn-settings" class="fbtn"><span data-icon="gear" style="width:13px;height:13px"></span>设置…</button>
         <button id="btn-quit" class="fbtn quit" title="退出 MacGlass 并恢复 Windows 任务栏">退出还原</button>
       </div>
     </div>
@@ -511,8 +709,18 @@
         <div class="sep"></div>
         <div class="row-btn" data-open="ms-settings:bluetooth"><span>蓝牙设置…</span><span class="chev" data-icon="chev"></span></div>
       </div>
+
+      <div id="detail-gallery" class="mod detail-card detail-panel">
+        <div class="gal-head">
+          <div class="detail-title"><div class="circle on" data-icon="plus"></div>添加控制</div>
+          <button id="btn-gal-back" class="gal-back">完成</button>
+        </div>
+        <input id="gal-search" class="gal-search" type="text" placeholder="搜索控制" />
+        <div id="gal-list" class="gal-scroll"></div>
+      </div>
     </div>
   </div>
+  <script src="./i18n.js"></script>
   <script src="./control-center.js"></script>
 </body>
 </html>

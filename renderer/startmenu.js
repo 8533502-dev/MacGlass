@@ -328,7 +328,7 @@ function setView(v) {
   $('v-all').className = 'sm-view' + (v === 'all' ? '' : ' hide-right');
   $('v-search').className = 'sm-view' + (v === 'search' ? '' : ' hide-fade');
 }
-$('btn-all').addEventListener('click', () => { renderAll(); $('all').scrollTop = 0; setView('all'); });
+$('btn-all').addEventListener('click', () => { renderAll(); $('all').scrollTop = 0; $('btn-all').blur(); setView('all'); });
 $('btn-back').addEventListener('click', () => setView('home'));
 $('q').addEventListener('input', () => {
   const v = $('q').value;
@@ -339,6 +339,11 @@ $('q').addEventListener('input', () => {
   setView('search');
 });
 document.addEventListener('keydown', (e) => {
+  // 中文/日文输入法选词期间不拦截 Esc/Enter/方向键；焦点不在搜索框且开始打中文（Process）时先聚焦搜索框
+  if (e.isComposing || e.keyCode === 229) {
+    if (document.activeElement !== $('q') && !e.ctrlKey && !e.altKey && !e.metaKey) $('q').focus();
+    return;
+  }
   if (e.key === 'Escape') {
     if ($('menu').classList.contains('show')) { hideMenu(); return; }
     if ($('q').value) { $('q').value = ''; setView('home'); return; }
@@ -352,7 +357,7 @@ document.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') { openResult(sel); e.preventDefault(); return; }
   }
   // 直接打字就搜（焦点不在输入框时）
-  if (document.activeElement !== $('q') && e.key.length === 1 && !e.ctrlKey && !e.altKey && !e.metaKey) $('q').focus();
+  if (document.activeElement !== $('q') && (e.key.length === 1 || e.key === 'Process') && !e.ctrlKey && !e.altKey && !e.metaKey) $('q').focus();
 });
 
 // ---------- 打开 ----------
@@ -487,15 +492,15 @@ async function buildVib(info) {
 }
 function syncVib() {
   const p = $('panel');
-  p.style.setProperty('--vx', `${Math.round(window.screenX - (screen.left || 0) + p.offsetLeft)}px`);
-  p.style.setProperty('--vy', `${Math.round(window.screenY - (screen.top || 0) + p.offsetTop)}px`);
+  p.style.setProperty('--vx', `${Math.round(window.screenX - (screen.availLeft != null ? screen.availLeft : 0) + p.offsetLeft)}px`);
+  p.style.setProperty('--vy', `${Math.round(window.screenY - (screen.availTop != null ? screen.availTop : 0) + p.offsetTop)}px`);
 }
 
 // ---------- 打开 / 关上 ----------
 async function refreshData() {
   try { state = await ms.getState(); } catch { }
   try { recent = (await ms.startRecent()) || []; } catch { recent = []; }
-  if (!localFiles.length) { try { const f = await ms.listLocalFiles(); localFiles = Array.isArray(f) ? f : []; } catch { } }
+  try { const f = await ms.listLocalFiles(); if (Array.isArray(f)) localFiles = f; } catch { }
   // Windows 没记最近打开的文件（隐私设置里关了）：用桌面 / 文档 / 下载里最近改过的文件
   // 快捷方式（.lnk / .url）是应用入口，不算「最近的文件」（以前推荐里一排「xxx.lnk」白纸图标）
   if (!recent.length) recent = localFiles.filter((f) => f && !f.isDir && f.mtime && !/\.(lnk|url)$/i.test(f.name || '')).map((f) => ({ name: f.name, path: f.path, mtime: typeof f.mtime === 'number' ? f.mtime : Date.parse(f.mtime) || 0 })).sort((a, b) => b.mtime - a.mtime).slice(0, 6);

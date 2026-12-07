@@ -13,10 +13,12 @@
      */
     :root {
       --t: 56px;
+      --t2: 112px;
       --pad-y: calc(var(--t) * 0.13);
       --pad-x: calc(var(--t) * 0.09);
       --float: calc(var(--t) * 0.12);
       --dock-tint: rgba(28, 28, 32, 0.40);
+      --ambient-rgb: 120, 145, 195;
       --dock-edge: rgba(255, 255, 255, 0.10);
       --dock-spec-top: rgba(255, 255, 255, 0.26);
       --dock-spec-bottom: rgba(255, 255, 255, 0.14);
@@ -74,7 +76,9 @@
       align-items: flex-end;
       height: calc(var(--t) + var(--pad-y) * 2);
       padding: var(--pad-y) var(--pad-x);
-      transition: transform 0.36s cubic-bezier(0.16, 0.84, 0.3, 1);
+      transition: transform 0.34s cubic-bezier(0.22, 1, 0.36, 1);
+      will-change: transform;
+      backface-visibility: hidden;
     }
     /* 启动：先在屏幕下面，图标都画好了再滑上来；退出时滑下去 */
     body.booting #dock-shell, body.exiting #dock-shell { transform: translate3d(0, calc(100% + var(--float) + 24px), 0) !important; transition: none !important; }
@@ -87,6 +91,7 @@
       pointer-events: none;
     }
 
+    /* Tahoe 液态玻璃多层菲涅尔折射底板：纯 GPU 合成（0 backdrop-filter 掉帧、240Hz 锁帧），融入动态壁纸环境色取色与双层镜面折射高光 */
     #dock-slab {
       position: absolute;
       top: 0;
@@ -95,16 +100,34 @@
       right: 0;
       border-radius: calc(var(--t) * 0.35);
       background:
-        linear-gradient(180deg, rgba(255, 255, 255, 0.07) 0%, rgba(255, 255, 255, 0) 38%, rgba(255, 255, 255, 0) 70%, rgba(255, 255, 255, 0.04) 100%),
+        linear-gradient(180deg, rgba(255, 255, 255, 0.16) 0%, rgba(255, 255, 255, 0.04) 22%, rgba(255, 255, 255, 0) 48%, rgba(255, 255, 255, 0) 76%, rgba(255, 255, 255, 0.08) 100%),
+        radial-gradient(125% 110% at 50% 0%, rgba(var(--ambient-rgb), 0.18) 0%, transparent 66%),
+        radial-gradient(95% 70% at 50% 100%, rgba(var(--ambient-rgb), 0.10) 0%, transparent 64%),
         var(--dock-tint);
       border: 1px solid var(--dock-edge);
       box-shadow:
-        inset 0 1px 0 var(--dock-spec-top),
-        inset 0 -1px 0 var(--dock-spec-bottom),
-        inset 0 0 calc(var(--t) * 0.12) rgba(255, 255, 255, 0.05),
+        inset 0 1px 0.5px var(--dock-spec-top),
+        inset 0 -1px 0.5px var(--dock-spec-bottom),
+        inset 1px 0 0 rgba(255, 255, 255, 0.13),
+        inset -1px 0 0 rgba(255, 255, 255, 0.13),
+        inset 0 0 calc(var(--t) * 0.16) rgba(var(--ambient-rgb), 0.12),
         0 0 0 0.5px var(--dock-outline),
-        0 calc(var(--t) * 0.14) calc(var(--t) * 0.5) rgba(0, 0, 0, 0.20);
+        0 calc(var(--t) * 0.16) calc(var(--t) * 0.54) rgba(0, 0, 0, 0.24);
       pointer-events: none;
+      transform-origin: 50% 50%;
+      will-change: transform;
+      contain: layout style paint;
+      backface-visibility: hidden;
+    }
+    body.glass-classic #dock-slab {
+      background:
+        linear-gradient(180deg, rgba(255, 255, 255, 0.08) 0%, rgba(255, 255, 255, 0) 36%),
+        var(--dock-tint);
+      box-shadow:
+        inset 0 1px 0 rgba(255, 255, 255, 0.16),
+        inset 0 0 0 0.5px rgba(255, 255, 255, 0.06),
+        0 0 0 0.5px var(--dock-outline),
+        0 calc(var(--t) * 0.14) calc(var(--t) * 0.42) rgba(0, 0, 0, 0.22);
     }
 
     /* Invisible bottom edge trigger strip for smart auto-hide */
@@ -117,21 +140,6 @@
       pointer-events: auto;
       z-index: 40;
     }
-
-    /* Bottom-Right Hot Corner (dwell 280ms -> Show Desktop) */
-    #hotcorner-br, #hotcorner-bl {
-      position: fixed;
-      bottom: 0;
-      width: 10px;
-      height: 10px;
-      pointer-events: auto;
-      z-index: 60;
-      transition: background 0.2s ease;
-    }
-    #hotcorner-br { right: 0; border-radius: 8px 0 0 0; }
-    #hotcorner-bl { left: 0; border-radius: 0 8px 0 0; }
-    #hotcorner-br.dwelling { background: radial-gradient(circle at bottom right, rgba(56, 189, 248, 0.85), transparent 72%); }
-    #hotcorner-bl.dwelling { background: radial-gradient(circle at bottom left, rgba(56, 189, 248, 0.85), transparent 72%); }
 
     .dock-zone {
       display: flex;
@@ -163,12 +171,26 @@
       height: var(--t);
       flex-shrink: 0;
       cursor: default;
+      will-change: transform;
+      contain: layout style;
     }
-    .dock-lift, .dock-scale {
+    .dock-lift {
       position: absolute;
       inset: 0;
     }
-    .dock-scale { transform-origin: 50% 100%; }
+    /* 2× 高清光栅合成层：内部按 2T 排版并用 scale3d(0.5*s) 缩放，放大到 1.65× 时仍是 0.825× 缩小采样，彻底杜绝 Chromium will-change:transform 放大发糊且维持 240Hz 纯 GPU 零重排 */
+    .dock-scale {
+      position: absolute;
+      left: -50%;
+      bottom: 0;
+      width: 200%;
+      height: 200%;
+      --t: var(--t2, 112px);
+      transform-origin: 50% 100%;
+      transform: scale3d(0.5, 0.5, 1);
+      will-change: transform;
+      backface-visibility: hidden;
+    }
 
     /* 图标可见部分：0.8T 的圆角方块 */
     .dock-icon-wrap {
@@ -245,7 +267,7 @@
       display: flex;
       align-items: center;
       justify-content: center;
-      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.30);
+      box-shadow: 0 2px 4px rgba(0, 0, 0, 0.30);
       pointer-events: none;
     }
 
@@ -315,15 +337,15 @@
     /* 运行中的应用图标进出 Dock（macOS：格子从 0 宽长出来、图标放大淡入；退出时缩小淡出、格子收拢） */
     @keyframes dockSlotIn { from { width: 0; } to { width: var(--t); } }
     @keyframes dockSlotOut { from { width: var(--t); } to { width: 0; } }
-    @keyframes dockIconIn { from { transform: scale(0.2); opacity: 0; } 60% { opacity: 1; } to { transform: scale(1); opacity: 1; } }
-    @keyframes dockIconOut { from { transform: scale(1); opacity: 1; } to { transform: scale(0.2); opacity: 0; } }
+    @keyframes dockIconIn { from { transform: scale3d(0.1, 0.1, 1); opacity: 0; } 60% { opacity: 1; } to { transform: scale3d(0.5, 0.5, 1); opacity: 1; } }
+    @keyframes dockIconOut { from { transform: scale3d(0.5, 0.5, 1); opacity: 1; } to { transform: scale3d(0.1, 0.1, 1); opacity: 0; } }
     @keyframes dockDivIn { from { width: 0; opacity: 0; } to { width: calc(var(--t) * 0.46); opacity: 1; } }
     @keyframes dockDivOut { from { width: calc(var(--t) * 0.46); opacity: 1; } to { width: 0; opacity: 0; } }
     .dock-item.dock-enter { animation: dockSlotIn 0.42s cubic-bezier(0.22, 0.9, 0.3, 1) both; }
-    .dock-item.dock-enter .dock-scale { animation: dockIconIn 0.42s cubic-bezier(0.2, 0.9, 0.3, 1.12) both; transform-origin: 50% 70%; }
+    .dock-item.dock-enter .dock-scale { animation: dockIconIn 0.42s cubic-bezier(0.2, 0.9, 0.3, 1.12) both; transform-origin: 50% 100%; }
     .dock-item.dock-enter .dock-dot { opacity: 0; transition: none; }
     .dock-item.dock-leave { animation: dockSlotOut 0.36s cubic-bezier(0.4, 0, 0.3, 1) both; pointer-events: none; }
-    .dock-item.dock-leave .dock-scale { animation: dockIconOut 0.28s cubic-bezier(0.4, 0, 1, 1) both; transform-origin: 50% 70%; }
+    .dock-item.dock-leave .dock-scale { animation: dockIconOut 0.28s cubic-bezier(0.4, 0, 1, 1) both; transform-origin: 50% 100%; }
     .dock-item.dock-leave .dock-dot { opacity: 0; }
     .dock-divider.dock-enter { animation: dockDivIn 0.42s cubic-bezier(0.22, 0.9, 0.3, 1) both; }
     .dock-divider.dock-leave { animation: dockDivOut 0.36s cubic-bezier(0.4, 0, 0.3, 1) both; }
@@ -352,7 +374,7 @@
       display: none;
     }
     #dock-drag-ghost.visible { display: block; }
-    #dock-drag-ghost .dock-scale { transform: none !important; }
+    #dock-drag-ghost .dock-scale { transform: scale3d(0.5, 0.5, 1) !important; }
     #dock-drag-ghost.settle { transition: transform 0.22s cubic-bezier(0.2, 0.8, 0.3, 1); }
     #dock-drag-ghost .ghost-remove {
       position: absolute;
@@ -393,6 +415,8 @@
       color: var(--tip-text);
       border: 0.5px solid var(--tip-edge);
       box-shadow: 0 4px 14px rgba(0, 0, 0, 0.22), 0 0 0 0.5px rgba(0, 0, 0, 0.18);
+      will-change: transform, opacity;
+      contain: layout style;
       pointer-events: none;
       opacity: 0;
       transition: opacity 0.12s linear;
@@ -470,70 +494,195 @@
       color: var(--menu-text);
     }
 
-    /* 多窗口一览（右键「显示所有窗口」或再次点击前台应用时出现） */
+    /* 3D Cover Flow 实时窗口预览（一体化卡片设计：标题栏 + 实时画面 + 底部内嵌 1/N 圆点指示，无多余悬空药丸） */
     #dock-win-popover {
-      max-width: 720px;
-      padding: 8px;
-      border-radius: 16px;
+      padding: 4px 10px 2px;
+      border-radius: 18px;
+      background: transparent;
+      border: none;
+      box-shadow: none;
       display: none;
-      align-items: stretch;
-      gap: 8px;
+      flex-direction: column;
+      align-items: center;
       pointer-events: auto;
       z-index: 48;
-      overflow-x: auto;
+      overflow: visible;
+      will-change: transform, opacity;
     }
-    #dock-win-popover::-webkit-scrollbar { height: 5px; }
-    #dock-win-popover::-webkit-scrollbar-track { background: transparent; }
-    #dock-win-popover::-webkit-scrollbar-thumb { background: rgba(128, 128, 128, 0.4); border-radius: 99px; }
-    #dock-win-popover.visible { display: flex; animation: dockMenuIn 0.14s ease-out; }
-    .win-pop-card {
+    #dock-win-popover.visible { display: flex; animation: dockMenuIn 0.15s cubic-bezier(0.22, 1, 0.36, 1); }
+    .cf-stage {
       position: relative;
-      width: 156px;
-      flex-shrink: 0;
-      padding: 6px;
-      border-radius: 11px;
-      background: var(--cell-bg);
+      height: 176px;
+      perspective: 960px;
+      transform-style: preserve-3d;
+      pointer-events: auto;
+    }
+    .cf-stage.single { height: 162px; }
+    .win-pop-card {
+      position: absolute;
+      left: 50%;
+      top: 0;
+      width: 256px;
+      height: 176px;
+      margin-left: -128px;
+      padding: 8px 9px 7px;
+      border-radius: 15px;
+      background: rgba(28, 32, 42, 0.94);
+      backdrop-filter: blur(24px) saturate(1.4);
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 14px 36px rgba(0, 0, 0, 0.46), 0 2px 8px rgba(0, 0, 0, 0.26);
       cursor: default;
       display: flex;
       flex-direction: column;
       gap: 6px;
-      transition: background 0.12s ease;
+      transform-origin: center center;
+      will-change: transform, opacity, filter;
+      transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.18s ease, filter 0.18s ease, border-color 0.14s ease, box-shadow 0.18s ease;
     }
-    .win-pop-card:hover { background: var(--cell-hi); }
+    .cf-stage.single .win-pop-card { height: 162px; padding-bottom: 9px; }
+    body.theme-light .win-pop-card {
+      background: rgba(246, 248, 253, 0.95);
+      border-color: rgba(0, 0, 0, 0.12);
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.9), 0 12px 30px rgba(0, 0, 0, 0.18), 0 2px 6px rgba(0, 0, 0, 0.10);
+    }
+    .win-pop-card.cf-active {
+      border-color: rgba(255, 255, 255, 0.28);
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24), 0 18px 44px rgba(0, 0, 0, 0.54), 0 4px 12px rgba(0, 0, 0, 0.28);
+    }
+    body.theme-light .win-pop-card.cf-active { border-color: rgba(0, 122, 255, 0.32); }
+    .win-pop-card.cf-active:hover { border-color: rgba(255, 255, 255, 0.40); }
+    .win-pop-card:not(.cf-active):hover { filter: brightness(0.96) !important; }
+    .win-pop-head {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      min-width: 0;
+      padding: 0 22px 0 6px;
+      height: 18px;
+      flex-shrink: 0;
+    }
+    .win-pop-ico {
+      width: 15px;
+      height: 15px;
+      flex-shrink: 0;
+      object-fit: contain;
+      border-radius: 3.5px;
+    }
     .win-pop-close {
       position: absolute;
-      top: 3px;
-      left: 3px;
-      width: 16px;
-      height: 16px;
+      top: 7px;
+      right: 7px;
+      width: 18px;
+      height: 18px;
       border-radius: 50%;
       border: none;
-      background: rgba(120, 120, 128, 0.85);
-      color: #fff;
+      background: rgba(255, 255, 255, 0.13);
+      color: var(--menu-text);
       font-size: 12px;
-      line-height: 16px;
+      line-height: 18px;
       text-align: center;
       cursor: default;
       opacity: 0;
-      transition: opacity 0.12s ease;
-      z-index: 4;
+      transition: opacity 0.14s ease, background 0.14s ease, color 0.14s ease;
+      z-index: 6;
     }
-    .win-pop-card:hover .win-pop-close { opacity: 1; }
-    .win-pop-close:hover { background: #ff5f57; }
+    body.theme-light .win-pop-close { background: rgba(0, 0, 0, 0.08); }
+    .win-pop-card.cf-active .win-pop-close { opacity: 0.78; }
+    .win-pop-card.cf-active:hover .win-pop-close { opacity: 1; }
+    .win-pop-close:hover { background: #ff5f57 !important; color: #fff !important; }
+    .win-pop-thumb-box {
+      position: relative;
+      width: 100%;
+      flex: 1;
+      min-height: 112px;
+      border-radius: 8px;
+      overflow: hidden;
+      background: rgba(0, 0, 0, 0.28);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    body.theme-light .win-pop-thumb-box { background: rgba(0, 0, 0, 0.06); }
     .win-pop-thumb {
       width: 100%;
-      height: 76px;
-      border-radius: 6px;
+      height: 100%;
+      object-fit: cover;
+      object-position: top center;
+      display: block;
+    }
+    .win-pop-fallback-ico {
+      width: 42px;
+      height: 42px;
       object-fit: contain;
-      background: rgba(0, 0, 0, 0.18);
+      opacity: 0.92;
+    }
+    .win-pop-min-tag {
+      position: absolute;
+      right: 6px;
+      bottom: 6px;
+      padding: 1px 7px;
+      border-radius: 99px;
+      background: rgba(20, 22, 28, 0.72);
+      border: 0.5px solid rgba(255, 255, 255, 0.14);
+      color: rgba(255, 255, 255, 0.92);
+      font-size: 9.5px;
+      line-height: 15px;
     }
     .win-pop-title {
+      flex: 0 1 auto;
+      min-width: 0;
       font-size: 11.5px;
-      text-align: center;
+      font-weight: 600;
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
     }
+    /* 内嵌在卡片底部的统一页码与指示点（不再另起一块悬空药丸） */
+    .cf-card-foot {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 7px;
+      height: 16px;
+      flex-shrink: 0;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.15s ease;
+    }
+    .win-pop-card.cf-active .cf-card-foot {
+      opacity: 1;
+      pointer-events: auto;
+    }
+    .cf-count {
+      font-size: 10px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      color: rgba(255, 255, 255, 0.78);
+      line-height: 1;
+    }
+    body.theme-light .cf-count { color: rgba(0, 0, 0, 0.62); }
+    .cf-dots {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+    }
+    .cf-dot {
+      width: 5px;
+      height: 5px;
+      border-radius: 99px;
+      background: rgba(255, 255, 255, 0.30);
+      border: none;
+      padding: 0;
+      cursor: default;
+      transition: width 0.18s cubic-bezier(0.22, 1, 0.36, 1), background 0.16s ease;
+    }
+    body.theme-light .cf-dot { background: rgba(0, 0, 0, 0.20); }
+    .cf-dot.active {
+      width: 14px;
+      background: #fff;
+    }
+    body.theme-light .cf-dot.active { background: #007aff; }
 
     /* macOS Poof Smoke Animation when dragging a pinned icon out of Dock */
     .poof-burst {

@@ -209,6 +209,13 @@ async function main() {
     if (dirty) die(`还有没提交的改动，先 git commit 再发布：\n${dirty}`);
   }
 
+  // 改了 C# 没重新编译 bridge：exe 还是旧的，发出去就是旧功能（2026-12-05 真出过：改完 Win 键判断忘了编译）
+  try { execFileSync(process.execPath, [path.join(__dirname, 'bridge-src-hash.js'), '--check'], { stdio: 'pipe' }); }
+  catch (e) { die(String((e.stderr || e.stdout || e.message)).trim()); }
+  // 自动化安全防线：防止全屏游戏被打断、托盘唤醒失效、流畅度退化等同类 bug 复发
+  try { execFileSync(process.execPath, [path.join(__dirname, 'check-safety-guards.js')], { stdio: 'pipe' }); }
+  catch (e) { die(String((e.stderr || e.stdout || e.message)).trim()); }
+
   const creds = dry ? null : loadCreds();
   if (!dry && !creds) die('没找到账号密码：设置环境变量 MACGLASS_USER / MACGLASS_PASSWORD，或在源码根目录放 .macglass-cloud.json');
 

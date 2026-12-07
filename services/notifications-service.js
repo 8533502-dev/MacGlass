@@ -157,10 +157,12 @@ function create(opts) {
       const tmp = path.join(os.tmpdir(), 'mac-glass-wpn');
       try {
         fs.mkdirSync(tmp, { recursive: true });
-        for (const s of ['', '-wal', '-shm']) {
+        // 跳过 -shm（系统常锁住它）；只复制 db 和 -wal 并读写打开临时副本让 SQLite 正常回放 WAL
+        try { fs.unlinkSync(path.join(tmp, 'wpn.db-shm')); } catch { }
+        for (const s of ['', '-wal']) {
           try { fs.copyFileSync(DB_PATH + s, path.join(tmp, 'wpn.db' + s)); } catch { try { fs.unlinkSync(path.join(tmp, 'wpn.db' + s)); } catch { } }
         }
-        db = new DatabaseSync(path.join(tmp, 'wpn.db'), { readOnly: true });
+        db = new DatabaseSync(path.join(tmp, 'wpn.db'));
         return fn(db);
       } catch (e2) {
         log('win-notif', { dbError: String((e2 && e2.message) || e2).slice(0, 120) });
@@ -235,11 +237,13 @@ function create(opts) {
     return parts[parts.length - 1] || aumid;
   }
   function fileOk(p) { try { return Boolean(p) && fs.statSync(p).isFile(); } catch { return false; } }
+  let helperSeq = 0;
   function runHelper(mode, input, outFile) {
     return new Promise((resolve) => {
       if (!fs.existsSync(HELPER_PS1)) return resolve(null);
-      const inFile = path.join(os.tmpdir(), `mg-notif-${mode}-${process.pid}.json`);
-      const out = outFile || path.join(os.tmpdir(), `mg-notif-${mode}-${process.pid}-out.json`);
+      const seq = ++helperSeq;
+      const inFile = path.join(os.tmpdir(), `mg-notif-${mode}-${process.pid}-${seq}.json`);
+      const out = outFile || path.join(os.tmpdir(), `mg-notif-${mode}-${process.pid}-${seq}-out.json`);
       try { fs.writeFileSync(inFile, JSON.stringify(input)); } catch { return resolve(null); }
       try { if (!outFile) fs.unlinkSync(out); } catch { }
       execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', HELPER_PS1, '-Mode', mode, '-In', inFile, '-Out', out],
@@ -281,7 +285,9 @@ function create(opts) {
     }).filter((it) => !resolving.has(it.aumid));
     if (!need.length) return Promise.all(items.map((it) => resolving.get(it.aumid)).filter(Boolean));
     const job = (async () => {
-      const res = (await runHelper('resolve', need)) || [];
+      const rawRes = await runHelper('resolve', need);
+      if (rawRes === null) return; // helper 调用失败，不把空结果缓存 7 天
+      const res = rawRes || [];
       const byId = new Map(res.map((r) => [r.aumid, r]));
       for (const it of need) {
         const r = byId.get(it.aumid) || {};

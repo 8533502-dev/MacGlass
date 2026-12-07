@@ -95,6 +95,8 @@ namespace MacGlassBridge
                 if (!MsIsWindow(h)) { res["reason"] = "gone"; return res; }
                 if (!MsIsIconic(h)) { res["reason"] = "not minimized"; return res; }
                 if (MsIsHung(h)) { res["reason"] = "hung"; return res; }
+                // Qt/微信/QQ/Chromium/Electron/WPF/游戏等自管状态的框架窗口：离屏强行 ShowWindow 还原再最小化容易导致目标软件假死或点不动，直接跳过
+                if (WinFix.ExternalShowUnsafe(h)) { res["reason"] = "unsafe-framework"; return res; }
                 var wp = new WP();
                 wp.length = Marshal.SizeOf(typeof(WP));
                 if (!MsGetWP(h, ref wp)) { res["reason"] = "placement"; return res; }

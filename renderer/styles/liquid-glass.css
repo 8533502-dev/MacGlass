@@ -52,13 +52,14 @@ html, body {
   font-size: 13px;
 }
 
-/* Primary Liquid Glass Surface (GPU-promoted for 120Hz/240Hz compositing) */
+/* Primary Liquid Glass Surface (Tahoe Fresnel Specular, GPU-promoted for 120Hz/240Hz compositing) */
 .liquid-glass {
   background:
-    linear-gradient(180deg, rgba(255, 255, 255, 0.13) 0%, rgba(255, 255, 255, 0.03) 26%, rgba(255, 255, 255, 0.0) 100%),
-    linear-gradient(180deg, rgba(30, 34, 46, 0.88) 0%, rgba(20, 23, 32, 0.93) 100%);
+    linear-gradient(180deg, rgba(255, 255, 255, 0.16) 0%, rgba(255, 255, 255, 0.04) 24%, rgba(255, 255, 255, 0.0) 56%, rgba(255, 255, 255, 0.03) 100%),
+    radial-gradient(110% 70% at 50% 0%, rgba(255, 255, 255, 0.09) 0%, transparent 60%),
+    linear-gradient(180deg, rgba(30, 34, 46, 0.86) 0%, rgba(20, 23, 32, 0.92) 100%);
   border: 1px solid var(--glass-border);
-  box-shadow: var(--glass-specular), var(--glass-shadow);
+  box-shadow: var(--glass-specular), inset 1px 0 0 rgba(255, 255, 255, 0.09), inset -1px 0 0 rgba(255, 255, 255, 0.09), var(--glass-shadow);
   transform: translateZ(0);
   backface-visibility: hidden;
 }

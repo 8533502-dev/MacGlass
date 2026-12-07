@@ -1,8 +1,8 @@
 /* 灵动岛展开页（中枢）：日程 · 待办 · 专注 · 天气 · 系统 · 文件
    黑色灵动岛里一层层的深色卡片，配色用 macOS 深色模式的系统色 */
 .isl-home {
-  --hub-w: 780px;
-  --hub-h: 470px;
+  --hub-w: min(780px, calc(100vw - 24px));
+  --hub-h: min(470px, calc(100vh - 56px));
   --c-red: #ff453a; --c-orange: #ff9f0a; --c-yellow: #ffd60a; --c-green: #30d158;
   --c-mint: #63e6e2; --c-teal: #40c8e0; --c-blue: #0a84ff; --c-indigo: #5e5ce6; --c-purple: #bf5af2; --c-pink: #ff375f;
   --t1: rgba(255, 255, 255, 0.92); --t2: rgba(255, 255, 255, 0.58); --t3: rgba(255, 255, 255, 0.36);

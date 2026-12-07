@@ -20,7 +20,12 @@ const TEXT_EXTS = new Set([
   '.html', '.css', '.scss', '.xml', '.yml', '.yaml', '.toml', '.ini', '.env', '.log', '.sh', '.ps1', '.bat', '.csv', '.sql', '.rs', '.go', '.java',
 ]);
 
+// 每种命令新开了多少次进程（体检看空闲时有没有东西在不停地开进程：一小时上千次会让杀毒多的电脑隔几秒卡一下）
+const bridgeSpawnCount = new Map();
+function bridgeSpawnStats() { return Object.fromEntries(bridgeSpawnCount); }
 function runBridge(args, timeoutMs = 4000) {
+  const cmd = String((args && args[0]) || '');
+  bridgeSpawnCount.set(cmd, (bridgeSpawnCount.get(cmd) || 0) + 1);
   return new Promise((resolve) => {
     if (!fs.existsSync(BRIDGE_PATH)) {
       return resolve({ error: 'win32-bridge.exe not found' });
@@ -48,41 +53,51 @@ function boost(p) {
   return p;
 }
 
-function createBridgeServer(name) {
+function createBridgeServer(name, { background = false } = {}) {
   let proc = null;
   let buf = '';
   let current = null; // { resolve, timer }
   const queue = [];
   let broken = 0;
+  let brokenAt = 0;
+  const fail = () => { broken++; brokenAt = Date.now(); };
 
+  // 每个进程的事件只管它自己：以前超时重开后，旧进程晚到的 exit 会把新进程的引用清掉（新进程成了没人管的孤儿、
+  // 正在等的请求被判失败），旧进程晚到的输出也会混进新进程的回复里（请求拿到别人的答案）
   function start() {
     if (proc || !fs.existsSync(BRIDGE_PATH)) return;
+    let p;
     try {
-      proc = boost(spawn(BRIDGE_PATH, ['serve'], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true }));
+      p = spawn(BRIDGE_PATH, ['serve'], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
+      // 后台活（桌面图标整理、灵动岛数据）不用高优先级，不和前台的软件、游戏抢 CPU；跟手的那些照旧
+      if (!background) boost(p);
     } catch {
-      proc = null;
       return;
     }
+    proc = p;
     buf = '';
-    proc.stdout.setEncoding('utf8');
-    proc.stdout.on('data', (chunk) => {
+    p.stdout.setEncoding('utf8');
+    p.stdout.on('data', (chunk) => {
+      if (proc !== p) return;
       buf += chunk;
       let idx;
-      while ((idx = buf.indexOf('\u0001END')) >= 0) {
+      while (proc === p && (idx = buf.indexOf('\u0001END')) >= 0) {
         const text = buf.slice(0, idx).trim();
         buf = buf.slice(idx + 4).replace(/^\r?\n/, '');
         finish(text);
       }
     });
-    proc.on('error', () => reset());
-    proc.on('exit', () => { proc = null; if (current) { broken++; finish(null); } });
-    proc.stdin.on('error', () => { });
+    p.on('error', () => { if (proc === p) { reset(); if (current) finish(null); } });
+    p.on('exit', () => { if (proc !== p) return; proc = null; buf = ''; if (current) { fail(); finish(null); } });
+    p.stdin.on('error', () => { });
   }
 
   function reset() {
-    if (proc) { try { proc.kill(); } catch { } }
+    const p = proc;
     proc = null;
-    broken++;
+    buf = '';
+    if (p) { try { p.kill(); } catch { } }
+    fail();
   }
 
   function finish(text) {
@@ -100,14 +115,15 @@ function createBridgeServer(name) {
 
   function pump() {
     if (current || queue.length === 0) return;
-    if (broken >= 3) {
-      // 常驻模式不行就退回老办法
+    // 常驻模式连着坏了 3 次：先退回每次开进程的老办法，30 秒后再试常驻（以前退回去就再也不回来，每 0.5 秒开一个进程）
+    if (broken >= 3 && Date.now() - brokenAt < 30000) {
       const job = queue.shift();
       runBridge(job.args, job.timeoutMs).then((v) => { job.resolve(v); pump(); });
       return;
     }
+    if (broken >= 3) broken = 2; // 再试一次常驻，再坏就又退回 30 秒
     start();
-    if (!proc) { broken = 3; pump(); return; }
+    if (!proc) { broken = 3; brokenAt = Date.now(); pump(); return; }
     const job = queue.shift();
     current = job;
     job.timer = setTimeout(() => {
@@ -145,11 +161,16 @@ const mcRectServer = createBridgeServer('mc-rects');
 const mcCaptureServer = createBridgeServer('mc-capture');
 // 点一下就要有反应的命令（音量、亮度、媒体键、平铺、切桌面、强制退出…）也走常驻进程；唤醒应用和露出桌面会等一会儿，各用一个，不挡别的
 const quickServer = createBridgeServer('quick');
+// 桌面图标排列、小组件压到底层、确认任务栏藏着这类后台活：单独一个进程。以前和音量、亮度、控制中心截背景共用 quick，
+// 资源管理器慢的时候（桌面图标那几个命令要跨进程问它），调音量、开控制中心都跟着等
+const deskServer = createBridgeServer('desk', { background: true });
 const wakeServer = createBridgeServer('wake');
 const revealServer = createBridgeServer('reveal');
 // 灵动岛中枢：系统性能 / 蓝牙电量 / 剪贴板序号（CPU、网速要靠前后两次的差值，必须是同一个常驻进程）
-const hubServer = createBridgeServer('hub');
+const hubServer = createBridgeServer('hub', { background: true });
 // 大写锁定 / 输入法中英文切换（快速查看那个常驻进程的键盘钩子报上来）
+let winMoveHandler = null;
+function setWinMoveHandler(fn) { winMoveHandler = typeof fn === 'function' ? fn : null; }
 let keyStateHandler = null;
 function setKeyStateHandler(fn) { keyStateHandler = typeof fn === 'function' ? fn : null; }
 async function viaServer(server, args, timeoutMs = 4000) {
@@ -226,19 +247,33 @@ async function stopWatchdog() {
   try { if (p.exitCode === null) p.kill(); } catch { }
 }
 
+// 界面是否还在响应（main.js 设置：程序坞窗口卡住时返回 false，心跳就停）
+let watchdogHealthy = () => true;
+function setWatchdogHealth(fn) { if (typeof fn === 'function') watchdogHealthy = fn; }
+
 // origAutoHide：任务栏原来是不是「自动隐藏」（1/0，-1 不知道），守护进程退出时按它恢复
 function startWatchdog(topBarPhysicalPx = 30, origAutoHide = -1) {
   if (watchdogProc || !fs.existsSync(BRIDGE_PATH)) return;
   try {
-    watchdogProc = spawn(BRIDGE_PATH, ['watchdog', String(process.pid), String(Math.round(topBarPhysicalPx)), String(origAutoHide)], {
+    const wp = spawn(BRIDGE_PATH, ['watchdog', String(process.pid), String(Math.round(topBarPhysicalPx)), String(origAutoHide)], {
       detached: true,
-      stdio: 'ignore',
+      stdio: ['pipe', 'ignore', 'ignore'],
       windowsHide: true,
     });
-    boost(watchdogProc);
-    watchdogProc.on('error', () => { watchdogProc = null; });
-    watchdogProc.on('exit', () => { watchdogProc = null; });
-    watchdogProc.unref();
+    watchdogProc = wp;
+    boost(wp);
+    // 心跳：每秒一行。主进程卡住（定时器不走）或界面卡住（watchdogHealthy 返回 false）超过 8 秒，守护进程先把任务栏还回来
+    const beat = setInterval(() => {
+      if (watchdogProc !== wp || !wp.stdin || wp.stdin.destroyed) { clearInterval(beat); return; }
+      let ok = true;
+      try { ok = watchdogHealthy() !== false; } catch { }
+      if (ok) { try { wp.stdin.write('.\n'); } catch { } }
+    }, 1000);
+    try { wp.stdin.on('error', () => { }); } catch { }
+    wp.on('error', () => { clearInterval(beat); if (watchdogProc === wp) watchdogProc = null; });
+    wp.on('exit', () => { clearInterval(beat); if (watchdogProc === wp) watchdogProc = null; });
+    wp.unref();
+    try { wp.stdin.unref && wp.stdin.unref(); } catch { }
   } catch {
     watchdogProc = null;
   }
@@ -339,9 +374,10 @@ async function applyTaskbarVisible(visible, scaleFactor = 1, bottomReserveLogica
   return { ok: true, hidden: taskbarHidden };
 }
 
+// 每 3.5 秒确认一次任务栏还藏着：走常驻的 bridge（以前每次新开一个进程，一小时上千次，杀毒软件多的电脑上隔几秒卡一下）
 async function enforceTaskbarHidden() {
   if (taskbarHidden) {
-    await runBridge(['taskbar', 'hide']);
+    await viaServer(deskServer, ['taskbar', 'hide'], 3000);
   }
 }
 
@@ -446,7 +482,9 @@ function startQuickLookDaemon(onTrigger, onMinimizeStart, onForeground) {
           } else if (msg && msg.event === 'minimize-start' && msg.hwnd && onMinimizeStart) {
             onMinimizeStart(String(msg.hwnd));
           } else if (msg && msg.event === 'foreground' && onForeground) {
-            onForeground(String(msg.hwnd || ''), Boolean(msg.overlay));
+            onForeground(String(msg.hwnd || ''), Boolean(msg.overlay), Boolean(msg.fs));
+          } else if (msg && msg.event === 'win-move' && winMoveHandler) {
+            try { winMoveHandler(msg); } catch { }
           } else if (msg && (msg.event === 'caps' || msg.event === 'ime') && keyStateHandler) {
             try { keyStateHandler(msg); } catch { }
           }
@@ -455,10 +493,13 @@ function startQuickLookDaemon(onTrigger, onMinimizeStart, onForeground) {
         }
       }
     });
+    // 只清自己：快速关开一次，旧进程晚到的 exit 会把新进程的引用清掉，下次再开就多出一个（两个钩子、事件发两遍）
+    const me = quickLookProc;
     quickLookProc.on('error', () => {
-      quickLookProc = null;
+      if (quickLookProc === me) quickLookProc = null;
     });
     quickLookProc.on('exit', () => {
+      if (quickLookProc !== me) return;
       quickLookProc = null;
     });
   } catch {
@@ -466,11 +507,33 @@ function startQuickLookDaemon(onTrigger, onMinimizeStart, onForeground) {
   }
 }
 
-// 桌面鼠标：单击桌面空白处 / 右键桌面空白处（右键会被拦下来，改弹我们的 Mac 样式菜单）
+// 桌面鼠标：单击桌面空白处 / 右键桌面空白处（右键会被拦下来，改弹我们的 Mac 样式菜单），带异常退出指数退避自愈看门狗
 let desktopMouseProc = null;
+let desktopMouseDesired = null;
+let desktopMouseRestartTimer = null;
+let desktopMouseCrashTimes = [];
+
+function scheduleDesktopMouseHeal() {
+  if (!desktopMouseDesired || desktopMouseRestartTimer) return;
+  const now = Date.now();
+  desktopMouseCrashTimes = desktopMouseCrashTimes.filter((t) => now - t < 60000);
+  if (desktopMouseCrashTimes.length >= 5) return; // 1 分钟内连续异常超过 5 次暂停自动拉起，避免死循环
+  desktopMouseCrashTimes.push(now);
+  const delay = Math.min(8000, 1000 * Math.pow(2, desktopMouseCrashTimes.length - 1));
+  desktopMouseRestartTimer = setTimeout(() => {
+    desktopMouseRestartTimer = null;
+    if (desktopMouseDesired && !desktopMouseProc) {
+      const { onEvent, opts } = desktopMouseDesired;
+      startDesktopMouse(onEvent, opts, true);
+    }
+  }, delay);
+}
+
 // opts.barDip：菜单栏高度（逻辑像素）。给了就由这个进程管「窗口不能跑到菜单栏下面」
-function startDesktopMouse(onEvent, opts = {}) {
+function startDesktopMouse(onEvent, opts = {}, isHeal = false) {
   stopDesktopMouse();
+  if (!isHeal) desktopMouseCrashTimes = [];
+  desktopMouseDesired = { onEvent, opts };
   if (!fs.existsSync(BRIDGE_PATH)) return;
   try {
     const args = ['desktop-mouse', String(process.pid)];
@@ -492,10 +555,16 @@ function startDesktopMouse(onEvent, opts = {}) {
         } catch { }
       }
     });
-    proc.on('error', () => { if (desktopMouseProc === proc) desktopMouseProc = null; });
-    proc.on('exit', () => { if (desktopMouseProc === proc) desktopMouseProc = null; });
+    const onUnexpectedEnd = () => {
+      if (desktopMouseProc !== proc) return;
+      desktopMouseProc = null;
+      if (desktopMouseDesired) scheduleDesktopMouseHeal();
+    };
+    proc.on('error', onUnexpectedEnd);
+    proc.on('exit', onUnexpectedEnd);
   } catch {
     desktopMouseProc = null;
+    if (desktopMouseDesired) scheduleDesktopMouseHeal();
   }
 }
 function isDesktopMouseRunning() { return Boolean(desktopMouseProc); }
@@ -507,11 +576,29 @@ function desktopMouseTap(on) {
   desktopMouseTapOn = on;
   if (desktopMouseProc) { try { desktopMouseProc.stdin.write(on ? 'tap 1\n' : 'tap 0\n'); } catch { } }
 }
+function dropMinCover() {
+  if (desktopMouseProc) { try { desktopMouseProc.stdin.write('cover-drop\n'); } catch { } }
+}
+async function recoverTaskbar() {
+  return runBridge(['taskbar-recover'], 4000);
+}
+async function applyMacCursors(curDir, backupPath) {
+  return runBridge(['cursors-apply', String(curDir || ''), String(backupPath || '')], 4000);
+}
+async function restoreMacCursors(backupPath) {
+  return runBridge(['cursors-restore', String(backupPath || '')], 4000);
+}
 function stopDesktopMouse() {
+  desktopMouseDesired = null;
+  if (desktopMouseRestartTimer) {
+    clearTimeout(desktopMouseRestartTimer);
+    desktopMouseRestartTimer = null;
+  }
   if (desktopMouseProc) {
-    try { desktopMouseProc.stdin.end(); } catch { }
-    try { desktopMouseProc.kill(); } catch { }
+    const p = desktopMouseProc;
     desktopMouseProc = null;
+    try { p.stdin.end(); } catch { }
+    try { p.kill(); } catch { }
   }
 }
 function desktopNativeMenu(x, y) {
@@ -596,29 +683,67 @@ async function listTrayApps() {
   return Array.isArray(res) ? res : [];
 }
 
-// 这个应用在 MacGlass 托盘里的图标（按进程号，再按 exe / 进程名）
-function trayIconFor(pid, exePath) {
+// 非公共安装目录（用于同目录多进程软件归并匹配，如 wegame.exe / tgp_daemon.exe、douyin / douyin_tray）
+function safeAppDir(p) {
+  const s = String(p || '').replace(/\//g, '\\').toLowerCase();
+  const i = s.lastIndexOf('\\');
+  if (i <= 0) return '';
+  const d = s.slice(0, i + 1);
+  if (d.split('\\').filter(Boolean).length < 3) return '';
+  if (/^[a-z]:\\windows\\/.test(d)) return '';
+  if (/^[a-z]:\\program files( \(x86\))?\\(common files\\|windowsapps\\)?$/.test(d)) return '';
+  return d;
+}
+
+// 这个应用在 MacGlass 托盘里的图标（按进程号 → 精确路径 → 进程名 → 同安装目录 → 显示名）
+function trayIconFor(pid, exePath, name = '') {
   const icons = trayHostIcons || [];
   const exe = String(exePath || '').toLowerCase();
   const proc = exe ? exe.split(/[\\/]/).pop().replace(/\.exe$/, '') : '';
+  const dir = safeAppDir(exe);
+  const nm = String(name || '').trim().toLowerCase();
   return icons.find((i) => pid && Number(i.pid) === Number(pid))
     || (exe && icons.find((i) => String(i.exePath || '').toLowerCase() === exe))
     || (proc && icons.find((i) => String(i.processName || '').toLowerCase() === proc))
+    || (dir && icons.find((i) => { const d = safeAppDir(i.exePath); return d && (d === dir || d.startsWith(dir) || dir.startsWith(d)); }))
+    || (nm && icons.find((i) => String(i.appName || i.tip || '').trim().toLowerCase() === nm))
     || null;
 }
-// 像用户自己左键点托盘图标那样让软件把窗口拿出来（软件自己显示，窗口状态是对的）
-function wakeViaTray(ic) {
+// 像用户自己左键/双击托盘图标那样让软件把窗口拿出来（wake=true 跳过 700ms 菜单换皮会话，纯唤醒不抢前台）
+function wakeViaTray(ic, button = 'left') {
   const r = trayHostLastRects && trayHostLastRects[ic.id];
   const x = r ? Math.round((r[0] + r[2]) / 2) : 0;
   const y = r ? Math.round(r[3]) : 0;
-  trayClick(ic.id, 'left', x, y, r ? Math.round(r[0]) : x);
-  return { ok: true, how: 'tray' };
+  trayClick(ic.id, button, x, y, r ? Math.round(r[0]) : x, true);
+  return { ok: true, how: `tray-${button}` };
 }
 
 async function wakeApp(pid, name, exePath, hwnd = 0) {
-  const ic = trayHostReady ? trayIconFor(pid, exePath) : null;
-  const res = await viaServer(wakeServer, ['wake-app', String(pid || 0), String(name || ''), String(exePath || ''), String(hwnd || 0)].concat(ic ? ['tray-first'] : []), 8000);
-  if (ic && res && res.how === 'need-tray') return wakeViaTray(ic);
+  const icRaw = trayHostReady ? trayIconFor(pid, exePath, name) : null;
+  // 若该图标是 MacGlass 启动前通过 NIM_MODIFY 捡来的且缺少 Callback，则无法向它发托盘消息，直接跳过托盘阶段走 UIA / 重激活
+  const ic = icRaw && icRaw.hasCallback !== false ? icRaw : null;
+  const effPid = pid || (icRaw && icRaw.pid) || 0;
+  const effExe = exePath || (icRaw && icRaw.exePath) || '';
+  const baseArgs = ['wake-app', String(effPid), String(name || (icRaw && icRaw.appName) || ''), String(effExe), String(hwnd || 0)];
+  const res = await viaServer(wakeServer, baseArgs.concat(ic ? ['tray-first'] : []), 8000);
+  if (ic && res && res.how === 'need-tray') {
+    const checkVisible = async () => {
+      const c = await viaServer(wakeServer, ['has-visible-window', String(effPid), String(effExe)], 2000).catch(() => null);
+      return Boolean(c && c.visible);
+    };
+    // 0) 点击前先确认是否已有可见主窗（避免把开关型软件刚点开又点关）
+    if (await checkVisible()) return { ok: true, how: 'already-visible' };
+    // 1) 先试纯净左键单击托盘图标（微信 / Clash / 飞书等单击即开）
+    wakeViaTray(ic, 'left');
+    await new Promise((r) => setTimeout(r, 280));
+    if (await checkVisible()) return { ok: true, how: 'tray-left' };
+    // 2) 单击没出窗口（WeGame / GameViewer / QQ / Steam / 虎牙 / 雷神 / 网易云等双击托盘打开的软件）：补发标准双击序列
+    wakeViaTray(ic, 'double');
+    await new Promise((r) => setTimeout(r, 450));
+    if (await checkVisible()) return { ok: true, how: 'tray-double' };
+    // 3) 仍未出窗口：回退完整唤醒（热键 / UIA / 重启激活单实例）
+    return viaServer(wakeServer, baseArgs, 8000);
+  }
   return res;
 }
 
@@ -640,6 +765,11 @@ async function killPid(pid) {
 // 动态壁纸截图：bridge 自己截、自己压 JPEG（不占 Electron 主进程）
 async function wallSnap(rect, maxW, outPath) {
   return runBridge(['wall-snap', String(rect.l), String(rect.t), String(rect.r - rect.l), String(rect.b - rect.t), String(maxW || 1600), String(outPath)], 8000);
+}
+
+// 壁纸缩略图 + 明暗：在 bridge 进程里解码（主进程解码 4K 壁纸要卡几百毫秒）
+async function wallThumb(src, outPath, width, screenW, screenH) {
+  return runBridge(['wall-thumb', String(src), String(outPath), String(width || 720), String(Math.round(screenW) || 16), String(Math.round(screenH) || 9)], 8000);
 }
 
 async function desktopWinLayout(rect) {
@@ -778,7 +908,10 @@ function getNowPlaying() {
   });
 }
 
-function scanLocalFiles() {
+// 聚焦搜索用的本地文件列表（桌面、下载、文档 + 往下一层）。异步读：「文档」在 OneDrive / 网络盘上、杀毒软件很重的电脑上，
+// 以前同步读一遍能把主进程卡住零点几秒到几秒，每分钟一次
+async function scanLocalFiles() {
+  const fsp = fs.promises;
   const home = os.homedir();
   const roots = [
     { dir: path.join(home, 'Desktop'), label: '桌面' },
@@ -787,29 +920,27 @@ function scanLocalFiles() {
   ];
   const results = [];
   for (const r of roots) {
-    if (!fs.existsSync(r.dir)) continue;
-    try {
-      const entries = fs.readdirSync(r.dir, { withFileTypes: true });
-      for (const en of entries) {
-        if (en.name.startsWith('.') || en.name === 'desktop.ini') continue;
-        const full = path.join(r.dir, en.name);
-        let mtime = 0;
-        try { mtime = fs.statSync(full).mtimeMs; } catch { }
-        results.push({ name: en.name, path: full, folder: r.label, isDir: en.isDirectory(), mtime });
-        // 1-level nested scan for quick lookup
-        if (en.isDirectory() && results.length < 400) {
-          try {
-            const sub = fs.readdirSync(full, { withFileTypes: true }).slice(0, 25);
-            for (const s of sub) {
-              if (s.name.startsWith('.') || s.name === 'desktop.ini') continue;
-              const sFull = path.join(full, s.name);
-              results.push({ name: s.name, path: sFull, folder: `${r.label}/${en.name}`, isDir: s.isDirectory(), mtime });
-            }
-          } catch { }
-        }
-        if (results.length >= 420) break;
+    let entries;
+    try { entries = await fsp.readdir(r.dir, { withFileTypes: true }); } catch { continue; }
+    for (const en of entries) {
+      if (en.name.startsWith('.') || en.name === 'desktop.ini') continue;
+      const full = path.join(r.dir, en.name);
+      let mtime = 0;
+      try { mtime = (await fsp.stat(full)).mtimeMs; } catch { }
+      results.push({ name: en.name, path: full, folder: r.label, isDir: en.isDirectory(), mtime });
+      // 1-level nested scan for quick lookup
+      if (en.isDirectory() && results.length < 400) {
+        try {
+          const sub = (await fsp.readdir(full, { withFileTypes: true })).slice(0, 25);
+          for (const s of sub) {
+            if (s.name.startsWith('.') || s.name === 'desktop.ini') continue;
+            const sFull = path.join(full, s.name);
+            results.push({ name: s.name, path: sFull, folder: `${r.label}/${en.name}`, isDir: s.isDirectory(), mtime });
+          }
+        } catch { }
       }
-    } catch { }
+      if (results.length >= 420) break;
+    }
   }
   results.sort((a, b) => (b.mtime || 0) - (a.mtime || 0));
   return results.slice(0, 350);
@@ -860,7 +991,7 @@ async function desktopMacLayout(topPx, bottomPx, lastCount = -1, sortBy = '', av
   const args = ['desktop-mac-layout', String(Math.round(topPx)), String(Math.round(bottomPx)), String(lastCount),
     String(sortBy || '-'), String(avoid || '-'), pin ? `${Math.round(pin.x)},${Math.round(pin.y)}` : '-', posFile || '-'];
   // 常驻进程里跑（每次新开进程要 0.1 秒多，新图标会先在左上角闪一下）
-  return viaServer(quickServer, args, 10000);
+  return viaServer(deskServer, args, 10000);
 }
 // 桌面右键「粘贴」：check=true 只看剪贴板里有没有文件
 async function desktopPaste(check = false) {
@@ -869,7 +1000,7 @@ async function desktopPaste(check = false) {
 
 // 保留 Windows 图标布局时：桌面图标的排列区域（每块屏一块，物理像素屏幕坐标）+ 小组件位置
 async function desktopWinFix(rects, avoid) {
-  return sysInfoServer.request(['desktop-win-fix', rects, avoid || '-'], 4000);
+  return deskServer.request(['desktop-win-fix', rects, avoid || '-'], 4000);
 }
 // 菜单栏那一条实际显示的桌面有多亮（物理像素屏幕坐标）：{ luma, frac }，被窗口挡住太多时没有 luma
 async function barLuma(x, y, w, h) {
@@ -877,10 +1008,10 @@ async function barLuma(x, y, w, h) {
 }
 // Mac 式排列：只把桌面图标的排列区域顶边设到菜单栏下面（不挪图标）
 async function desktopWorkAreasSet(rects) {
-  return sysInfoServer.request(['desktop-workareas-set', rects, '-'], 4000);
+  return deskServer.request(['desktop-workareas-set', rects, '-'], 4000);
 }
 async function desktopClearTop(px) {
-  return sysInfoServer.request(['desktop-clear-top', String(Math.round(px))], 4000);
+  return deskServer.request(['desktop-clear-top', String(Math.round(px))], 4000);
 }
 
 // Mac 键位（Alt 当 ⌘）：bridge 的 keys 守护进程装键盘钩子；挂了自动重启（最多 5 次）
@@ -911,8 +1042,11 @@ function startMacKeys(onEvent) {
     });
     proc.on('error', () => { });
     if (proc.stdin) proc.stdin.on('error', () => { });
+    const startedAt = Date.now();
     proc.on('exit', () => {
       if (macKeysProc === proc) macKeysProc = null;
+      // 正常跑过 1 分钟才退的：不算连着崩，重新计数（以前整次运行累计 5 次就再也不重启，Mac 键位、⌘Tab、Win 键全没了）
+      if (Date.now() - startedAt > 60000) macKeysRestarts = 0;
       if (macKeysWanted && macKeysRestarts < 5) {
         macKeysRestarts++;
         setTimeout(() => { if (macKeysWanted) startMacKeys(onEvent); }, 2000);
@@ -1040,6 +1174,7 @@ async function snapMinimized(hwnd) {
 async function hubPerf() { return hubServer.request(['hub-perf'], 4000).catch(() => null); }
 async function hubBt(fresh) { return hubServer.request(['hub-bt', fresh ? 'fresh' : ''], 6000).catch(() => null); }
 async function hubClipSeq() { return hubServer.request(['hub-clipseq'], 1500).catch(() => null); }
+async function hubPrivacy() { return hubServer.request(['hub-privacy'], 2000).catch(() => null); }
 
 async function captureWindow(hwnd) {
   const res = await bridgeAction(['capture-window', String(hwnd)], 4000);
@@ -1060,6 +1195,7 @@ function stopBridgeServers() {
   mcRectServer.stop();
   mcCaptureServer.stop();
   quickServer.stop();
+  deskServer.stop();
   wakeServer.stop();
   hubServer.stop();
   revealServer.stop();
@@ -1089,6 +1225,8 @@ module.exports = {
   hubPerf,
   hubBt,
   hubClipSeq,
+  hubPrivacy,
+  bridgeSpawnStats,
   setReserveTop,
   stopSmtcReader,
   startDesktopMouse,
@@ -1100,6 +1238,8 @@ module.exports = {
   setStoredAutoHideOrig,
   getTaskbarAutoHideOrig,
   runBridge,
+  setWatchdogHealth,
+  setWinMoveHandler,
   startMacKeys,
   stopMacKeys,
   macKeysSend,
@@ -1140,11 +1280,17 @@ module.exports = {
   killPid,
   quitAppFull,
   desktopMouseTap,
+  dropMinCover,
+  recoverTaskbar,
+  applyMacCursors,
+  restoreMacCursors,
+  BRIDGE_PATH,
   arrangeDesktop,
   getSystemInfo,
   focusWindow,
   desktopWinLayout,
   wallSnap,
+  wallThumb,
   minimizeWindow,
   setKeyStateHandler,
   toggleMaximizeWindow,
@@ -1180,10 +1326,32 @@ module.exports = {
   windowRects,
 };
 
+// 性能加速底层 Win32 调用（电源计划 / EcoQoS 效率模式 / 温和内存整理）
+async function perfStatus() {
+  return viaServer(deskServer, ['perf-status'], 4000);
+}
+async function perfPowerSet(mode, savedGuid = '') {
+  const args = ['perf-power-set', String(mode || '')];
+  if (savedGuid) args.push(String(savedGuid));
+  return runBridge(args, 5000);
+}
+async function perfEco(on, pids = []) {
+  const csv = (pids || []).map((x) => Number(x)).filter((n) => Number.isFinite(n) && n > 4).join(',');
+  if (!csv) return { ok: true, applied: 0 };
+  return runBridge(['perf-eco', on ? 'on' : 'off', csv], 5000);
+}
+async function perfTrimMem(excludePid = 0) {
+  return runBridge(['perf-trim-mem', String(excludePid || 0)], 8000);
+}
+module.exports.perfStatus = perfStatus;
+module.exports.perfPowerSet = perfPowerSet;
+module.exports.perfEco = perfEco;
+module.exports.perfTrimMem = perfTrimMem;
+
 // 桌面小组件窗口压回最底层（在所有应用窗口后面，桌面之上）。hwnd 是十进制字符串
 async function zBottom(hwnd, onlyIfNeeded) {
   if (!hwnd || hwnd === '0') return { ok: false };
-  return viaServer(quickServer, onlyIfNeeded ? ['z-bottom', String(hwnd), 'check'] : ['z-bottom', String(hwnd)], 3000);
+  return viaServer(deskServer, onlyIfNeeded ? ['z-bottom', String(hwnd), 'check'] : ['z-bottom', String(hwnd)], 3000);
 }
 module.exports.zBottom = zBottom;
 
@@ -1304,10 +1472,10 @@ function getTrayIcons() {
   return trayHostIcons.slice();
 }
 
-// x, y：图标底边中点的屏幕物理像素；ax：图标左边（菜单左对齐用）
-function trayClick(id, button, x, y, ax) {
+// x, y：图标底边中点的屏幕物理像素；ax：图标左边（菜单左对齐用）；wake=true 时为 Dock/程序唤醒，跳过菜单换皮会话
+function trayClick(id, button, x, y, ax, wake = false) {
   const px = Math.round(Number(x) || 0);
-  return trayHostSend({ cmd: 'click', id: String(id), button: String(button || 'left'), x: px, y: Math.round(Number(y) || 0), ax: ax == null ? px : Math.round(Number(ax) || 0) });
+  return trayHostSend({ cmd: 'click', id: String(id), button: String(button || 'left'), x: px, y: Math.round(Number(y) || 0), ax: ax == null ? px : Math.round(Number(ax) || 0), wake: Boolean(wake) });
 }
 
 function setTrayHostEventHandler(fn) {
@@ -1334,6 +1502,11 @@ function trayPrune() {
   return trayHostSend({ cmd: 'prune' });
 }
 module.exports.trayPrune = trayPrune;
+
+function trayRebroadcast() {
+  return trayHostSend({ cmd: 'rebroadcast' });
+}
+module.exports.trayRebroadcast = trayRebroadcast;
 
 function trayQuitApp(id) {
   return trayHostSend({ cmd: 'quit-app', id: String(id) });
@@ -1426,6 +1599,17 @@ const CC_SYS_CMDS = new Set(['audio-devices', 'audio-set-default', 'wifi-list', 
 async function ccSys(cmd, args) {
   if (!CC_SYS_CMDS.has(cmd)) return { error: 'not allowed' };
   const a = Array.isArray(args) ? args.map((x) => String(x)) : [];
+  // Wi-Fi 密码走标准输入，不放在命令行上（同一用户的别的程序能读到别的进程的命令行）
+  if (cmd === 'wifi-join' && a.length > 1 && a[1]) {
+    if (!fs.existsSync(BRIDGE_PATH)) return { error: 'win32-bridge.exe not found' };
+    return new Promise((resolve) => {
+      const child = execFile(BRIDGE_PATH, [cmd, a[0], '--pwd-stdin'], { timeout: 15000, windowsHide: true }, (err, stdout) => {
+        if (err) return resolve({ error: err.message });
+        try { resolve(JSON.parse((stdout || '').trim() || '{}')); } catch { resolve({ raw: stdout }); }
+      });
+      try { child.stdin.end(a[1] + '\n', 'utf8'); } catch { }
+    });
+  }
   return runBridge([cmd, ...a], cmd === 'wifi-join' ? 15000 : cmd === 'wifi-list' && a[0] === 'scan' ? 6000 : 4000);
 }
 module.exports.ccSys = ccSys;

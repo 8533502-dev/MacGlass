@@ -107,20 +107,27 @@ namespace MacGlassBridge
                         if (capW <= 0 || capH <= 0) return;
                         if (memDC == IntPtr.Zero || bmpW != capW || bmpH != capH)
                         {
-                            if (memDC != IntPtr.Zero) { SelectObject(memDC, oldBmp); DelObject(bmp); DeleteDC(memDC); memDC = IntPtr.Zero; }
+                            if (memDC != IntPtr.Zero) { SelectObject(memDC, oldBmp); DelObject(bmp); DeleteDC(memDC); memDC = IntPtr.Zero; bmp = IntPtr.Zero; bmpW = 0; bmpH = 0; }
                             IntPtr sdc = GetDCx(IntPtr.Zero);
-                            memDC = CreateCompatibleDC(sdc);
-                            var bmi = new BMI { biSize = Marshal.SizeOf(typeof(BMI)), biWidth = capW, biHeight = -capH, biPlanes = 1, biBitCount = 32 };
-                            IntPtr bits;
-                            bmp = CreateDIBSection(sdc, ref bmi, 0, out bits, IntPtr.Zero, 0);
-                            oldBmp = SelectObject(memDC, bmp);
-                            ReleaseDCx(IntPtr.Zero, sdc);
-                            bmpW = capW; bmpH = capH;
+                            if (sdc == IntPtr.Zero) { haveCap = false; return; }
+                            try
+                            {
+                                IntPtr dc = CreateCompatibleDC(sdc);
+                                if (dc == IntPtr.Zero) { haveCap = false; return; }
+                                var bmi = new BMI { biSize = Marshal.SizeOf(typeof(BMI)), biWidth = capW, biHeight = -capH, biPlanes = 1, biBitCount = 32 };
+                                IntPtr bits;
+                                IntPtr b = CreateDIBSection(sdc, ref bmi, 0, out bits, IntPtr.Zero, 0);
+                                if (b == IntPtr.Zero) { DeleteDC(dc); haveCap = false; return; }
+                                memDC = dc; bmp = b;
+                                oldBmp = SelectObject(memDC, bmp);
+                                bmpW = capW; bmpH = capH;
+                            }
+                            finally { ReleaseDCx(IntPtr.Zero, sdc); }
                         }
                         IntPtr scr = GetDCx(IntPtr.Zero);
-                        // SRCCOPY | CAPTUREBLT
-                        haveCap = BitBlt(memDC, 0, 0, capW, capH, scr, capX, capY, 0x00CC0020 | 0x40000000);
-                        ReleaseDCx(IntPtr.Zero, scr);
+                        if (scr == IntPtr.Zero) { haveCap = false; return; }
+                        try { haveCap = BitBlt(memDC, 0, 0, capW, capH, scr, capX, capY, 0x00CC0020 | 0x40000000); }
+                        finally { ReleaseDCx(IntPtr.Zero, scr); }
                     }
                     catch { haveCap = false; }
                     LastCaptureMs = sw.Elapsed.TotalMilliseconds;

@@ -67,32 +67,47 @@ function openSub(row) {
 }
 
 function closeSub() {
+  clearTimeout(subTimer);
+  subTimer = null;
   if (subOwner) subOwner.classList.remove('active');
   subOwner = null;
   subEl.classList.remove('visible');
 }
 
+let closeTimer = null;
+let menuSeq = 0;
 function choose(row) {
   const it = row._item;
-  if (closing || it.disabled) return;
+  if (closing || !it || it.disabled) return;
   if (it.submenu) { openSub(row); return; }
   closing = true;
+  const seq = ++menuSeq;
+  clearTimeout(closeTimer);
   // macOS：选中项闪一下（灭 → 亮），再整个菜单淡出
   row.classList.remove('active');
-  setTimeout(() => row.classList.add('active'), 45);
+  setTimeout(() => { if (seq === menuSeq) row.classList.add('active'); }, 45);
   setTimeout(() => {
+    if (seq !== menuSeq) return;
     menuEl.classList.add('fade-out');
     subEl.classList.add('fade-out');
   }, 90);
-  setTimeout(() => window.macShell.desktopMenuChoose(it.id), 170);
+  closeTimer = setTimeout(() => {
+    closeTimer = null;
+    if (seq === menuSeq) window.macShell.desktopMenuChoose(it.id);
+  }, 170);
 }
 
 function closeNow() {
   if (closing) return;
   closing = true;
+  const seq = ++menuSeq;
+  clearTimeout(closeTimer);
   menuEl.classList.add('fade-out');
   subEl.classList.add('fade-out');
-  setTimeout(() => window.macShell.desktopMenuChoose(null), 90);
+  closeTimer = setTimeout(() => {
+    closeTimer = null;
+    if (seq === menuSeq) window.macShell.desktopMenuChoose(null);
+  }, 90);
 }
 
 // 量尺寸：主菜单、子菜单（取最宽的那个）、子菜单所在行的位置
@@ -117,7 +132,15 @@ function measure() {
 }
 
 let shownAt = 0;
+let lastMeasureKey = '';
+let lastMeasured = null;
+function itemsKey(list) {
+  return (list || []).map((it) => (it.sep ? '-' : `${it.label}|${it.submenu ? it.submenu.length : 0}`)).join(';');
+}
 window.macShell.onDesktopMenuOpen(async (payload) => {
+  menuSeq++;
+  clearTimeout(closeTimer);
+  closeTimer = null;
   shownAt = performance.now();
   closing = false;
   closeSub();
@@ -126,11 +149,34 @@ window.macShell.onDesktopMenuOpen(async (payload) => {
   document.body.classList.toggle('theme-light', payload.theme === 'light');
   items = payload.items || [];
   fill(menuEl, items, 0);
-  layout = await window.macShell.desktopMenuLayout(measure());
+  const k = itemsKey(items);
+  // 若主进程已用缓存尺寸提前把窗口摆到了鼠标位置，且菜单结构一致：0 次 IPC 往返直接首帧瞬弹！
+  if (payload.layout && payload.cachedSize && lastMeasured && lastMeasureKey === k &&
+      Math.abs(lastMeasured.mw - payload.cachedSize.mw) <= 6 &&
+      Math.abs(lastMeasured.mh - payload.cachedSize.mh) <= 6) {
+    layout = payload.layout;
+    menuEl.style.left = `${layout.menuLeft}px`;
+    menuEl.style.top = `${layout.menuTop}px`;
+    menuEl.classList.add('visible', 'anim-in');
+    return;
+  }
+  const sz = measure();
+  lastMeasureKey = k;
+  lastMeasured = sz;
+  if (payload.layout && payload.cachedSize &&
+      Math.abs(sz.mw - payload.cachedSize.mw) <= 6 &&
+      Math.abs(sz.mh - payload.cachedSize.mh) <= 6 &&
+      Math.abs(sz.sw - payload.cachedSize.sw) <= 8) {
+    layout = payload.layout;
+    menuEl.style.left = `${layout.menuLeft}px`;
+    menuEl.style.top = `${layout.menuTop}px`;
+    menuEl.classList.add('visible', 'anim-in');
+    return;
+  }
+  layout = await window.macShell.desktopMenuLayout(sz);
   if (!layout) return;
   menuEl.style.left = `${layout.menuLeft}px`;
   menuEl.style.top = `${layout.menuTop}px`;
-  void menuEl.offsetWidth;
   menuEl.classList.add('visible', 'anim-in');
 });
 

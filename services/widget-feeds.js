@@ -9,9 +9,16 @@ function create({ app, shell, net, nativeImage, store, win32, focusWindow, toggl
   const cache = new Map(); // key -> { t, v }
   const cached = async (key, ttl, fn) => {
     const c = cache.get(key);
-    if (c && Date.now() - c.t < ttl) return c.v;
+    if (c && Date.now() - c.t < ttl) {
+      cache.delete(key);
+      cache.set(key, c);
+      return c.v;
+    }
     const v = await fn();
+    cache.delete(key);
     cache.set(key, { t: Date.now(), v });
+    // 上限 48 条 LRU，避免照片缩略图 base64 无限堆积占满主进程内存
+    while (cache.size > 48) cache.delete(cache.keys().next().value);
     return v;
   };
 
@@ -96,7 +103,7 @@ function create({ app, shell, net, nativeImage, store, win32, focusWindow, toggl
         for (const en of ents) {
           if (en.name.startsWith('.') || en.name === 'desktop.ini') continue;
           const full = path.join(dir, en.name);
-          if (en.isDirectory()) { if (depth < 1) scan(full, depth + 1); continue; }
+          if (en.isDirectory()) { if (depth < 1 && out.length <= 600) scan(full, depth + 1); continue; }
           if (!IMG_EXT.test(en.name)) continue;
           try {
             const st = fs.statSync(full);

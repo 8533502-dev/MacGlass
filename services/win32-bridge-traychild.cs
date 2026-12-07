@@ -102,6 +102,7 @@ namespace MacGlassBridge
                     {
                         try
                         {
+                            if (IsHungAppWindow(kv.Key) || IsHungAppWindow(kv.Value)) continue;
                             CkSetParent(kv.Key, kv.Value);
                             // 回到菜单左上角（相对菜单），大小不变，不抢焦点、不改层级
                             CkSetPos(kv.Key, IntPtr.Zero, 0, 0, 0, 0, 0x0001 /* NOSIZE */ | 0x0004 /* NOZORDER */ | 0x0010 /* NOACTIVATE */);
@@ -124,9 +125,17 @@ namespace MacGlassBridge
                     if (!CkClient(c, out r) || r.R < 4 || r.B < 4) return;
                     const uint f = 0x0002 /* NOMOVE */ | 0x0004 /* NOZORDER */ | 0x0010 /* NOACTIVATE */;
                     CkSetPos(c, IntPtr.Zero, 0, 0, r.R - 1, r.B - 1, f);
-                    var t = new System.Threading.Timer((o) => { try { CkSetPos(c, IntPtr.Zero, 0, 0, r.R, r.B, f); } catch { } }, null, 60, System.Threading.Timeout.Infinite);
-                    lock (gate) keepTimers.Add(t);
-                    if (keepTimers.Count > 8) keepTimers.RemoveAt(0);
+                    System.Threading.Timer t = null;
+                    t = new System.Threading.Timer((o) =>
+                    {
+                        try { if (!IsHungAppWindow(c)) CkSetPos(c, IntPtr.Zero, 0, 0, r.R, r.B, f); } catch { }
+                        finally { try { if (t != null) t.Dispose(); } catch { } }
+                    }, null, 60, System.Threading.Timeout.Infinite);
+                    lock (gate)
+                    {
+                        keepTimers.Add(t);
+                        if (keepTimers.Count > 8) { try { keepTimers[0].Dispose(); } catch { } keepTimers.RemoveAt(0); }
+                    }
                 }
                 static readonly List<System.Threading.Timer> keepTimers = new List<System.Threading.Timer>();
 

@@ -93,7 +93,7 @@ class Imap {
       const fail = (e) => { if (!greeted) { greeted = true; reject(e); } else this.failAll(e); };
       sock.setTimeout(timeoutMs, () => { fail(new Error('连接超时')); sock.destroy(); });
       sock.on('error', (e) => fail(e));
-      sock.on('close', () => { this.closed = true; this.failAll(new Error('连接断开')); });
+      sock.on('close', () => { this.closed = true; fail(new Error('连接断开')); });
       sock.on('data', (d) => {
         this.buf = Buffer.concat([this.buf, d]);
         if (!greeted) {
@@ -102,7 +102,8 @@ class Imap {
           const line = this.buf.slice(0, i).toString('utf8');
           this.buf = this.buf.slice(i + 2);
           greeted = true;
-          if (/^\* (OK|PREAUTH)/i.test(line)) resolve(); else reject(new Error(line.slice(0, 120)));
+          sock.setTimeout(0); // cmd() 各自带独立超时，避免 15s 连接超时杀掉 60s 的 UID FETCH
+          if (/^\* (OK|PREAUTH)/i.test(line)) resolve(); else { sock.destroy(); reject(new Error(line.slice(0, 120))); }
           return;
         }
         this.pump();
@@ -223,15 +224,18 @@ function splitMsg(buf) {
   if (i < 0) return { head: buf.toString('latin1'), body: Buffer.alloc(0) };
   return { head: buf.slice(0, i).toString('latin1'), body: buf.slice(i + sep) };
 }
+function safeCp(n, orig) {
+  return Number.isInteger(n) && n >= 0 && n <= 0x10ffff ? String.fromCodePoint(n) : orig;
+}
 function htmlToText(html) {
   return String(html)
     .replace(/<(style|script|head)[\s\S]*?<\/\1>/gi, ' ')
     .replace(/<br\s*\/?>/gi, '\n').replace(/<\/(p|div|tr|li|h\d|table)>/gi, '\n')
     .replace(/<[^>]+>/g, ' ')
     .replace(/&nbsp;/gi, ' ').replace(/&lt;/gi, '<').replace(/&gt;/gi, '>').replace(/&quot;/gi, '"').replace(/&#39;|&apos;/gi, "'")
-    .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n))).replace(/&#x([0-9a-f]+);/gi, (_, n) => String.fromCodePoint(parseInt(n, 16)))
+    .replace(/&#(\d+);/g, (m, n) => safeCp(Number(n), m)).replace(/&#x([0-9a-f]+);/gi, (m, n) => safeCp(parseInt(n, 16), m))
     .replace(/&amp;/gi, '&')
-    .replace(/[ \t ]+/g, ' ').replace(/\n\s*\n\s*\n+/g, '\n\n').trim();
+    .replace(/[ \t\u00a0]+/g, ' ').replace(/\n\s*\n\s*\n+/g, '\n\n').trim();
 }
 // 取正文：优先 text/plain，其次 text/html 转文字
 function bodyText(buf, depth = 0) {
@@ -430,6 +434,7 @@ function create({ app, safeStorage, send }) {
         }
         st.lastUid = Math.max(st.lastUid, ...fresh);
       }
+      if (!accounts.some((x) => x.id === a.id)) return []; // 同步期间账号已被删除
       st.mails.sort((x, y) => y.date - x.date);
       st.mails = st.mails.slice(0, 60);
       box[a.id] = st;

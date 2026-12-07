@@ -222,21 +222,27 @@ namespace MacGlassBridge
                 }, null, 150, System.Threading.Timeout.Infinite);
             }
 
+            [DllImport("user32.dll")] static extern bool IsHungAppWindow(IntPtr h);
+
             static void GrantForeground(TIcon ic, IntPtr target)
             {
                 try
                 {
-                    // 零位移的鼠标输入让本进程成为「最近的输入来源」，再挂到当前前台线程上，SetForegroundWindow 才会生效
-                    mouse_event(0x0001, 0, 0, 0, UIntPtr.Zero);
+                    // 先无锁切前台：避免当前前台窗口卡死时 AttachThreadInput 把整个 tray-host 拖死
+                    mouse_event(0x0001, 0, 0, 0, new UIntPtr(0x4D474D47));
                     AllowSetForegroundWindow(0xFFFFFFFF);
+                    if (ic != null && ic.Pid != 0) AllowSetForegroundWindow(ic.Pid);
+                    if (SetForegroundWindow(target) && GetForegroundWindow() == target) return;
+
                     IntPtr fg = GetForegroundWindow();
+                    if ((fg != IntPtr.Zero && IsHungAppWindow(fg)) || (target != IntPtr.Zero && IsHungAppWindow(target))) return;
                     uint fgPid;
                     uint fgThread = fg != IntPtr.Zero ? GetWindowThreadProcessId(fg, out fgPid) : 0;
                     uint me = GetCurrentThreadId();
                     bool attached = fgThread != 0 && fgThread != me && AttachThreadInput(me, fgThread, true);
                     try
                     {
-                        if (ic.Pid != 0) AllowSetForegroundWindow(ic.Pid);
+                        if (ic != null && ic.Pid != 0) AllowSetForegroundWindow(ic.Pid);
                         SetForegroundWindow(target);
                     }
                     finally
@@ -545,6 +551,14 @@ namespace MacGlassBridge
                     info = new HiddenInfo();
                     info.ExStyle = GetWindowLongW(w, GWL_EXSTYLE);
                     GetWindowRect(w, out info.Rect);
+                    // 已被移到屏幕外 (-32000) 时不要把屏幕外坐标当原位记下
+                    if (info.Rect.Left <= -20000 || info.Rect.Top <= -20000)
+                    {
+                        int rw = Math.Max(0, info.Rect.Right - info.Rect.Left);
+                        int rh = Math.Max(0, info.Rect.Bottom - info.Rect.Top);
+                        info.Rect.Left = s.AnchorX; info.Rect.Top = s.AnchorY + 1;
+                        info.Rect.Right = info.Rect.Left + rw; info.Rect.Bottom = info.Rect.Top + rh;
+                    }
                     s.Info[w] = info;
                 }
                 SetWindowPos(w, IntPtr.Zero, -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | (IsWinUI(ClassOf(w)) ? 0x0400u : 0u));
@@ -560,6 +574,14 @@ namespace MacGlassBridge
                     info = new HiddenInfo();
                     info.ExStyle = GetWindowLongW(w, GWL_EXSTYLE);
                     GetWindowRect(w, out info.Rect);
+                    // 已被移到屏幕外 (-32000) 时不要把屏幕外坐标当原位记下
+                    if (info.Rect.Left <= -20000 || info.Rect.Top <= -20000)
+                    {
+                        int rw = Math.Max(0, info.Rect.Right - info.Rect.Left);
+                        int rh = Math.Max(0, info.Rect.Bottom - info.Rect.Top);
+                        info.Rect.Left = s.AnchorX; info.Rect.Top = s.AnchorY + 1;
+                        info.Rect.Right = info.Rect.Left + rw; info.Rect.Bottom = info.Rect.Top + rh;
+                    }
                     s.Info[w] = info;
                 }
                 if ((info.ExStyle & WS_EX_LAYERED_I) == 0)
@@ -621,9 +643,13 @@ namespace MacGlassBridge
                 if (info.AlphaSet) SetLayeredWindowAttributes(w, 0, 255, 0x2);
                 if (info.AddedLayered) SetWindowLongW(w, GWL_EXSTYLE, info.ExStyle);
                 uint nsc = IsWinUI(ClassOf(w)) ? 0x0400u /* SWP_NOSENDCHANGING：WinUI 会把横坐标改回去 */ : 0u;
-                SetWindowPos(w, topmost ? HWND_TOPMOST : IntPtr.Zero, info.Rect.Left + dx, info.Rect.Top + dy, 0, 0,
-                    SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | (topmost ? 0u : SWP_NOZORDER) | nsc);
-                RedrawWindow(w, IntPtr.Zero, IntPtr.Zero, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW);
+                uint asyncFlag = IsHungAppWindow(w) ? 0x4000u /* SWP_ASYNCWINDOWPOS */ : 0u;
+                int tx = info.Rect.Left + dx, ty = info.Rect.Top + dy;
+                if (tx <= -20000 || ty <= -20000) { tx = s.AnchorX; ty = s.AnchorY + 1; }
+                SetWindowPos(w, topmost ? HWND_TOPMOST : IntPtr.Zero, tx, ty, 0, 0,
+                    SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | (topmost ? 0u : SWP_NOZORDER) | nsc | asyncFlag);
+                // 去掉 RDW_UPDATENOW 避免跨进程同步 WM_PAINT 拖死 tray-host 主线程
+                if (asyncFlag == 0) RedrawWindow(w, IntPtr.Zero, IntPtr.Zero, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
             }
 
             static void ShowNative(Session s)

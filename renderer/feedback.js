@@ -62,20 +62,25 @@ $('add').addEventListener('click', async () => { if (!S.sending) addFiles(await 
 const drop = $('drop');
 ['dragenter', 'dragover'].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add('over'); }));
 ['dragleave', 'drop'].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.remove('over'); }));
-drop.addEventListener('drop', async (e) => {
+async function handleDrop(e) {
+  e.preventDefault();
+  drop.classList.remove('over');
   if (S.sending) return;
-  const paths = [...(e.dataTransfer.files || [])].map((f) => window.macShell.getFilePath(f)).filter(Boolean);
-  addFiles(await window.macShell.feedbackFiles(paths));
-});
-// 整个窗口都能拖进来（不只是虚线框）
+  const paths = [...((e.dataTransfer && e.dataTransfer.files) || [])].map((f) => window.macShell.getFilePath(f)).filter(Boolean);
+  if (paths.length) addFiles(await window.macShell.feedbackFiles(paths));
+}
+drop.addEventListener('drop', handleDrop);
+// 整个窗口都能拖进来（不只是虚线框；直接复用 handleDrop，避免合成 DragEvent 丢失 FileList）
 document.addEventListener('dragover', (e) => e.preventDefault());
-document.addEventListener('drop', (e) => { if (!e.target.closest('#drop')) { e.preventDefault(); drop.dispatchEvent(new DragEvent('drop', { dataTransfer: e.dataTransfer, bubbles: true, cancelable: true })); } });
+document.addEventListener('drop', (e) => { if (!e.target.closest('#drop')) handleDrop(e); });
 
 const close = () => { if (!S.sending) window.macShell.closeFeedback(); };
 $('close').addEventListener('click', close);
 $('cancel').addEventListener('click', close);
+window.addEventListener('blur', () => document.body.classList.add('blurred'));
+window.addEventListener('focus', () => document.body.classList.remove('blurred'));
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape') close();
+  if (e.key === 'Escape' || ((e.ctrlKey || e.metaKey) && (e.key === 'w' || e.key === 'W'))) { e.preventDefault(); close(); return; }
   if ((e.ctrlKey || e.altKey) && e.key === 'Enter' && canSend()) $('send').click();
 });
 

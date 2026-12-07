@@ -19,7 +19,8 @@ function start(opts) {
   if (process.platform !== 'win32') return { stop() { } };
 
   // ───── 下载完成 ─────
-  const dlDir = path.join(os.homedir(), 'Downloads');
+  let dlDir = path.join(os.homedir(), 'Downloads');
+  try { const p = app && app.getPath && app.getPath('downloads'); if (p) dlDir = p; } catch { }
   const pending = new Map();
   const done = new Set();
   const startedAt = Date.now();
@@ -52,9 +53,12 @@ function start(opts) {
     if (done.has(key)) return;
     done.add(key);
     if (done.size > 200) done.delete(done.values().next().value);
-    fileThumb(full).then((thumb) => send('island-alert', {
-      source: '下载', kind: 'download', title: '下载完成', body: name, path: full, thumb,
-    }));
+    fileThumb(full).then((thumb) => {
+      if (quitting()) return;
+      send('island-alert', {
+        source: '下载', kind: 'download', title: '下载完成', body: name, path: full, thumb,
+      });
+    }).catch(() => { });
   }
   try {
     if (fs.existsSync(dlDir)) {
@@ -65,31 +69,40 @@ function start(opts) {
         clearTimeout(pending.get(name));
         pending.set(name, setTimeout(() => check(name, -1), 1500));
       });
-      watcher.on('error', () => { });
+      watcher.on('error', () => { try { watcher.close(); } catch { } watcher = null; });
     }
   } catch { watcher = null; }
 
   // ───── 剪贴板图片 ─────
-  // 只看格式列表（很便宜）：列表变了而且带图片才去读图。连续两次拷图片、中间没别的拷贝时，第二次认不出来
-  // 有剪贴板序号（每次拷贝都会变）就带上它，连续拷两张图也能认出来；没有就只看格式列表
-  const fmtKey = async () => {
-    let seq = '';
-    if (opts.clipSeq) { try { const r = await opts.clipSeq(); if (r && typeof r.seq === 'number') seq = String(r.seq); } catch { } }
-    return `${seq}#${(await clip.types()).join('|')}`;
-  };
+  // 优先看系统剪贴板序号（不触碰 OpenClipboard，避免每 1.5 秒和 Excel/PS/远程桌面抢剪贴板锁）；
+  // 只有序号真的变了（且不是密码管理器标了 secret）才去读格式与图片
+  let lastSeq = null;
   let lastFmt = null;
   let fmtBusy = false;
   timers.push(setInterval(async () => {
     if (quitting() || fmtBusy) return;
     fmtBusy = true;
     try {
-      const key = await fmtKey();
-      if (lastFmt === null) { lastFmt = key; return; } // 启动时剪贴板里原有的图片不算
+      let seq = '';
+      if (opts.clipSeq) {
+        let r = null;
+        try { r = await opts.clipSeq(); } catch { }
+        if (r && typeof r.seq === 'number') {
+          if (lastSeq === null) { lastSeq = r.seq; return; } // 启动时剪贴板原有的图片不算
+          if (r.seq === lastSeq) return;
+          lastSeq = r.seq;
+          if (r.secret) return; // 密码管理器标了忽略，不碰剪贴板
+          seq = String(r.seq);
+        }
+      }
+      const fmtsArr = await clip.types();
+      const key = `${seq}#${fmtsArr.join('|')}`;
+      if (lastFmt === null && !seq) { lastFmt = key; return; }
       if (key === lastFmt) return;
       lastFmt = key;
-      const fmts = key.slice(key.indexOf('#') + 1);
+      const fmts = fmtsArr.join('|');
       if (!/image\//i.test(fmts)) return;
-      if (clip.isSensitiveTypes(fmts.split('|'))) return;
+      if (clip.isSensitiveTypes(fmtsArr)) return;
       if (opts.clipboardAllowed && !opts.clipboardAllowed()) return;
       const img = await clip.readImage();
       if (img.isEmpty()) return;
@@ -115,17 +128,27 @@ function start(opts) {
     }
     return out;
   }
+  const applyPrivacy = (next) => {
+    if (next.mic !== privacy.mic || next.cam !== privacy.cam) {
+      privacy = next;
+      send('island-activity', { privacy });
+    }
+  };
   timers.push(setInterval(() => {
     if (busy || quitting()) return;
     busy = true;
+    // 常驻 bridge 里直接读注册表（以前每 3 秒启动一次 reg.exe，一小时上千个进程）；bridge 不支持时退回 reg.exe
+    if (opts.privacyState) {
+      opts.privacyState().then((r) => {
+        busy = false;
+        if (r && typeof r.mic === 'boolean') applyPrivacy({ mic: r.mic, cam: Boolean(r.cam) });
+      }, () => { busy = false; });
+      return;
+    }
     execFile('reg', ['query', STORE, '/s', '/v', 'LastUsedTimeStop'], { windowsHide: true, timeout: 2500, maxBuffer: 4 * 1024 * 1024 }, (err, stdout) => {
       busy = false;
       if (err && !stdout) return;
-      const next = parse(stdout);
-      if (next.mic !== privacy.mic || next.cam !== privacy.cam) {
-        privacy = next;
-        send('island-activity', { privacy });
-      }
+      applyPrivacy(parse(stdout));
     });
   }, 3000));
 

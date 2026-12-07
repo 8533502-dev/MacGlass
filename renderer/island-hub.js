@@ -57,7 +57,14 @@
   }
   // 提醒时轻轻响一下（两个音，像 macOS 的提示音）
   let actx = null;
+  function isQuietMode() {
+    const dnd = Boolean(typeof state !== 'undefined' && state && state.settings && state.settings.doNotDisturb);
+    const si = typeof lastSysInfo !== 'undefined' ? lastSysInfo : null;
+    const fs = Boolean(si && (si.isFullscreen || si.barCoverFs));
+    return dnd || fs;
+  }
   function chime() {
+    if (isQuietMode()) return;
     try {
       actx = actx || new AudioContext();
       const t0 = actx.currentTime + 0.01;
@@ -266,7 +273,7 @@
     CALSUB.events = st.events || [];
     renderBadges();
     if (visible('todo') && !(document.activeElement && document.activeElement.id === 'td-quick')) renderTodo();
-    if (visible('cal') && !(document.activeElement && document.activeElement.closest && document.activeElement.closest('.mail-form'))) renderCal();
+    if (visible('cal') && !H.cal.form && !(document.activeElement && document.activeElement.closest && document.activeElement.closest('.mail-form, .ev-form'))) renderCal();
   }
   function eventsOn(d) {
     return events().concat(CALSUB.events).filter((e) => occurs(e, d)).sort((a, b) => (a.allDay === b.allDay ? String(a.start || '').localeCompare(String(b.start || '')) : a.allDay ? -1 : 1));
@@ -328,7 +335,15 @@
     else if (c.form) renderEvForm(right);
     else renderDay(right);
   }
-  function fmtRemind(m) { const o = REMIND_OPTS.find((x) => x[0] === m); return o ? o[1] : ''; }
+  function fmtRemind(m) {
+    const o = REMIND_OPTS.find((x) => x[0] === m);
+    if (o) return o[1];
+    if (!(m >= 0)) return '';
+    if (m === 0) return '日程开始时';
+    if (m % 1440 === 0) return `提前 ${m / 1440} 天`;
+    if (m % 60 === 0) return `提前 ${m / 60} 小时`;
+    return `提前 ${m} 分钟`;
+  }
   function renderDay(box) {
     const c = H.cal;
     const d = parseYmd(c.sel);
@@ -454,7 +469,7 @@
   }
   function deleteEvent(ev, how) {
     if (how === 'one') {
-      ev.skip = [...(ev.skip || []), H.cal.sel];
+      ev.skip = [...new Set([...(ev.skip || []), H.cal.sel])];
     } else {
       H.data.events = events().filter((x) => x.id !== ev.id);
     }
@@ -464,8 +479,9 @@
   }
   function openEvForm(ev) {
     const n = new Date();
-    const h = Math.min(22, n.getHours() + 1);
-    H.cal.form = ev ? { ...ev, _edit: true } : { id: '', title: '', date: H.cal.sel, allDay: false, start: `${p2(h)}:00`, end: `${p2(h + 1)}:00`, remind: 10, repeat: 'none', color: EV_COLORS[0], location: '' };
+    const h = Math.min(23, n.getHours() + 1);
+    const endStr = h < 23 ? `${p2(h + 1)}:00` : '23:59';
+    H.cal.form = ev ? { ...ev, _edit: true } : { id: '', title: '', date: H.cal.sel, allDay: false, start: `${p2(h)}:00`, end: endStr, remind: 10, repeat: 'none', color: EV_COLORS[0], location: '' };
     renderCal();
     setTimeout(() => { const i = document.querySelector('#hub-cal .ev-form [name="title"]'); if (i) i.focus(); }, 30);
   }
@@ -1439,6 +1455,8 @@
   function atTime(ds, hm) { const d = parseYmd(ds); const [h, m] = String(hm || '09:00').split(':').map(Number); d.setHours(h || 0, m || 0, 0, 0); return d.getTime(); }
   function checkReminders() {
     if (!H.ready || (typeof IS_SECONDARY !== 'undefined' && IS_SECONDARY)) return;
+    // 勿扰模式或全屏游戏时不弹日程/待办/喝水提醒，避免打断游戏或勿扰；游戏退出后 20 分钟窗口内仍会补提醒
+    if (isQuietMode()) return;
     const now = Date.now();
     const WIN = 20 * 60 * 1000; // 电脑睡眠 / 刚开机：20 分钟内错过的还补提醒
     for (const d of [today(), addDays(today(), 1)]) {

@@ -61,20 +61,23 @@
     .fq-titlebar {
       height: 38px;
       flex-shrink: 0;
-      display: flex;
+      padding: 0 14px;
+      display: grid;
+      grid-template-columns: 1fr auto 1fr;
       align-items: center;
-      justify-content: center;
       position: relative;
+      z-index: 2;
       -webkit-app-region: drag;
     }
     .fq-lights {
-      position: absolute;
-      left: 14px;
-      top: 13px;
       display: flex;
       gap: 8px;
+      justify-self: start;
+      position: relative;
+      z-index: 3;
       -webkit-app-region: no-drag;
     }
+    .fq-lights, .fq-lights * { -webkit-app-region: no-drag; }
     .fq-light {
       width: 12px;
       height: 12px;
@@ -251,6 +254,7 @@
         <div class="fq-light off"></div>
       </div>
       <div class="fq-title">强制退出应用程序</div>
+      <span></span>
     </div>
     <div class="fq-sub">如果某个应用长时间没有响应，<br />请选择它的名称并点按“强制退出”。</div>
     <div id="fq-list" tabindex="0"></div>

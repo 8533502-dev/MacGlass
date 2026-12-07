@@ -60,6 +60,9 @@ for (const n of ['widgetsSetMode', 'widgetsRects', 'widgetsTouch', 'widgetsOpen'
 for (const [m, ch] of [['onWinNotifications', 'win-notif-list'], ['onWinNotifBanner', 'win-notif-banner']]) if (!api[m]) api[m] = (cb) => { (listeners[ch] = listeners[ch] || []).push(cb); };
 if (!api.getWinNotifications) api.getWinNotifications = async () => [];
 if (!api.activateWinNotification) api.activateWinNotification = async (id) => { calls.push('activateWinNotification:' + id); return { ok: true }; };
+// 台前调度侧栏（renderer/stage-manager）：__preview.emit('stage-update', {...}) 喂卡片
+if (!api.onStageUpdate) api.onStageUpdate = (cb) => { (listeners['stage-update'] = listeners['stage-update'] || []).push(cb); };
+for (const n of ['stageReady', 'stageRects', 'stageHover', 'stageActivate', 'stageMerge', 'stageCombine', 'stageSplit', 'stageClose', 'stageCenterFg', 'requestMinSnap']) if (!api[n]) api[n] = async (...a) => { calls.push(n + (a.length ? ':' + JSON.stringify(a).slice(0, 300) : '')); return { ok: true }; };
 // 开始菜单（renderer/startmenu）
 for (const [m, ch] of [['onStartMenuOpen', 'startmenu-open'], ['onStartMenuClose', 'startmenu-close'], ['onInstalledAppsUpdate', 'installed-apps-update']]) if (!api[m]) api[m] = (cb) => { (listeners[ch] = listeners[ch] || []).push(cb); };
 for (const n of ['hideStartMenu', 'toggleStartMenu', 'setStartAnchor', 'runAsAdmin', 'uninstallApp', 'pinApp']) if (!api[n]) api[n] = async () => { calls.push(n); return { ok: true }; };
@@ -68,6 +71,11 @@ if (!api.startUser) api.startUser = async () => ({ name: 'User', avatar: '' });
 if (!api.startFileIcon) api.startFileIcon = async () => '';
 if (!api.listInstalledApps) api.listInstalledApps = async () => [];
 if (!api.listLocalFiles) api.listLocalFiles = async () => [];
+// 设置（renderer/settings）
+if (!api.hub) api.hub = async (op) => (op === 'mail-list' ? { accounts: [] } : {});
+if (!api.getConflicts) api.getConflicts = async () => (process.env.PREVIEW_CONFLICTS ? JSON.parse(process.env.PREVIEW_CONFLICTS) : []);
+if (!api.conflictAction) api.conflictAction = async () => [];
+if (!api.listSnapshots) api.listSnapshots = async () => [];
 contextBridge.exposeInMainWorld('macShell', api);
 contextBridge.exposeInMainWorld('__preview', {
   emit: (ch, data) => (listeners[ch] || []).forEach((cb) => { try { cb(clone(data)); } catch (e) { console.error(e); } }),

@@ -191,6 +191,7 @@ function groupOf(entry, item) {
   if (entry.kind === 'app' && (HELPER.test(name) || /\\(uninst|unins\d*|uninstall)[^\\]*\.exe$/i.test(target))) return 'other';
   if (HW_NAME.test(name) || HW_NAME.test(top) || HW_EXTRA.test(name) || (item.aumid && HW_NAME.test(String(item.aumid)))) return 'hw';
   if (entry.kind === 'app') {
+    if (item.source === 'steam' || /^steam:\/\//i.test(target) || /\\steamapps\\common\\/i.test(target)) return 'steam';
     if (AI_APP.test(name) || (top && AI_FOLDER.test(top) && !/输入法|ime\b/i.test(name))) return 'ai';
     if (DEV_NAME.test(name) || DEV_APP.test(name) || entry.category === 'dev' || (top && DEV_FOLDER.test(top))) return 'dev';
     return '';
@@ -279,11 +280,15 @@ function buildCatalog(raw) {
     if (item.product) entry.product = item.product;
     entry.group = groupOf(entry, item);
     entry.name = localName(entry);
-    // 同名只留一个（用户目录和公共目录各有一份、商店和快捷方式重复）；优先留不是 hidden 的
-    const nk = lower(name);
+    // 同名只留一个（含中英本地化后的同名，如控制面板/命令提示符）；优先留不是 hidden 的
+    const nk = lower(entry.name || name);
     const prev = byName.get(nk);
     if (prev) {
-      if (prev.kind === 'hidden' && entry.kind !== 'hidden') Object.assign(prev, entry);
+      if (prev.kind === 'hidden' && entry.kind !== 'hidden') {
+        Object.assign(prev, entry);
+        const tkUp = entry.target ? `${lower(realPath(entry.target))}|${lower(item.args)}` : '';
+        if (tkUp) byTarget.set(tkUp, prev);
+      }
       continue;
     }
     // 指向同一个 exe、参数也一样的快捷方式只留一个

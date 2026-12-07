@@ -109,14 +109,16 @@ function create({ app, safeStorage, net, powerMonitor }) {
   // 这个 Key 能用的模型：问服务商要列表，从新到旧（会下线旧模型，不能写死）；只要聊天模型
   async function modelList(host, k) {
     const pick = P().pick;
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 12000);
     try {
-      const res = await fetchFn()(`${host}/models`, { headers: { Authorization: `Bearer ${k}` } });
+      const res = await fetchFn()(`${host}/models`, { headers: { Authorization: `Bearer ${k}` }, signal: ctl.signal });
       const j = await res.json();
       const ids = (j && Array.isArray(j.data) ? j.data : []).sort((a, b) => (b.created || 0) - (a.created || 0)).map((m) => String(m.id || ''))
         .filter((id) => id && !/embed|whisper|tts|audio|image|dall|rerank|moderation|vision-only|realtime|transcribe|search/i.test(id))
         .filter((id) => !pick || pick.test(id));
       if (ids.length) return ids;
-    } catch { }
+    } catch { } finally { clearTimeout(timer); }
     return P().fallback || [];
   }
 

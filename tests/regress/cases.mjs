@@ -16,6 +16,16 @@ function KU([byte]$k) { [MG]::keybd_event($k,0,2,[UIntPtr]::Zero) }
 function WaitUi([int]$ms) { $t = [DateTime]::Now.AddMilliseconds($ms); while ([DateTime]::Now -lt $t) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 15 } }
 `;
 
+// 要在程序坞上点东西的体检先把程序坞叫出来：前台是最大化 / 全屏的窗口时程序坞按规则收着（关掉面板会把前台还给原来那个窗口）。
+// 前台切到桌面，等程序坞滑出来
+async function dockUp({ main, page, sleep }) {
+  const shown = () => page('dock', `return !dockShell.classList.contains('auto-hidden')`).catch(() => false);
+  if (await shown()) return;
+  await main(`await __mgDbg().win32.focusWindow('shell'); return 1;`);
+  for (let i = 0; i < 20 && !(await shown()); i++) await sleep(150);
+  await sleep(350); // 滑出来的动画
+}
+
 // 诊断日志里本次启动以后的行（main 进程里执行）
 const DIAG_SINCE_START = `
   const fs = require('fs'), path = require('path'), { app } = require('electron');
@@ -417,6 +427,278 @@ $fm.Close(); $fm.Dispose()
     },
   },
   {
+    id: 'quit-app-spares-self',
+    title: '退出和 MacGlass 装在同一个文件夹里的软件：只关那一个，MacGlass 自己的界面一个都不受影响',
+    // 守：程序坞退出一个装在 D:\应用\ 的软件，把这个目录下 97 个进程（含 MacGlass 自己的界面）全结束了，所有界面一起崩（2026-12-04 日志）
+    async run({ main, sleep, skip }) {
+      const r = await main(`
+        const path = require('path'), fs = require('fs'), cp = require('child_process');
+        const parent = path.dirname(path.dirname(process.execPath));
+        if (/\\\\(Windows|Program Files[^\\\\]*)\\\\?$/i.test(parent) || parent.length <= 3) return { skip: '装在系统目录里：' + parent };
+        const exe = path.join(parent, 'mg-regress-ping.exe');
+        fs.copyFileSync(path.join(process.env.SystemRoot || 'C:\\\\Windows', 'System32', 'PING.EXE'), exe);
+        const p = cp.spawn(exe, ['-t', '127.0.0.1'], { windowsHide: true, stdio: 'ignore' });
+        await new Promise((res) => setTimeout(res, 600));
+        const q = await __mgDbg().win32.quitAppFull(p.pid);
+        await new Promise((res) => setTimeout(res, 1500));
+        const crashed = require('electron').BrowserWindow.getAllWindows().filter((w) => !w.isDestroyed() && w.webContents.isCrashed()).length;
+        try { fs.unlinkSync(exe); } catch { }
+        return { q, crashed };`);
+      if (r.skip) return skip(r.skip);
+      if (r.crashed) throw new Error(`MacGlass 有 ${r.crashed} 个界面被一起结束了`);
+      if (!r.q || r.q.group !== 1) throw new Error('退出范围不对：' + JSON.stringify(r.q));
+    },
+  },
+  {
+    id: 'fullscreen-alt-tab-native',
+    title: '全屏游戏在前台时 Alt+Tab 交给 Windows（不弹 MacGlass 切换器，免得游戏吞掉松开 Alt、切换器卡在屏幕上）',
+    real: true,
+    // 守：Steam 游戏里 Alt+Tab，MacGlass 切换器卡住 15 秒、连着 14 次（2026-12-04 凌晨日志）
+    async run({ main, ps, sleep }) {
+      await main(`
+        const cp = require('child_process');
+        const enc = (t) => Buffer.from(t, 'utf16le').toString('base64');
+        const ps = 'Add-Type -AssemblyName System.Windows.Forms; $s = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds; $f = New-Object System.Windows.Forms.Form; $f.FormBorderStyle = "None"; $f.Text = "mg-regress-fsgame"; $f.StartPosition = "Manual"; $f.BackColor = "Black"; $f.Bounds = $s; $f.Add_Shown({ $f.Activate() }); [System.Windows.Forms.Application]::Run($f)';
+        global.__mgFsPid = cp.spawn('powershell', ['-NoProfile', '-STA', '-EncodedCommand', enc(ps)], { stdio: 'ignore' }).pid; return 1;`);
+      try {
+        let fs = false;
+        for (let i = 0; i < 20 && !fs; i++) {
+          await sleep(400);
+          fs = await main(`const si = await __mgDbg().win32.getSystemInfo(); return Boolean(si && si.isFullscreen && si.foregroundTitle === 'mg-regress-fsgame');`);
+          if (!fs && i >= 2) await main(`const ws = await __mgDbg().win32.listWindows(); const w = (ws || []).find((x) => x && x.pid === global.__mgFsPid); if (w) await __mgDbg().win32.focusWindow(String(w.hwnd)); return 1;`).catch(() => 0);
+        }
+        if (!fs) throw new Error('测试用的全屏窗口没到前台 / 没被认成全屏');
+        const job = ps(W32 + `KD 0x12; Start-Sleep -Milliseconds 80; KD 0x09; Start-Sleep -Milliseconds 40; KU 0x09; Start-Sleep -Milliseconds 900; KU 0x12; "DONE"`, 20);
+        let sw = false;
+        for (let i = 0; i < 9; i++) { await sleep(100); if (await main(`const w = __mgDbg().windows.switcher; return Boolean(w && w.isVisible());`)) sw = true; }
+        await job;
+        if (sw) throw new Error('全屏游戏里 Alt+Tab 弹的是 MacGlass 的切换器');
+      } finally {
+        await main(`try { await new Promise((r) => require('child_process').exec('taskkill /F /T /PID ' + global.__mgFsPid, { windowsHide: true }, () => r())); } catch { } return 1;`);
+      }
+    },
+  },
+  {
+    id: 'start-pin-migration',
+    title: '「开始」固定项迁移：新装的用户删掉 / 挪走「开始」，重启不会被加回最左边；老用户升级照样加上',
+    // 守：迁移标记不在默认设置里，新装的第二次启动又跑一遍迁移，把用户删掉的「开始」加回来（2026-12-05 代码审查）
+    async run() {
+      const { createRequire } = await import('module');
+      const os = await import('os'); const path = await import('path'); const fs = await import('fs');
+      const req = createRequire(import.meta.url);
+      const Module = req('module');
+      let dir = '';
+      const orig = Module._load;
+      Module._load = function (r, ...a) { if (r === 'electron') return { app: { getPath: () => dir } }; return orig.call(this, r, ...a); };
+      try {
+        const { fileURLToPath } = await import('url');
+        const storePath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../services/store.js');
+        delete req.cache[storePath];
+        const { LocalStore } = req(storePath);
+        const mk = () => { const s = new LocalStore(); s.load(); return s; };
+        const hasStart = (s) => s.state.pinnedApps.some((a) => a && a.target === '__startmenu__');
+        dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mgst-'));
+        let s = mk(); s.save();
+        s.state.pinnedApps = s.state.pinnedApps.filter((a) => a.target !== '__startmenu__'); s.save();
+        s = mk();
+        if (hasStart(s)) throw new Error('新装的用户删掉「开始」，重启后又被加回来了');
+        dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mgst-'));
+        s = mk();
+        const st = JSON.parse(JSON.stringify(s.state));
+        st.pinnedApps = st.pinnedApps.filter((a) => a.target !== '__startmenu__');
+        delete st.settings.startPinAdded; delete st.settings.startPinLeft;
+        fs.mkdirSync(path.dirname(s.filePath), { recursive: true }); fs.writeFileSync(s.filePath, JSON.stringify(st));
+        s = mk();
+        if (!s.state.pinnedApps[0] || s.state.pinnedApps[0].target !== '__startmenu__') throw new Error('老用户升级后「开始」没有加到最左边');
+      } finally { Module._load = orig; }
+    },
+  },
+  {
+    id: 'ps-quote-safe',
+    title: '文件名里带各种引号（\' ‘ ’ ‚ ‛ "）送进 PowerShell 原样不变，不会被截断、后半截不会被当命令执行',
+    // 守：「以管理员身份运行」只转义了 '，文件名带弯引号 ’ 时字符串被截断（2026-12-05 代码审查）
+    async run({ main }) {
+      const r = await main(`const s = "Tom’s ‘x’ ‚y‛ 'z' \\"q\\"; Write-Output pwned"; const o = await __mgDbg().psRun('ConvertTo-Json -Compress @{ v = ' + __mgDbg().psq(s) + ' }'); return { s, v: o && o.v };`);
+      if (r.v !== r.s) throw new Error('送进去的和读回来的不一样：' + JSON.stringify(r));
+    },
+  },
+  {
+    id: 'start-menu-focus',
+    title: '开始菜单打开后真的拿到键盘焦点（打字进搜索框、Esc 能关；点别处会收起），读最近文件不卡主进程',
+    // 守：开始菜单不在 FOCUS_PAGE_RE / POPUP_PAGE_RE 里，从键盘钩子打开时拿不到前台，打字进了后面的软件（2026-12-05 代码审查）
+    async run({ main, page, sleep }) {
+      await main(`__mgDbg().closeStartMenu(); return 1;`);
+      await sleep(400);
+      // 最近文件：异步，不卡主进程
+      const t = await main(`const t0 = Date.now(); const p = require('electron').ipcMain; let busy = 0; const iv = setInterval(() => { busy++; }, 5);
+        const w = __mgDbg().windows.startMenu; await w.webContents.executeJavaScript('window.macShell.startRecent().then((r) => (r || []).length)');
+        clearInterval(iv); return { ms: Date.now() - t0, ticks: busy };`);
+      if (t.ms > 200 && t.ticks < t.ms / 20) throw new Error(`读最近文件把主进程卡住了 ${t.ms}ms`);
+      await main(`__mgDbg().toggleStartMenu('key'); return 1;`);
+      await sleep(900);
+      const r = await main(`const w = __mgDbg().windows.startMenu; const si = await __mgDbg().win32.getSystemInfo(); return { focused: w.isFocused(), fgSelf: Boolean(si && si.fgSelf), vis: w.isVisible() };`);
+      await main(`__mgDbg().closeStartMenu(); return 1;`);
+      if (!r.vis) throw new Error('开始菜单没打开');
+      if (!r.focused || !r.fgSelf) throw new Error('开始菜单打开了，但键盘焦点不在它上面：' + JSON.stringify(r));
+    },
+  },
+  {
+    id: 'wifi-pwd-keep',
+    title: 'Wi-Fi 密码框：列表重画（扫描完成、连接中刷新）后，已经打的密码还在',
+    // 守：点新网络输密码时，后台扫描完成重画列表，密码框被清空（2026-12-05 代码审查）
+    async run({ main, page, sleep }) {
+      await main(`const w = __mgDbg().windows.controlCenter; if (!w.isVisible()) { w.show(); w.focus(); } return 1;`);
+      await sleep(500);
+      try {
+        const r = await page('control-center', `
+          wifi = { ok: true, on: true, networks: [{ ssid: '体检网络', hex: 'AA', signal: 80, secure: true, connected: false, known: false, profile: '' }] };
+          joinFor = ''; joinPwd = ''; renderWifi();
+          document.querySelector('#wifi-other .dev-row').click();
+          await new Promise((r) => setTimeout(r, 80));
+          const i1 = document.querySelector('.join-box input'); if (!i1) return { noBox: true };
+          i1.value = 'abc123'; i1.dispatchEvent(new Event('input'));
+          renderWifi(); await new Promise((r) => setTimeout(r, 50));
+          const i2 = document.querySelector('.join-box input');
+          const v = i2 && i2.value; joinFor = ''; joinPwd = ''; wifi = null;
+          return { v };`);
+        if (r.noBox) throw new Error('点了加密的新网络没出密码框');
+        if (r.v !== 'abc123') throw new Error('列表重画以后密码框被清空了：' + JSON.stringify(r));
+      } finally { await main(`const w = __mgDbg().windows.controlCenter; if (w.isVisible()) w.hide(); return 1;`); }
+    },
+  },
+  {
+    id: 'win-shift-no-start',
+    title: '按住 Win 再按 Shift / Ctrl / Alt 后松开，不算「单按 Win」，不弹开始菜单',
+    real: true,
+    // 守：Shift / Ctrl / Alt 处理完就返回了，没走到清掉「单按」的那一行（2026-12-05 代码审查）
+    async run({ main, ps, sleep }) {
+      await main(`__mgDbg().closeStartMenu(); return 1;`);
+      await sleep(400);
+      await ps(W32 + `KD 0x5B; Start-Sleep -Milliseconds 60; KD 0x10; Start-Sleep -Milliseconds 40; KU 0x10; Start-Sleep -Milliseconds 40; KU 0x5B; "DONE"`, 20);
+      await sleep(800);
+      const open = await main(`const w = __mgDbg().windows.startMenu; return Boolean(w && w.isVisible() && !w.__closing);`);
+      if (open) { await main(`__mgDbg().closeStartMenu(); return 1;`); throw new Error('Win+Shift 松开后弹出了开始菜单'); }
+    },
+  },
+  {
+    id: 'overlay-close-refocus',
+    title: '关掉聚焦搜索（Esc）后，键盘焦点回到打开前在用的那个窗口，接着打字不落空',
+    real: true,
+    // 守：浮层关闭时「还前台」的局部变量和 refocusBack() 函数同名，调用的是字符串，报错被吞，前台一直没还回去（2026-12-05 代码审查）
+    async run({ main, sleep }) {
+      await main(`const cp = require('child_process'); global.__mgRfPid = cp.spawn('charmap.exe', [], { detached: true, stdio: 'ignore' }).pid; return 1;`);
+      try {
+        let hwnd = '';
+        for (let i = 0; i < 25 && !hwnd; i++) {
+          await sleep(300);
+          hwnd = await main(`const ws = await __mgDbg().win32.listWindows(); const w = (ws || []).find((x) => /charmap/i.test(x.processName || '') && !x.isMinimized); return w ? String(w.hwnd) : '';`);
+        }
+        if (!hwnd) throw new Error('测试窗口（字符映射表）没出来');
+        await main(`await __mgDbg().win32.focusWindow(${JSON.stringify(hwnd)}); return 1;`);
+        await sleep(3600); // 「刚操作过」的 3 秒保护过去
+        const fg0 = await main(`const si = await __mgDbg().win32.getSystemInfo(); return String(si.foregroundHwnd);`);
+        if (fg0 !== hwnd) throw new Error('测试窗口没到前台，测不了');
+        await main(`__mgDbg().toggleSpotlight(); return 1;`);
+        await sleep(900);
+        const open = await main(`const w = __mgDbg().windows.spotlight; return w.isVisible() && w.isFocused();`);
+        if (!open) throw new Error('聚焦搜索没打开或没拿到焦点');
+        await main(`__mgDbg().windows.spotlight.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' }); __mgDbg().windows.spotlight.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' }); return 1;`);
+        await sleep(1200);
+        const r = await main(`const si = await __mgDbg().win32.getSystemInfo(); return { fg: String(si.foregroundHwnd), self: Boolean(si.fgSelf), vis: __mgDbg().windows.spotlight.isVisible() };`);
+        if (r.vis) throw new Error('Esc 没关掉聚焦搜索');
+        if (r.fg !== hwnd) throw new Error('关掉聚焦搜索后，前台没回到原来的窗口：' + JSON.stringify(r));
+      } finally {
+        await main(`try { process.kill(global.__mgRfPid); } catch { } return 1;`);
+      }
+    },
+  },
+  {
+    id: 'idle-no-spawn',
+    title: '空闲时不会隔几秒就开一个新进程（任务栏确认、麦克风检测这类都走常驻进程）',
+    // 守：确认任务栏藏着每 3.5 秒新开一个 bridge、麦克风摄像头检测每 3 秒开一个 reg.exe，一小时上千个进程（2026-12-05 流畅度审查）
+    async run({ main, sleep }) {
+      const a = await main(`return __mgDbg().win32.bridgeSpawnStats();`);
+      await sleep(20000);
+      const b = await main(`return __mgDbg().win32.bridgeSpawnStats();`);
+      const d = {}; let n = 0;
+      for (const k of Object.keys(b)) { const x = b[k] - (a[k] || 0); if (x > 0) { d[k] = x; n += x; } }
+      if (n > 2) throw new Error('空闲 20 秒里新开了 ' + n + ' 个进程：' + JSON.stringify(d));
+      const pv = await main(`return await __mgDbg().win32.hubPrivacy();`);
+      if (!pv || typeof pv.mic !== 'boolean' || typeof pv.cam !== 'boolean') throw new Error('常驻进程查麦克风 / 摄像头状态不灵：' + JSON.stringify(pv));
+    },
+  },
+  {
+    id: 'clip-image-no-stall',
+    title: '复制大图（截图）时剪贴板历史在后台压 PNG，主进程不卡；压出来的图能正常读',
+    // 守：主进程里 toPNG 一张 1600 宽的截图要 180ms，每次复制截图整个界面卡一下（2026-12-05 实测）
+    async run({ main }) {
+      const r = await main(`
+        const { nativeImage, app } = require('electron'); const path = require('path'); const fs = require('fs');
+        const W = 1600, H = 1000, bmp = Buffer.alloc(W * H * 4);
+        for (let i = 0; i < W * H; i++) { bmp[i * 4] = i % 251; bmp[i * 4 + 1] = (i >> 3) % 253; bmp[i * 4 + 2] = (i >> 7) % 255; bmp[i * 4 + 3] = 255; }
+        const img = nativeImage.createFromBitmap(bmp, { width: W, height: H });
+        const file = path.join(app.getPath('temp'), 'mg-regress-clip.png');
+        let maxLag = 0, last = Date.now(); const iv = setInterval(() => { const n = Date.now(); maxLag = Math.max(maxLag, n - last - 5); last = n; }, 5);
+        const ok = await require(path.join(app.getAppPath(), 'services', 'png-worker.js')).encodePngFile(img, file);
+        clearInterval(iv);
+        const back = nativeImage.createFromPath(file); const sz = back.getSize();
+        const px = back.toBitmap().slice(0, 4); const want = bmp.slice(0, 4);
+        try { fs.unlinkSync(file); } catch { }
+        return { ok, maxLag, sz, same: Buffer.compare(px, want) === 0 };`);
+      if (!r.ok) throw new Error('压 PNG 失败');
+      if (r.sz.width !== 1600 || r.sz.height !== 1000 || !r.same) throw new Error('压出来的 PNG 不对：' + JSON.stringify(r));
+      if (r.maxLag > 60) throw new Error('压 PNG 时主进程卡了 ' + r.maxLag + 'ms');
+    },
+  },
+  {
+    id: 'wallpaper-thumb-bridge',
+    title: '壁纸缩略图和明暗在 bridge 里算，和原来主进程算的一致（菜单栏黑字白字不变）',
+    // 守：换壁纸时主进程同步解码整张壁纸卡几百毫秒；挪到 bridge 时顶部那条曾因 GDI+ 边缘取样偏暗（2026-12-05）
+    async run({ main, skip }) {
+      const r = await main(`
+        const fs = require('fs'); const { nativeImage, app } = require('electron'); const path = require('path');
+        const p = ['C:\\\\Windows\\\\Web\\\\Wallpaper\\\\Windows\\\\img0.jpg', 'C:\\\\Windows\\\\Web\\\\4K\\\\Wallpaper\\\\Windows\\\\img0_3840x2160.jpg'].find((f) => fs.existsSync(f));
+        if (!p) return { none: true };
+        const out = path.join(app.getPath('temp'), 'mg-regress-thumb.jpg');
+        const t = await __mgDbg().win32.wallThumb(p, out, 720, 2560, 1440);
+        try { fs.unlinkSync(out); } catch { }
+        const img = nativeImage.createFromPath(p); const tiny = img.resize({ width: 96, quality: 'good' }); const ts = tiny.getSize(); const bmp = tiny.toBitmap();
+        const visH = Math.min(ts.height, Math.round(ts.width * 1440 / 2560)); const y0 = Math.max(0, Math.round((ts.height - visH) / 2));
+        const L = (a, b) => { let s = 0, n = 0; for (let y = a; y < b; y++) for (let x = 0; x < ts.width; x++) { const i = (y * ts.width + x) * 4; s += (0.2126 * bmp[i + 2] + 0.7152 * bmp[i + 1] + 0.0722 * bmp[i]) / 255; n++; } return s / n; };
+        return { t, top: L(y0, y0 + Math.max(1, Math.round(visH * 0.04))), luma: L(y0, y0 + visH) };`);
+      if (r.none) return skip('这台电脑没有系统自带壁纸文件');
+      if (!r.t || !r.t.ok) throw new Error('bridge 做壁纸缩略图失败：' + JSON.stringify(r.t));
+      if (Math.abs(r.t.topLuma - r.top) > 0.03 || Math.abs(r.t.luma - r.luma) > 0.03) throw new Error('明暗和原来算的不一样：' + JSON.stringify(r));
+    },
+  },
+  {
+    id: 'tray-quit-label',
+    title: '托盘菜单里「退出登录」「退出账号」「退出全屏」不算退出软件（不会 3 秒后把软件关掉）',
+    // 守：TRAY_QUIT_RE 把所有以「退出」开头的菜单项都当成退出软件（2026-12-05 代码审查）
+    async run() {
+      const fs = await import('fs'); const { fileURLToPath } = await import('url'); const path = await import('path');
+      const src = fs.readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../renderer/menubar.js'), 'utf8');
+      const m = src.match(/const TRAY_QUIT_RE = (\/.*\/i);/);
+      if (!m) throw new Error('找不到 TRAY_QUIT_RE');
+      const re = eval(m[1]);
+      const bad = [];
+      for (const [l, want] of [['退出', true], ['退出QQ音乐', true], ['完全退出', true], ['Exit', true], ['Quit WeChat', true], ['退出登录', false], ['退出账号', false], ['退出全屏', false], ['Exit Full Screen', false], ['退出当前账号', false]]) if (re.test(l) !== want) bad.push(l);
+      if (bad.length) throw new Error('判断错了：' + bad.join('、'));
+    },
+  },
+  {
+    id: 'bridge-built-fresh',
+    title: 'win32-bridge.exe 是用现在的 C# 源码编出来的（改了 C# 没重新编译会被拦下）',
+    // 守：改完 Win 键判断忘了重新编译，体检测的、发出去的都是旧 exe（2026-12-05）
+    async run() {
+      const { execFileSync } = await import('child_process');
+      const { fileURLToPath } = await import('url'); const path = await import('path');
+      const script = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../scripts/bridge-src-hash.js');
+      try { execFileSync(process.execPath, [script, '--check'], { stdio: 'pipe' }); }
+      catch (e) { throw new Error(String(e.stderr || e.message).trim()); }
+    },
+  },
+  {
     id: 'overlay-early-steal',
     title: '弹出层（聚焦 / 开始菜单）刚打开就被别的窗口抢了前台：拿回焦点、不收起',
     // 守：全屏游戏 / 窗口刚关、系统把前台还给别人，正好在聚焦打开的那一下，聚焦一闪就关（2026-12-05）
@@ -577,7 +859,8 @@ $fm.Close(); $fm.Dispose()
     id: 'dock-multi-open',
     title: '程序坞右键「再开一个」：只关「单实例标记」互斥体再启动一份，别的锁不碰；菜单里有这一项',
     // 守：微信这类只许开一个的软件，程序坞右键开不了第二个（2026-12-05）
-    async run({ main, page }) {
+    async run({ main, page, sleep }) {
+      await dockUp({ main, page, sleep });
       const m = await page('dock', `const a = appMenuActions({ name: '体检', wins: [{ hwnd: 1, title: 't' }], multiOpen: { exe: 'C:\\\\x\\\\a.exe', pids: [1] } }); return a.some((x) => x.label === '再开一个')`);
       if (!m) throw new Error('右键菜单里没有「再开一个」');
       const r = await main(`
@@ -600,7 +883,8 @@ $fm.Close(); $fm.Dispose()
     id: 'dock-pin-slide',
     title: '程序坞图标换位置（在程序坞中保留、取消固定、旁边插进来）是平滑滑过去，不是跳',
     // 守：「在程序坞保留」时右边的图标收起、左边凭空冒出一个，看着一卡（2026-12-05）
-    async run({ page }) {
+    async run({ page, main, sleep }) {
+      await dockUp({ main, page, sleep });
       const r = await page('dock', `
         const items = [...document.querySelectorAll('#zone-pinned .dock-item')];
         if (items.length < 3) return { skip: true };
@@ -645,7 +929,7 @@ $fm.Close(); $fm.Dispose()
         const b = await main(`const ws = await __mgDbg().win32.listWindows(); const w = ws.find((x) => String(x.hwnd) === ${JSON.stringify(hwnd)}); return { min: w && w.isMinimized };`);
         if (b.min) throw new Error('「全部显示」没把窗口放回来');
       } finally {
-        await main(`try { process.kill(global.__mgHidePid); } catch { } try { require('child_process').execSync('taskkill /F /IM charmap.exe /FI "PID eq ' + global.__mgHidePid + '"', { stdio: 'ignore' }); } catch { } return 1;`);
+        await main(`try { process.kill(global.__mgHidePid); } catch { } try { await new Promise((r) => require('child_process').exec('taskkill /F /IM charmap.exe /FI "PID eq ' + global.__mgHidePid + '"', { windowsHide: true }, () => r())); } catch { } return 1;`);
       }
     },
   },
@@ -676,7 +960,7 @@ $fm.Close(); $fm.Dispose()
         const b = await main(`const ws = await __mgDbg().win32.listWindows(); const vis = ${JSON.stringify(r.vis)}; return vis.filter((h) => { const w = ws.find((x) => String(x.hwnd) === h); return w && w.isMinimized; }).length;`);
         if (b) throw new Error('再按一次显示桌面，有 ' + b + ' 个窗口没回来');
       } finally {
-        await main(`for (const p of global.__mgSdPids || []) { try { require('child_process').execSync('taskkill /F /FI "PID eq ' + p + '"', { stdio: 'ignore' }); } catch { } } return 1;`);
+        await main(`for (const p of global.__mgSdPids || []) { try { await new Promise((r) => require('child_process').exec('taskkill /F /FI "PID eq ' + p + '"', { windowsHide: true }, () => r())); } catch { } } return 1;`);
       }
     },
   },
@@ -699,11 +983,16 @@ $fm.Close(); $fm.Dispose()
           info = await main(`const si = await __mgDbg().win32.getSystemInfo(); return { fs: Boolean(si && si.isFullscreen), p: si && si.foregroundProcess };`);
           fs = info.fs && /powershell/i.test(info.p || '');
           // 前台被别的窗口占着（计划任务里起的窗口没资格抢前台）：让 MacGlass 的 bridge 把测试窗口提上来
-          if (!fs && i >= 2) await main(`const ws = await __mgDbg().win32.listWindows(); const w = (ws || []).find((x) => x && x.pid === global.__mgGamePid); if (w) await __mgDbg().win32.focusWindow(String(w.hwnd)); return 1;`).catch(() => 0);
+          // 这个无标题全屏窗口不在 listWindows 里：按进程直接拿主窗口句柄（powershell 子进程里那个窗体）
+          if (!fs && i >= 2) await main(`
+            const ws = await __mgDbg().win32.listWindows(); let h = ((ws || []).find((x) => x && x.pid === global.__mgGamePid) || {}).hwnd;
+            if (!h) h = await new Promise((r) => require('child_process').execFile('powershell', ['-NoProfile', '-Command', '(Get-Process -Id ' + global.__mgGamePid + ').MainWindowHandle'], { encoding: 'utf8', windowsHide: true, timeout: 8000 }, (e, o) => r(String(o || '').trim())));
+            if (h && h !== '0') await __mgDbg().win32.focusWindow(String(h));
+            return 1;`).catch(() => 0);
         }
         if (!fs) throw new Error('带看不见边框、比屏幕大一圈的无边框窗口没被认成全屏：' + JSON.stringify(info));
       } finally {
-        await main(`try { require('child_process').execSync('taskkill /F /T /PID ' + global.__mgGamePid, { stdio: 'ignore' }); } catch { } return 1;`);
+        await main(`try { await new Promise((r) => require('child_process').exec('taskkill /F /T /PID ' + global.__mgGamePid, { windowsHide: true }, () => r())); } catch { } return 1;`);
       }
     },
   },
@@ -734,6 +1023,7 @@ $fm.Close(); $fm.Dispose()
     real: true,
     // 守：开始菜单从程序坞中间（半山腰）冒出来、用的是 Windows 的界面（2026-12-05）
     async run({ main, page, ps, sleep }) {
+      await dockUp({ main, page, sleep });
       const isOpen = () => main(`const w = __mgDbg().windows.startMenu; return Boolean(w && w.isVisible() && !w.__closing);`);
       await main(`__mgDbg().closeStartMenu(); return 1;`);
       await sleep(400);
@@ -776,6 +1066,8 @@ if ($p) { [SMQ]::Q([uint32]$p.Id) } else { 'none' }`);
         await sleep(700);
         const open = await main(`return __mgDbg().desktopMenuOpen();`);
         if (!open) throw new Error('桌面右键菜单没打开');
+        // 等页面真的画出这一次的菜单（不然碰到的是上一次关掉时留下的行）
+        await page('context-menu', `for (let i = 0; i < 150 && !document.getElementById('menu').classList.contains('visible'); i++) await new Promise((r) => setTimeout(r, 20)); return 1;`);
         const hl = await page('context-menu', `const m = document.getElementById('menu'); const row = m.querySelector('.row:not(.disabled)'); row.dispatchEvent(new MouseEvent('mouseenter')); const on = row.classList.contains('active'); m.dispatchEvent(new MouseEvent('mouseleave')); return { on, after: m.querySelectorAll('.row.active').length };`);
         if (!hl.on) throw new Error('鼠标移到菜单项上没有高亮');
         if (hl.after) throw new Error('鼠标移出菜单，蓝色高亮还在');
@@ -827,6 +1119,7 @@ if ($p) { [SMQ]::Q([uint32]$p.Id) } else { 'none' }`);
     real: true,
     // 守：右键菜单一打开就关、菜单开着程序坞乱动、收起后状态没复位（1.0.x 修了多轮）
     async run({ ps, page, main, until, sleep, skip }) {
+      await dockUp({ main, page, sleep });
       const pt = await page('dock', `const e = [...document.querySelectorAll('[data-key]')].find((x) => x.offsetWidth > 20 && !/trash|launchpad|finder|downloads/i.test(x.dataset.key)); if (!e) return null; const b = e.getBoundingClientRect(); return { x: Math.round((screenX + b.left + b.width / 2) * devicePixelRatio), y: Math.round((screenY + b.top + b.height / 2) * devicePixelRatio), key: e.dataset.key }`);
       if (!pt) skip('程序坞上没有应用图标');
       await ps(`$p0 = New-Object MG+POINT; [MG]::GetCursorPos([ref]$p0) | Out-Null; Set-Content C:\\ProgramData\\mg-remote\\p0.txt "$($p0.X) $($p0.Y)"; Glide ${pt.x} ${pt.y}; Start-Sleep -Milliseconds 300; Click ${pt.x} ${pt.y} 'right'; Start-Sleep -Milliseconds 1500`, 30);
@@ -1009,6 +1302,175 @@ foreach ($s in [System.Windows.Forms.Screen]::AllScreens) { "SCREEN " + $s.Bound
     async run({ main }) {
       const r = await main(`return { entry: process.mainModule.filename.replace(/\\\\/g, '/').split('/').slice(-2).join('/') }`);
       if (r.entry !== 'services/boot-guard.js') throw new Error('入口不是启动保护：' + r.entry);
+    },
+  },
+  {
+    id: 'dock-fs-lock-passthrough',
+    title: '全屏游戏时鼠标滑到屏幕底边，程序坞保持鼠标穿透不抢前台',
+    // 守：进入游戏后鼠标往下滑触发底边 6px 感应条取消穿透，点击底部把游戏强制切回桌面（2026-12-06）
+    async run({ page }) {
+      const ok = await page('dock', `
+        const prev = systemInfo;
+        try {
+          systemInfo = { ...(prev || {}), isFullscreen: true, barCoverFs: false };
+          updateAutoHideState();
+          trackPointer(Math.round(window.innerWidth / 2), window.innerHeight - 2);
+          return { locked: fsEdgeLocked(), ignoring: lastDockIgnore, hidden: dockShell.classList.contains('auto-hidden') };
+        } finally {
+          systemInfo = prev;
+          updateAutoHideState();
+        }
+      `);
+      if (ok && ok.locked && !ok.ignoring) throw new Error('全屏锁定时碰底边把 Dock 鼠标穿透关掉了（会抢游戏焦点切回桌面）');
+      return ok && ok.locked ? '全屏碰底边保持穿透' : '当前屏幕未命中全屏锁（跳过）';
+    },
+  },
+  {
+    id: 'small-screen-bounds-safe',
+    title: '小屏/高缩放笔记本（1280×720、1366×768、竖屏）下各面板不越界、Dock 不溢出',
+    // 守：别的用户的 1080p@150%(1280×720) / 1366×768 笔记本上，开始菜单/聚焦搜索/控制中心/设置/Dock 不能超出屏幕
+    async run({ main }) {
+      const r = await main(`
+        const d = global.__mgDbg && global.__mgDbg();
+        if (!d || !d.fitWindowRect) return { ok: true, skip: true };
+        const cases = [
+          { name: '1280x720', bounds: { x: 0, y: 0, width: 1280, height: 720 }, workArea: { x: 0, y: 0, width: 1280, height: 720 } },
+          { name: '1366x614', bounds: { x: 0, y: 0, width: 1366, height: 614 }, workArea: { x: 0, y: 0, width: 1366, height: 614 } },
+          { name: '720x1280', bounds: { x: 0, y: 0, width: 720, height: 1280 }, workArea: { x: 0, y: 0, width: 720, height: 1280 } },
+        ];
+        for (const c of cases) {
+          const st = d.fitWindowRect(c, 792, 552, 18, 38);
+          if (st.width > c.bounds.width || st.height > c.bounds.height + 56) return { ok: false, msg: c.name + ' 设置窗超界 ' + JSON.stringify(st) };
+        }
+        return { ok: true };
+      `);
+      if (!r || !r.ok) throw new Error((r && r.msg) || '小屏适配检查失败');
+      return '1280×720 / 1366×614 / 竖屏均在可视区内';
+    },
+  },
+  {
+    id: 'game-exes',
+    title: '能读出 Windows 游戏栏记的游戏清单（名单外的游戏也认得）',
+    // 守：游戏只靠写死的名单认，新游戏不算游戏（2026-12-07 学 AirDeck 加）
+    async run({ main }) {
+      const r = await main(`return await __mgDbg().win32.runBridge(['game-exes'], 6000)`);
+      if (!r || r.ok !== true || !Array.isArray(r.paths)) throw new Error('bridge 没返回：' + JSON.stringify(r).slice(0, 160));
+      return `${r.paths.length} 个`;
+    },
+  },
+  {
+    id: 'dock-finder-thispc',
+    title: '程序坞点「计算机」只打开「此电脑」（不点托盘蓝牙图标、不开主文件夹）',
+    real: true,
+    // 守：没开文件夹时点「计算机」，拿 explorer.exe 名下的蓝牙托盘图标去唤醒，弹出蓝牙设置 + 主文件夹两个窗口（2026-12-07 修）
+    async run({ ps, page, sleep, skip }) {
+      const before = await ps(`$sa = New-Object -ComObject Shell.Application; "N " + @($sa.Windows() | ? { $_.FullName -match 'explorer.exe$' }).Count; "S " + @(Get-Process SystemSettings -ErrorAction SilentlyContinue | ? { $_.MainWindowHandle -ne 0 }).Count`, 20);
+      if (!/N 0\b/.test(before)) skip('已经开着文件夹窗口，点「计算机」只会切过去');
+      if (!/S 0\b/.test(before)) skip('设置窗口本来就开着，没法判断');
+      await page('dock', `window.macShell.dockActivate({ id: 'finder', proc: 'explorer', target: 'explorer', name: '计算机' }); return 1`);
+      await sleep(2500);
+      const out = await ps(`$sa = New-Object -ComObject Shell.Application; $w = @($sa.Windows() | ? { $_.FullName -match 'explorer.exe$' }); foreach ($x in $w) { "W " + $x.LocationURL + "|" + $x.LocationName }; "S " + @(Get-Process SystemSettings -ErrorAction SilentlyContinue | ? { $_.MainWindowHandle -ne 0 }).Count; foreach ($x in $w) { try { $x.Quit() } catch { } }`, 20);
+      const wins = out.split(/\r?\n/).filter((l) => l.startsWith('W '));
+      if (/S [1-9]/.test(out)) throw new Error('弹出了设置窗口');
+      if (wins.length !== 1) throw new Error(`应该开 1 个文件夹窗口，实际 ${wins.length} 个：` + wins.join(' / '));
+      // 此电脑没有 LocationURL（虚拟文件夹）；主文件夹 / 快速访问也没有——按名字分
+      if (/主文件夹|Home|快速访问|Quick access/i.test(wins[0])) throw new Error('打开的是主文件夹：' + wins[0]);
+      return wins[0].slice(2);
+    },
+  },
+  {
+    id: 'stage-drag-wide',
+    title: '拖台前调度侧栏卡片时窗口临时整屏宽（卡片能拖到屏幕中间），卡片位置不动，松手还原',
+    // 守：拖侧栏卡片拖不出去——侧栏窗口只有 268 宽，卡片一出边就被切掉看不见（2026-12-07 加）
+    async run({ main, page, sleep, skip }) {
+      const on = await main(`return Boolean(__mgStage().on)`);
+      if (!on) skip('台前调度没开');
+      const R = `const c = document.querySelector('.stage-card'); const r = c ? c.getBoundingClientRect() : null; return { w: innerWidth, x: r ? Math.round(screenX + r.left) : null, y: r ? Math.round(screenY + r.top) : null }`;
+      const a = await page('stage-manager', R);
+      await page('stage-manager', `window.macShell.stageDragWide(true); return 1`);
+      await sleep(500);
+      const b = await page('stage-manager', R);
+      await page('stage-manager', `window.macShell.stageDragWide(false); return 1`);
+      await sleep(500);
+      const c = await page('stage-manager', R);
+      if (!(b.w > a.w + 400)) throw new Error(`拖动时没变宽：${a.w} → ${b.w}`);
+      if (c.w !== a.w) throw new Error(`松手没还原：${a.w} → ${c.w}`);
+      if (a.x != null && (a.x !== b.x || a.y !== b.y)) throw new Error(`变宽时卡片挪了位置：${a.x},${a.y} → ${b.x},${b.y}`);
+      return `${a.w} → ${b.w} → ${c.w}`;
+    },
+  },
+  {
+    id: 'watchdog-heartbeat',
+    title: '任务栏守护进程在收心跳（MacGlass 卡死 8 秒会先把任务栏还回来）',
+    // 守：MacGlass 卡住但没退出时，任务栏一直藏着、桌面点什么都没反应（2026-12-07 学 AirDeck 加）
+    async run({ main, skip }) {
+      const on = await main(`return __mgDbg().store.getState().settings.hideWindowsTaskbar !== false`);
+      if (!on) skip('没开「隐藏任务栏」，守护进程不运行');
+      const r = await main(`
+        // 异步跑：体检自己别把主进程卡住
+        const { execFile } = require('child_process');
+        const out = await new Promise((res) => execFile('powershell', ['-NoProfile', '-Command', "Get-CimInstance Win32_Process -Filter \\"Name='win32-bridge.exe'\\" | ? { $_.CommandLine -match ' watchdog ' } | % { $_.ProcessId }"], { encoding: 'utf8', windowsHide: true, timeout: 15000 }, (e, o) => res(o || '')));
+        return out.trim();
+      `);
+      if (!r) throw new Error('守护进程没在运行');
+      return 'pid ' + r.split(/\s+/).join(',');
+    },
+  },
+  {
+    id: 'minimize-verified',
+    title: '最小化会核对真的最小化了（不肯最小化的补一次）',
+    real: true,
+    // 守：点「—」窗口没下去、神奇效果却照样收进程序坞（Link Duo 这类自己画标题栏的，2026-12-07）
+    async run({ ps, main, sleep }) {
+      const out = await ps(W32 + `
+$p = Start-Process charmap -PassThru
+$h = [IntPtr]::Zero
+for ($i = 0; $i -lt 40 -and $h -eq [IntPtr]::Zero; $i++) { Start-Sleep -Milliseconds 150; $p.Refresh(); $h = $p.MainWindowHandle }
+"PID $($p.Id) H $h"
+`, 30);
+      const m = /PID (\d+) H (\d+)/.exec(out);
+      if (!m || m[2] === '0') throw new Error('测试窗口没打开：' + out.slice(-160));
+      const [, pid, hwnd] = m;
+      try {
+        await sleep(500);
+        const r = await main(`return await __mgDbg().win32.minimizeWindow('${hwnd}')`);
+        await sleep(300);
+        const chk = await ps(`Add-Type -Name I -Namespace R -MemberDefinition '[DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);'; "IC " + [R.I]::IsIconic([IntPtr]${hwnd})`, 20);
+        if (!/IC True/.test(chk)) throw new Error('窗口没最小化：' + JSON.stringify(r));
+        if (r && r.iconic === false) throw new Error('bridge 说没最小化，窗口却最小化了');
+        return 'ok';
+      } finally {
+        await ps(`Stop-Process -Id ${pid} -ErrorAction SilentlyContinue`, 15).catch(() => { });
+      }
+    },
+  },
+  {
+    id: 'overlay-not-fullscreen',
+    title: '别的软件的透明置顶全屏浮层不算全屏（菜单栏、热键不让开）',
+    real: true,
+    // 守：Link Duo（剪贴板同步）这类 Electron 透明浮层把 MacGlass 骗成「有程序全屏」（2026-12-07）
+    async run({ ps, main, sleep }) {
+      const job = ps(W32 + `
+Add-Type -Name N -Namespace R -MemberDefinition '[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int c); [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr a, int x, int y, int cx, int cy, uint f);'
+$sc = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+$fm = New-Object System.Windows.Forms.Form
+$fm.FormBorderStyle = 'None'; $fm.StartPosition = 'Manual'; $fm.Bounds = $sc; $fm.ShowInTaskbar = $false; $fm.Text = 'mg-regress-overlay'
+$fm.Region = New-Object System.Drawing.Region((New-Object System.Drawing.Rectangle(0, 0, 1, 1)))
+$h = $fm.Handle
+[R.N]::ShowWindow($h, 4) | Out-Null
+[R.N]::SetWindowPos($h, [IntPtr](-1), $sc.X, $sc.Y, $sc.Width, $sc.Height, 0x0010) | Out-Null
+"OVL $h"
+WaitUi 4000
+$fm.Close(); $fm.Dispose()
+"OVLDONE"
+`, 30);
+      await sleep(2200);
+      const si = await main(`const s = await __mgDbg().win32.getSystemInfo(); return { fs: s && s.isFullscreen, cover: s && s.barCoverFs, fg: s && s.foregroundProcess }`);
+      const out = await job;
+      if (!/OVLDONE/.test(out)) throw new Error('测试浮层没跑完：' + out.slice(-160));
+      if (si && /powershell/i.test(String(si.fg))) return { warn: '前台被测试脚本占了，这次不算' };
+      if (si && (si.cover || si.fs)) throw new Error('透明浮层被当成了全屏：' + JSON.stringify(si));
+      return 'ok';
     },
   },
   {

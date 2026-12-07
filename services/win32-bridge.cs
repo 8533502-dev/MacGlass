@@ -50,6 +50,8 @@ namespace MacGlassBridge
 
         [DllImport("user32.dll")]
         private static extern bool IsZoomed(IntPtr hWnd);
+        [DllImport("dwmapi.dll", EntryPoint = "DwmFlush")]
+        private static extern int BridgeDwmFlush();
 
         [DllImport("user32.dll")]
         private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
@@ -185,6 +187,8 @@ namespace MacGlassBridge
 
         [DllImport("user32.dll")]
         private static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+        [DllImport("user32.dll", EntryPoint = "ShowWindowAsync")]
+        private static extern bool MgShowWindowAsync(IntPtr hWnd, int nCmdShow);
 
         [DllImport("user32.dll")]
         private static extern IntPtr SendMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
@@ -302,7 +306,57 @@ namespace MacGlassBridge
         }
         static long recycleCountCache = -1;
         static DateTime recycleCountAt = DateTime.MinValue;
+        // 按盘分开查：系统盘 3 秒一次（和以前一样跟手），其它本地硬盘 15 秒一次，U 盘、网络盘不碰。
+        // 以前一次查所有盘：休眠的机械硬盘每 3 秒被叫醒一次（醒的那几秒系统信息整个卡住），网络盘断开时更慢
+        static readonly Dictionary<string, long> rbDriveCount = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+        static readonly Dictionary<string, DateTime> rbDriveAt = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
         static long RecycleBinCount()
+        {
+            try
+            {
+                string sysRoot = Path.GetPathRoot(Environment.SystemDirectory) ?? "C:\\";
+                long total = 0;
+                bool ok = false;
+                foreach (var d in DriveInfo.GetDrives())
+                {
+                    if (d.DriveType != DriveType.Fixed) continue;
+                    string root = d.Name;
+                    double every = string.Equals(root, sysRoot, StringComparison.OrdinalIgnoreCase) ? 2.5 : 15;
+                    long n; DateTime at;
+                    if (rbDriveCount.TryGetValue(root, out n) && rbDriveAt.TryGetValue(root, out at) && (DateTime.UtcNow - at).TotalSeconds < every) { total += n; ok = true; continue; }
+                    long got = RecycleBinCountAt(root);
+                    rbDriveAt[root] = DateTime.UtcNow;
+                    if (got < 0) { rbDriveCount[root] = 0; continue; }
+                    rbDriveCount[root] = got;
+                    total += got;
+                    ok = true;
+                }
+                if (ok) return total;
+            }
+            catch { }
+            return RecycleBinCountAll();
+        }
+        static long RecycleBinCountAt(string root)
+        {
+            try
+            {
+                if (IntPtr.Size == 8)
+                {
+                    var r = new SHQUERYRBINFO64();
+                    r.cbSize = Marshal.SizeOf(typeof(SHQUERYRBINFO64));
+                    if (SHQueryRecycleBin64(root, ref r) == 0) return r.i64NumItems;
+                }
+                else
+                {
+                    var r = new SHQUERYRBINFO();
+                    r.cbSize = Marshal.SizeOf(typeof(SHQUERYRBINFO));
+                    if (SHQueryRecycleBin(root, ref r) == 0) return r.i64NumItems;
+                }
+            }
+            catch { }
+            return -1;
+        }
+        static long RecycleBinCountAll()
         {
             try
             {
@@ -417,11 +471,11 @@ namespace MacGlassBridge
                     string c = argList.Count > 0 ? argList[0] : "";
                     if (c == "system-info" || c == "windows" || c == "wallpaper" || c == "desktop-clear-top" || c == "window-shift" || c == "desktop-win-fix" || c == "desktop-workareas-set" || c == "bar-luma" ||
                         c == "focus" || c == "minimize" || c == "maximize-toggle" || c == "capture-window" || c == "close" || c == "window-normal-rect" ||
-                        c == "window-rects" || c == "capture-many" || c == "wake-app" || c == "reveal-desktop" ||
+                        c == "window-rects" || c == "capture-many" || c == "wake-app" || c == "has-visible-window" || c == "reveal-desktop" ||
                         c == "media" || c == "volume-get" || c == "volume-set" || c == "volume-mute-toggle" || c == "brightness-get" ||
                         c == "brightness-set" || c == "tile-window" || c == "kill-pid" || c == "show-desktop" || c == "space-left" ||
                         c == "space-right" || c == "z-bottom" || c == "lock" || c == "desktop-mac-layout" ||
-                        c == "hub-perf" || c == "hub-bt" || c == "hub-clipseq" || c == "screen-rect")
+                        c == "hub-perf" || c == "hub-bt" || c == "hub-clipseq" || c == "hub-privacy" || c == "screen-rect" || (c == "taskbar" && argList.Count > 1 && argList[1] == "hide"))
                     {
                         var buf = new StringWriter();
                         Console.SetOut(buf);
@@ -483,13 +537,49 @@ namespace MacGlassBridge
                                 break;
                             }
                             FocusWindow(fh);
+                            if (args[1] != "shell" && IsWindow(fh) && (!IsWindowVisible(fh) || IsIconic(fh)))
+                            {
+                                uint fpid; GetWindowThreadProcessId(fh, out fpid);
+                                var fpi = GetProcInfo(fpid);
+                                Console.WriteLine(Json.Serialize(new Dictionary<string, object> { { "ok", false }, { "hidden", true }, { "pid", (long)fpid }, { "exePath", fpi.Path ?? "" }, { "name", fpi.AppName ?? "" } }));
+                                break;
+                            }
                             Console.WriteLine("{\"ok\":true}");
                         }
                         break;
                     case "minimize":
-                        ShowWindow(new IntPtr(long.Parse(args[1])), SW_MINIMIZE);
-                        Console.WriteLine("{\"ok\":true}");
-                        break;
+                        {
+                            IntPtr minH = new IntPtr(long.Parse(args[1]));
+                            // 不等对方回应（软件卡住也不会把 bridge 拖住），然后核对真的最小化了：
+                            // 有的软件（自己画标题栏的 Electron、游戏）不理这一下，60ms 还没最小化就改发系统菜单的「最小化」命令再等一会儿
+                            MgShowWindowAsync(minH, 6 /* SW_MINIMIZE */);
+                            bool iconic = false;
+                            var swWait = Stopwatch.StartNew();
+                            while (swWait.ElapsedMilliseconds < 60) { if (IsIconic(minH)) { iconic = true; break; } Thread.Sleep(2); }
+                            if (!iconic && IsWindow(minH))
+                            {
+                                PostMessage(minH, 0x0112 /* WM_SYSCOMMAND */, new IntPtr(0xF020 /* SC_MINIMIZE */), IntPtr.Zero);
+                                while (swWait.ElapsedMilliseconds < 220) { if (IsIconic(minH)) { iconic = true; break; } Thread.Sleep(4); }
+                            }
+                            // 最小化时直接缩回托盘的（窗口没了）也算成功
+                            if (!iconic && (!IsWindow(minH) || !IsWindowVisible(minH))) iconic = true;
+                            // Qt6(微信) / Chromium(抖音/Chrome) 的 DirectComposition 硬件图层在 ShowWindow 返回后需 10~18ms 才彻底撤出 DWM；
+                            // 此时神奇效果首帧已 100% 盖住原窗，按 16ms / VSync 冲刷 DWM 后再起手收缩，彻底杜绝双影闪一下
+                            try
+                            {
+                                var swMin = Stopwatch.StartNew();
+                                int flushes = 0;
+                                while (flushes < 4 && swMin.ElapsedMilliseconds < 20)
+                                {
+                                    if (BridgeDwmFlush() != 0) { Thread.Sleep(8); break; }
+                                    flushes++;
+                                    if (swMin.ElapsedMilliseconds >= 14 && IsIconic(minH)) break;
+                                }
+                            }
+                            catch { }
+                            Console.WriteLine(iconic ? "{\"ok\":true}" : "{\"ok\":true,\"iconic\":false}");
+                            break;
+                        }
                     case "maximize-toggle":
                         ToggleMaximizeWindow(new IntPtr(long.Parse(args[1])));
                         Console.WriteLine("{\"ok\":true}");
@@ -533,6 +623,29 @@ namespace MacGlassBridge
                     case "taskbar":
                         SetTaskbarVisible(args.Length > 1 && args[1].ToLowerInvariant() == "show");
                         Console.WriteLine("{\"ok\":true}");
+                        break;
+                    case "taskbar-recover":
+                        {
+                            // 独立任务栏急救工具（对标 TaskbarRecovery）：即使主程序异常退出或蓝屏重启后也能一键恢复原生任务栏、自动隐藏与全屏工作区
+                            try { EventWaitHandle ev; if (EventWaitHandle.TryOpenExisting(WatchdogStopEventName, out ev)) { using (ev) ev.Set(); } } catch { }
+                            try
+                            {
+                                IntPtr bar = FindWindow(null, "MacGlassTopAppBar");
+                                if (bar != IntPtr.Zero) PostMessage(bar, 0x0010 /* WM_CLOSE */, IntPtr.Zero, IntPtr.Zero);
+                            }
+                            catch { }
+                            try { AutoHideEdge.Restore(); } catch { }
+                            try { SetTaskbarAutoHide(false); } catch { }
+                            try { SetTaskbarVisible(true); } catch { }
+                            try { RestoreDefaultWorkArea(); } catch { }
+                            try { OffsetDesktopIcons(0); } catch { }
+                            bool showUi = args.Length > 1 && args[1].Equals("--ui", StringComparison.OrdinalIgnoreCase);
+                            if (showUi)
+                            {
+                                try { System.Windows.Forms.MessageBox.Show("Windows 原生任务栏与桌面工作区已恢复正常。", "MacGlass 任务栏急救", System.Windows.Forms.MessageBoxButtons.OK, System.Windows.Forms.MessageBoxIcon.Information); } catch { }
+                            }
+                            Console.WriteLine("{\"ok\":true}");
+                        }
                         break;
                     case "taskbar-autohide":
                         {
@@ -600,6 +713,15 @@ namespace MacGlassBridge
                                 args.Length > 5 && args[5] == "tray-first"
                             );
                             Console.WriteLine("{\"ok\":true,\"how\":\"" + wr + "\"}");
+                        }
+                        break;
+                    case "has-visible-window":
+                        {
+                            int hpid = args.Length > 1 ? int.Parse(args[1]) : 0;
+                            string hexe = args.Length > 2 ? args[2] : "";
+                            IntPtr hw = FindVisibleMainWindowOf(hexe, hpid);
+                            if (hw != IntPtr.Zero) WinFix.ForceForeground(hw);
+                            Console.WriteLine("{\"ok\":true,\"visible\":" + (hw != IntPtr.Zero ? "true" : "false") + ",\"hwnd\":" + hw.ToInt64() + "}");
                         }
                         break;
                     case "extract-icon":
@@ -928,6 +1050,16 @@ namespace MacGlassBridge
         static bool thumbWorker;
         static void ThumbWork()
         {
+            // 后台补截图不急：进入 Windows 的后台模式（CPU、磁盘都排在最后），不和前台的软件、游戏抢
+            bool bg = false;
+            try { bg = SetThreadPriority(GetCurrentThread(), 0x00010000 /* THREAD_MODE_BACKGROUND_BEGIN */); } catch { }
+            try { ThumbWorkLoop(); }
+            finally { if (bg) { try { SetThreadPriority(GetCurrentThread(), 0x00020000 /* THREAD_MODE_BACKGROUND_END */); } catch { } } }
+        }
+        [DllImport("kernel32.dll")] static extern bool SetThreadPriority(IntPtr hThread, int nPriority);
+        [DllImport("kernel32.dll")] static extern IntPtr GetCurrentThread();
+        static void ThumbWorkLoop()
+        {
             while (true)
             {
                 IntPtr h;
@@ -940,6 +1072,13 @@ namespace MacGlassBridge
                 try
                 {
                     if (!IsWindow(h) || IsIconic(h) || IsHungAppWindow(h)) continue;
+                    // 前台是全屏游戏 / 全屏视频：先不截（截图要从显卡读回整窗画面，游戏会周期性掉一帧）。
+                    // 下次列表刷新时再排队，退出全屏后自然补上
+                    if (IsForegroundFullscreen(GetForegroundWindow(), 0))
+                    {
+                        lock (thumbQ) thumbInput.Remove(h.ToInt64());
+                        continue;
+                    }
                     string outFile = Path.Combine(ThumbCacheDir, "win-" + h.ToInt64().ToString() + ".jpg");
                     string tmp = outFile + ".tmp";
                     RECT vis;
@@ -1019,22 +1158,36 @@ namespace MacGlassBridge
 
         static void RestoreDefaultWorkArea()
         {
-            // Query actual Shell_TrayWnd height if present, fallback to 48px
-            int trayHeight = 48;
+            // 按任务栏实际所在的边让出位置：以前一律当它在底下（高度量不到就按 48），
+            // 任务栏在左边 / 右边 / 上面的电脑，MacGlass 崩了以后最大化的窗口会盖住任务栏
+            var bounds = Screen.PrimaryScreen.Bounds;
+            var rect = new RECT { Left = bounds.Left, Top = bounds.Top, Right = bounds.Right, Bottom = bounds.Bottom };
+            bool placed = false;
             try
             {
                 IntPtr tray = FindExplorerTrayWnd();
-                if (tray != IntPtr.Zero)
+                RECT r;
+                if (tray != IntPtr.Zero && GetWindowRect(tray, out r) && r.Right - r.Left > 20 && r.Bottom - r.Top > 20)
                 {
-                    RECT r;
-                    if (GetWindowRect(tray, out r) && (r.Bottom - r.Top) > 20 && (r.Bottom - r.Top) < 160)
+                    int w = r.Right - r.Left, h = r.Bottom - r.Top;
+                    if (w >= h)
                     {
-                        trayHeight = r.Bottom - r.Top;
+                        if (h < bounds.Height / 3)
+                        {
+                            if (r.Top <= bounds.Top + 2) rect.Top = Math.Min(bounds.Bottom, r.Bottom); else rect.Bottom = Math.Max(bounds.Top, r.Top);
+                            placed = true;
+                        }
+                    }
+                    else if (w < bounds.Width / 3)
+                    {
+                        if (r.Left <= bounds.Left + 2) rect.Left = Math.Min(bounds.Right, r.Right); else rect.Right = Math.Max(bounds.Left, r.Left);
+                        placed = true;
                     }
                 }
             }
             catch { }
-            SetPrimaryWorkArea(0, trayHeight);
+            if (!placed) rect.Bottom = bounds.Bottom - 48;
+            SystemParametersInfo(SPI_SETWORKAREA, 0, ref rect, SPIF_SENDCHANGE);
         }
 
         static void SendKeyCombo(byte modVk, byte keyVk)
@@ -1454,13 +1607,15 @@ namespace MacGlassBridge
                 {
                     if (hwnd == IntPtr.Zero || idObj != 0) return;
                     bool overlay = IsScreenshotOverlay(hwnd, parentPid);
+                    bool fs = !overlay && IsForegroundFullscreen(hwnd, parentPid);
                     lock (Console.Out)
                     {
                         Console.WriteLine(Json.Serialize(new Dictionary<string, object>
                         {
                             { "event", "foreground" },
                             { "hwnd", hwnd.ToInt64().ToString() },
-                            { "overlay", overlay }
+                            { "overlay", overlay },
+                            { "fs", fs }
                         }));
                         Console.Out.Flush();
                     }
@@ -1469,9 +1624,43 @@ namespace MacGlassBridge
             };
             IntPtr fgHook = SetWinEventHook(0x0003 /* EVENT_SYSTEM_FOREGROUND */, 0x0003, IntPtr.Zero, fgProc, 0, 0, 0x0002);
 
+            // 窗口开始 / 结束拖动（台前调度：拖进侧栏就收进去）。带上松手时光标位置（物理像素）
+            WinEventDelegate moveProc = (hHook, evType, hwnd, idObj, idChild, thread, time) =>
+            {
+                try
+                {
+                    if (hwnd == IntPtr.Zero || idObj != 0) return;
+                    uint pid;
+                    GetWindowThreadProcessId(hwnd, out pid);
+                    if (parentPid > 0 && pid == (uint)parentPid) return;
+                    POINT mpt;
+                    GetCursorPos(out mpt);
+                    RECT mr;
+                    if (!GetWindowRect(hwnd, out mr)) mr = new RECT();
+                    lock (Console.Out)
+                    {
+                        Console.WriteLine(Json.Serialize(new Dictionary<string, object>
+                        {
+                            { "event", "win-move" },
+                            { "phase", evType == 0x000A ? "start" : "end" },
+                            { "hwnd", hwnd.ToInt64().ToString() },
+                            { "x", mpt.X },
+                            { "y", mpt.Y },
+                            { "w", mr.Right - mr.Left },
+                            { "h", mr.Bottom - mr.Top }
+                        }));
+                        Console.Out.Flush();
+                    }
+                }
+                catch { }
+            };
+            IntPtr moveHook = SetWinEventHook(0x000A /* EVENT_SYSTEM_MOVESIZESTART */, 0x000B /* EVENT_SYSTEM_MOVESIZEEND */, IntPtr.Zero, moveProc, 0, 0, 0x0002);
+
             Application.Run();
             if (minHook != IntPtr.Zero) UnhookWinEvent(minHook);
             if (fgHook != IntPtr.Zero) UnhookWinEvent(fgHook);
+            if (moveHook != IntPtr.Zero) UnhookWinEvent(moveHook);
+            GC.KeepAlive(moveProc);
             GC.KeepAlive(minProc);
             GC.KeepAlive(fgProc);
             if (_kbHookId != IntPtr.Zero) UnhookWindowsHookEx(_kbHookId);
@@ -1491,16 +1680,12 @@ namespace MacGlassBridge
                 if (excludePid > 0 && pid == (uint)excludePid) return false;
                 if (GetProcInfo(pid).Name.Equals("electron", StringComparison.OrdinalIgnoreCase)) return false;
 
-                // 1. Shell notification state (QUNS_RUNNING_D3D_FULL_SCREEN=3, QUNS_PRESENTATION_MODE=4)
-                int quns = 0;
-                if (SHQueryUserNotificationState(out quns) == 0 && (quns == 3 || quns == 4))
-                {
-                    return true;
-                }
-
                 // 截图工具的遮罩不算全屏应用（由 IsScreenshotOverlay 单独处理：只把 MacGlass 变透明，截完马上回来）
                 if (IsScreenshotOverlay(fg, excludePid)) return false;
-                if (!IsWindowVisible(fg)) return false;
+                if (!IsWindowVisible(fg) || IsIconic(fg)) return false;
+                // 被系统藏起来的（别的虚拟桌面、UWP 后台挂起）：看不见就不是全屏
+                int fsCloaked = 0;
+                if (DwmGetWindowAttribute(fg, DWMWA_CLOAKED, out fsCloaked, Marshal.SizeOf(typeof(int))) == 0 && fsCloaked != 0) return false;
 
                 // 前台程序把鼠标锁在自己窗口里（游戏都这样，窗口化、最大化着玩的也是）：当成全屏，碰边缘什么都不弹
                 if (PointerClippedTo(fg)) return true;
@@ -1515,22 +1700,30 @@ namespace MacGlassBridge
                 }
 
                 // 2. Borderless fullscreen check (e.g. F11 browser video, borderless game)
-                RECT winRect;
-                if (!GetWindowRect(fg, out winRect)) return false;
+                //    普通最大化桌面软件上面 IsZoomed(fg) 已排除；到这里一定是非最大化窗口，允许 2px 边框容差，
+                //    且即使游戏保留了 WS_CAPTION 位（Unity/Unreal/WeGame 等无边框全屏常见），只要客户区铺满整屏也认作全屏！
+                RECT winRect, visRect;
+                if (!GetVisibleRect(fg, out visRect, out winRect)) return false;
+                // 带边框的窗口：比「看得见的边」（去掉看不见的拖拽边和阴影），不然一个刚好拉到屏幕大小的普通窗口会被算成全屏
+                if (hasThickFrame || hasCaption) winRect = visRect;
                 IntPtr hMon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
                 var mi = new MONITORINFO { cbSize = Marshal.SizeOf(typeof(MONITORINFO)) };
                 if (!GetMonitorInfo(hMon, ref mi)) return false;
 
+                const int fsTol = 2;
                 bool exactMonitorCover =
-                    winRect.Left == mi.rcMonitor.Left &&
-                    winRect.Top == mi.rcMonitor.Top &&
-                    winRect.Right == mi.rcMonitor.Right &&
-                    winRect.Bottom == mi.rcMonitor.Bottom;
+                    winRect.Left <= mi.rcMonitor.Left + fsTol &&
+                    winRect.Top <= mi.rcMonitor.Top + fsTol &&
+                    winRect.Right >= mi.rcMonitor.Right - fsTol &&
+                    winRect.Bottom >= mi.rcMonitor.Bottom - fsTol;
                 if (exactMonitorCover) return true;
 
-                // 3. 窗口没有标题栏，能画东西的那块（客户区）盖满整块屏：无边框游戏常带几像素看不见的边框、或者比屏幕大一点，窗口矩形对不上
-                //    普通软件最大化时有标题栏、让着菜单栏，客户区盖不满整块屏，不会算进来
-                if (!hasCaption && ClientCoversMonitor(fg, mi.rcMonitor.Left, mi.rcMonitor.Top, mi.rcMonitor.Right, mi.rcMonitor.Bottom)) return true;
+                // 3. 客户区铺满整块屏（无边框游戏常带看不见的边框、或者窗口矩形略大于/略小于屏幕）
+                if (ClientCoversMonitor(fg, mi.rcMonitor.Left, mi.rcMonitor.Top, mi.rcMonitor.Right, mi.rcMonitor.Bottom)) return true;
+                // 4. 系统说正在跑独占全屏 D3D / 演示模式（QUNS 3 / 4）：只在前台不是一个普通的、带边框没最大化的窗口时才信
+                //    （以前放在最前面无条件信：系统这个状态有时滞后，切回普通窗口后还被当成全屏，菜单栏、热键都让开）
+                int quns = 0;
+                if (!(hasThickFrame && hasCaption) && SHQueryUserNotificationState(out quns) == 0 && (quns == 3 || quns == 4)) return true;
                 return false;
             }
             catch { return false; }
@@ -1556,21 +1749,35 @@ namespace MacGlassBridge
             return false;
         }
 
+        static readonly HashSet<string> GameWindowClasses = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "RiotWindowClass", "UnrealWindow", "UnityWndClass", "Valve001", "SDL_app", "GLFW30",
+            "CryENGINE", "Direct3DWindowClass", "LaunchUnrealUWindowsClient", "Respawn001", "grcWindow", "LWJGL"
+        };
+
         static bool IsScreenshotOverlay(IntPtr fg, int excludePid)
         {
             if (fg == IntPtr.Zero) return false;
             try
             {
                 string cls = GetWindowClassName(fg);
-                if (cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd") return false;
+                if (cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd") return false;
                 // 截完以后截图工具的窗口常常还是「前台」但已经藏起来了，这时不能再算遮罩
                 if (!IsWindowVisible(fg) || IsIconic(fg)) return false;
                 uint pid;
                 GetWindowThreadProcessId(fg, out pid);
                 if (excludePid > 0 && pid == (uint)excludePid) return false;
+
+                // 独占全屏游戏 / 锁鼠标的游戏 / 已知游戏引擎窗口绝不是截图遮罩（修复英雄联盟等置顶无边框全屏游戏被误判成 overlay 1，导致触发角/切换器打断游戏）
+                if (GameWindowClasses.Contains(cls)) return false;
+                if (PointerClippedTo(fg)) return false;
+                int quns = 0;
+                if (SHQueryUserNotificationState(out quns) == 0 && quns == 3 /* QUNS_RUNNING_D3D_FULL_SCREEN */) return false;
+
                 string pn = GetProcInfo(pid).Name.ToLowerInvariant();
                 if (pn == "screenclippinghost" || pn == "snippingtool" || pn == "snipaste" || pn == "pixpin" ||
-                    pn == "sharex" || pn == "fscapture" || pn == "qqscreenshot" || pn == "screencapture" || pn == "feishu_screenshot")
+                    pn == "sharex" || pn == "fscapture" || pn == "qqscreenshot" || pn == "screencapture" ||
+                    pn == "feishu_screenshot" || pn == "flameshot" || pn == "greenshot" || pn == "lightshot" || pn == "picpick")
                 {
                     // 截图工具平时也有普通窗口（设置窗口等），要盖住屏幕才算
                     RECT rr;
@@ -1584,6 +1791,14 @@ namespace MacGlassBridge
                 if ((ex & 0x00000008 /* WS_EX_TOPMOST */) == 0) return false;
                 int st = GetWindowLong(fg, GWL_STYLE);
                 if ((st & WS_CAPTION) == WS_CAPTION) return false;
+                // 微信 / QQ / 飞书 / 钉钉自带截图遮罩：置顶无标题栏铺满屏
+                bool imShot = pn == "weixin" || pn == "wechat" || pn == "qq" || pn == "tim" || pn == "wxwork" || pn == "dingtalk" || pn == "feishu" || pn == "lark";
+                // 其他未知进程：必须是工具窗口（WS_EX_TOOLWINDOW）或非任务栏分层遮罩（WS_EX_LAYERED && !WS_EX_APPWINDOW），
+                // 绝不把普通置顶无边框全屏游戏/播放器误判成截图遮罩！
+                bool toolOverlay = (ex & 0x00000080 /* WS_EX_TOOLWINDOW */) != 0 ||
+                    ((ex & 0x00080000 /* WS_EX_LAYERED */) != 0 && (ex & 0x00040000 /* WS_EX_APPWINDOW */) == 0);
+                if (!imShot && !toolOverlay) return false;
+
                 RECT r;
                 if (!GetWindowRect(fg, out r)) return false;
                 IntPtr hMon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
@@ -2728,8 +2943,21 @@ namespace MacGlassBridge
         // 截取窗口看得见的部分（裁掉看不见的缩放边框），按原始分辨率（最宽 maxW）存成 JPEG，返回可见区域
         static bool CaptureVisibleToFile(IntPtr hWnd, string outPath, int maxW, out RECT vis)
         {
+            Bitmap unused;
+            return CaptureVisibleToFileCore(hWnd, outPath, maxW, false, out vis, out unused);
+        }
+
+        // 同时返回 32 位预乘 ARGB 内存位图，供原生 UpdateLayeredWindow 1ms 零跨进程瞬间盖住原窗
+        static bool CaptureVisibleToFileWithBitmap(IntPtr hWnd, string outPath, int maxW, out RECT vis, out Bitmap coverBmp)
+        {
+            return CaptureVisibleToFileCore(hWnd, outPath, maxW, true, out vis, out coverBmp);
+        }
+
+        static bool CaptureVisibleToFileCore(IntPtr hWnd, string outPath, int maxW, bool wantCover, out RECT vis, out Bitmap coverBmp)
+        {
             RECT win;
             vis = new RECT();
+            coverBmp = null;
             if (hWnd == IntPtr.Zero || IsIconic(hWnd) || !GetVisibleRect(hWnd, out vis, out win)) return false;
             int ww = win.Right - win.Left, wh = win.Bottom - win.Top;
             int vw = vis.Right - vis.Left, vh = vis.Bottom - vis.Top;
@@ -2740,25 +2968,54 @@ namespace MacGlassBridge
                 using (var full = new Bitmap(ww, wh, PixelFormat.Format32bppArgb))
                 {
                     bool ok = false;
-                    using (var g = Graphics.FromImage(full))
+                    // 前台完全无遮挡且全在屏幕内的窗口（如抖音视频、微信 Qt6 硬件加速窗）：直接走 3ms DWM 屏幕直采 ScreenCopy，
+                    // 彻底避免 PrintWindow(PW_RENDERFULLCONTENT) 触发 Qt6/硬件视频层瞬间闪烁或截出黑框
+                    bool fastScreenTried = false;
+                    bool usedScreenCopy = false;
+                    try
                     {
-                        IntPtr hdc = g.GetHdc();
-                        try { ok = PrintWindow(hWnd, hdc, 2); } // PW_RENDERFULLCONTENT
-                        finally { g.ReleaseHdc(hdc); }
-                        if (!ok)
+                        var vs = System.Windows.Forms.SystemInformation.VirtualScreen;
+                        bool inBounds = vis.Left >= vs.Left && vis.Top >= vs.Top && vis.Right <= vs.Right && vis.Bottom <= vs.Bottom;
+                        if (inBounds && hWnd == GetForegroundWindow() && !IsIconic(hWnd) && WindowShowsAtStrict(hWnd, vis))
                         {
-                            try
+                            fastScreenTried = true;
+                            using (var gFast = Graphics.FromImage(full))
                             {
-                                if (IsIconic(hWnd) || !WindowShowsAt(hWnd, vis)) return false;
-                                if (!ScreenCopy(g, win.Left, win.Top, ww, wh)) return false;
-                                ok = !IsIconic(hWnd) && WindowShowsAt(hWnd, vis);
+                                if (ScreenCopy(gFast, win.Left, win.Top, ww, wh))
+                                {
+                                    RECT visCheck, winCheck;
+                                    ok = !IsIconic(hWnd) && IsWindowVisible(hWnd) && GetVisibleRect(hWnd, out visCheck, out winCheck)
+                                        && visCheck.Left == vis.Left && visCheck.Top == vis.Top && visCheck.Right == vis.Right && visCheck.Bottom == vis.Bottom
+                                        && WindowShowsAtStrict(hWnd, vis) && !WinFix.LooksBlank(full);
+                                    if (ok) usedScreenCopy = true;
+                                }
                             }
-                            catch { }
+                        }
+                    }
+                    catch { ok = false; }
+                    if (!ok)
+                    {
+                        using (var g = Graphics.FromImage(full))
+                        {
+                            IntPtr hdc = g.GetHdc();
+                            try { ok = PrintWindow(hWnd, hdc, 2); } // PW_RENDERFULLCONTENT
+                            finally { g.ReleaseHdc(hdc); }
+                            if (!ok && !fastScreenTried)
+                            {
+                                try
+                                {
+                                    if (IsIconic(hWnd) || !WindowShowsAt(hWnd, vis)) return false;
+                                    if (!ScreenCopy(g, win.Left, win.Top, ww, wh)) return false;
+                                    ok = !IsIconic(hWnd) && WindowShowsAt(hWnd, vis);
+                                    if (ok) usedScreenCopy = true;
+                                }
+                                catch { }
+                            }
                         }
                     }
                     if (!ok) return false;
-                    // 被系统放大显示的窗口：PrintWindow 只画在左上角，放大回整个窗口
-                    double vk = WinFix.VirtualScale(hWnd);
+                    // 被系统放大显示的窗口：PrintWindow 只画在左上角，放大回整个窗口（ScreenCopy 已经是屏幕真实尺寸，不再二次缩放）
+                    double vk = usedScreenCopy ? 1.0 : WinFix.VirtualScale(hWnd);
                     if (vk != 1.0)
                     {
                         int lw = Math.Max(1, Math.Min(ww, (int)Math.Round(ww / vk))), lh = Math.Max(1, Math.Min(wh, (int)Math.Round(wh / vk)));
@@ -2808,6 +3065,17 @@ namespace MacGlassBridge
                             og.PixelOffsetMode = PixelOffsetMode.Half;
                             og.DrawImage(full, new Rectangle(0, 0, tw, th), new Rectangle(ox, oy, cw, ch), GraphicsUnit.Pixel);
                         }
+                        if (wantCover)
+                        {
+                            var cb = new Bitmap(cw, ch, PixelFormat.Format32bppPArgb);
+                            using (var cg = Graphics.FromImage(cb))
+                            {
+                                cg.CompositingMode = CompositingMode.SourceCopy;
+                                cg.InterpolationMode = InterpolationMode.NearestNeighbor;
+                                cg.DrawImage(outBmp, new Rectangle(0, 0, cw, ch), new Rectangle(0, 0, tw, th), GraphicsUnit.Pixel);
+                            }
+                            coverBmp = cb;
+                        }
                         string tmp = outPath + ".tmp";
                         SaveJpeg(outBmp, tmp, 90);
                         if (File.Exists(outPath)) File.Delete(outPath);
@@ -2840,6 +3108,24 @@ namespace MacGlassBridge
             WinFix.RC r;
             if (!WinFix.NormalRect(h, out r)) { Console.WriteLine("{\"ok\":false}"); return; }
             Console.WriteLine("{\"ok\":true,\"rect\":{\"left\":" + r.L + ",\"top\":" + r.T + ",\"right\":" + r.R + ",\"bottom\":" + r.B + "}}");
+        }
+
+        // 严格无遮挡校验（5/5 采样点均属于该窗口，用于前台 3ms 零闪烁 ScreenCopy 直采）
+        static bool WindowShowsAtStrict(IntPtr hWnd, RECT vis)
+        {
+            try
+            {
+                int cx = (vis.Left + vis.Right) / 2, cy = (vis.Top + vis.Bottom) / 2;
+                int dx = (vis.Right - vis.Left) / 4, dy = (vis.Bottom - vis.Top) / 4;
+                int[][] pts = new int[][] { new[] { cx, cy }, new[] { cx - dx, cy - dy }, new[] { cx + dx, cy - dy }, new[] { cx - dx, cy + dy }, new[] { cx + dx, cy + dy } };
+                foreach (var q in pts)
+                {
+                    IntPtr w = WindowFromPoint(new POINT { X = q[0], Y = q[1] });
+                    if (w == IntPtr.Zero || GetAncestor(w, 2) != hWnd) return false;
+                }
+                return true;
+            }
+            catch { return false; }
         }
 
         // 窗口这块在屏幕上是不是露着（中间和四个角附近的点都落在它自己身上）
@@ -2957,7 +3243,9 @@ namespace MacGlassBridge
             int wh = (mi.rcWork.Bottom - wy) - pad;
             if (ww < 320 || wh < 240) return;
 
-            ShowWindow(hWnd, SW_RESTORE);
+            // 不等对方回应（软件卡住也不拖住 bridge），最多等 150ms 让它还原好再摆位置
+            MgShowWindowAsync(hWnd, SW_RESTORE);
+            for (int ti = 0; ti < 15 && IsIconic(hWnd); ti++) Thread.Sleep(10);
             string m = (mode ?? "fill").ToLowerInvariant();
             int x = wx, y = wy, w = ww, h = wh;
             if (m == "left")
@@ -3009,16 +3297,36 @@ namespace MacGlassBridge
             }
             if (hWnd != IntPtr.Zero)
             {
-                bool hiddenUnsafe = !IsWindowVisible(hWnd) && !IsIconic(hWnd) && WinFix.ExternalShowUnsafe(hWnd);
-                if (!hiddenUnsafe)
+                if (IsWindowVisible(hWnd) && !IsIconic(hWnd))
                 {
-                    if (!IsWindowVisible(hWnd)) ShowWindow(hWnd, SW_SHOW);
-                    if (IsIconic(hWnd)) ShowWindow(hWnd, SW_RESTORE);
-                    WinFix.ForceForeground(hWnd);
-                    if (IsWindowVisible(hWnd)) return "shown";
+                    if (MonitorFromWindow(hWnd, 0 /* MONITOR_DEFAULTTONULL */) != IntPtr.Zero)
+                    {
+                        WinFix.ForceForeground(hWnd);
+                        return "shown";
+                    }
                 }
-                else if (trayFirst) return "need-tray"; // MacGlass 的托盘里有它的图标：调用方去点（和用户自己点托盘图标一样）
+                else if (IsIconic(hWnd))
+                {
+                    MgShowWindowAsync(hWnd, SW_RESTORE);
+                    for (int wi = 0; wi < 20 && IsIconic(hWnd); wi++) Thread.Sleep(10);
+                    WinFix.ForceForeground(hWnd);
+                    if (IsWindowVisible(hWnd) && !IsIconic(hWnd)) return "shown";
+                }
+                else if (!IsWindowVisible(hWnd))
+                {
+                    // 有托盘图标且主窗口被应用自己隐藏：一律先交给托盘图标唤醒，避免 SW_SHOW 硬显示出空白/假窗口（WeGame/GameViewer/QQ/微信等）
+                    if (trayFirst) return "need-tray";
+                    if (!WinFix.ExternalShowUnsafe(hWnd) && !IsHiddenShowUnsafeApp(procName))
+                    {
+                        MgShowWindowAsync(hWnd, SW_SHOW);
+                        for (int wi = 0; wi < 20 && !IsWindowVisible(hWnd); wi++) Thread.Sleep(10);
+                        WinFix.ForceForeground(hWnd);
+                        if (IsWindowVisible(hWnd) && !IsIconic(hWnd)) return "shown";
+                    }
+                }
             }
+            // 应用把主窗口销毁了或使用无边框自绘窗口（hWnd == 0）但托盘里有图标：同样先走托盘唤醒（单击 → 补双击）
+            if (trayFirst) return "need-tray";
 
             // Tier 2: For WeChat / Weixin (already logged in, hidden to tray), trigger native global hotkey Ctrl+Alt+W
             // NEVER launch Weixin.exe again (which opens a duplicate login / shortcut window!)
@@ -3052,12 +3360,24 @@ namespace MacGlassBridge
             return "none";
         }
 
+        // 这些托盘软件把主窗口藏进后台后，外部强行 ShowWindow(SW_SHOW) 只会拉出残缺/空白的内部窗，必须由托盘或重激活打开
+        static bool IsHiddenShowUnsafeApp(string procName)
+        {
+            string p = (procName ?? "").ToLowerInvariant();
+            return p == "wegame" || p == "tgp_daemon" || p == "gameviewer" || p == "steam" || p == "qq" || p == "tim" ||
+                   p == "weixin" || p == "wechat" || p == "cloudmusic" || p == "qqmusic" || p == "douyin" ||
+                   p == "feishu" || p == "dingtalk" || p == "huya" || p == "leigod" || p == "todesk" || p == "clash-verge";
+        }
+
         // QQ / TIM / 微信再启动一次会弹出新的登录窗口，不能这么做
         static bool IsDuplicateLoginApp(string procName)
         {
             string p = (procName ?? "").ToLowerInvariant();
             return p == "qq" || p == "tim" || p == "weixin" || p == "wechat" || p == "wxwork" || p == "dingtalk";
         }
+
+        [DllImport("user32.dll", EntryPoint = "GetLayeredWindowAttributes")]
+        static extern bool WakeGetLayeredAttr(IntPtr hwnd, out uint crKey, out byte bAlpha, out uint dwFlags);
 
         static IntPtr FindVisibleMainWindowOf(string exePath, int pid)
         {
@@ -3069,14 +3389,37 @@ namespace MacGlassBridge
                 foreach (var p in Process.GetProcessesByName(exe)) { try { pids.Add((uint)p.Id); } catch { } finally { p.Dispose(); } }
             }
             IntPtr found = IntPtr.Zero;
+            IntPtr fallback = IntPtr.Zero;
             EnumWindows((h, l) =>
             {
                 uint wp;
                 GetWindowThreadProcessId(h, out wp);
-                if (pids.Contains(wp) && IsWindowVisible(h) && !IsIconic(h) && WinFix.IsMainLike(h, true)) { found = h; return false; }
+                if (!pids.Contains(wp) || !IsWindowVisible(h) || IsIconic(h)) return true;
+                int cloaked = 0;
+                if (DwmGetWindowAttribute(h, DWMWA_CLOAKED, out cloaked, Marshal.SizeOf(typeof(int))) == 0 && cloaked != 0) return true;
+                // 跳过停靠在屏幕外（如 -25600/-32000）或全透明（WS_EX_LAYERED alpha=0）的后台辅助窗口，避免误判已打开而跳过双击托盘
+                if (MonitorFromWindow(h, 0 /* MONITOR_DEFAULTTONULL */) == IntPtr.Zero) return true;
+                int ex = GetWindowLong(h, GWL_EXSTYLE);
+                if ((ex & 0x80000 /* WS_EX_LAYERED */) != 0)
+                {
+                    uint ck, fl; byte alpha;
+                    if (WakeGetLayeredAttr(h, out ck, out alpha, out fl) && (fl & 2 /* LWA_ALPHA */) != 0 && alpha < 16) return true;
+                }
+                if (WinFix.IsMainLike(h, true)) { found = h; return false; }
+                // 无边框自绘主窗口（如部分 CEF/Qt/游戏平台窗口不带 WS_CAPTION）：可见、非工具栏且尺寸够大也算已打开
+                if (fallback == IntPtr.Zero)
+                {
+                    int st = GetWindowLong(h, GWL_STYLE);
+                    if ((st & 0x40000000 /* WS_CHILD */) == 0 && (ex & 0x80 /* WS_EX_TOOLWINDOW */) == 0 && (ex & 0x08000000 /* WS_EX_NOACTIVATE */) == 0)
+                    {
+                        RECT rc;
+                        if (GetWindowRect(h, out rc) && (rc.Right - rc.Left) >= 240 && (rc.Bottom - rc.Top) >= 160)
+                            fallback = h;
+                    }
+                }
                 return true;
             }, IntPtr.Zero);
-            return found;
+            return found != IntPtr.Zero ? found : fallback;
         }
 
         static bool WaitMainWindow(string exePath, int pid, int ms)
@@ -3518,6 +3861,7 @@ namespace MacGlassBridge
             }) { IsBackground = true };
             edgeLoop.Start();
             TaskbarGuard.Start();
+            StartWatchdogHeartbeat();
             try
             {
                 if (topBarPhysicalPx > 0)
@@ -3557,6 +3901,59 @@ namespace MacGlassBridge
                 OffsetDesktopIcons(0);
                 if (stopEv != null) { try { stopEv.Dispose(); } catch { } }
             }
+        }
+
+        // 心跳：MacGlass 每秒往标准输入写一行。MacGlass 没退出、却卡住了（主进程或程序坞界面不动）超过 8 秒，
+        // 先把任务栏还给用户（不然整个桌面点什么都没反应、任务栏也叫不出来）；恢复后连续 3 次准时心跳（约 2.5 秒）再接着藏。
+        // 计时用不含睡眠的时钟：电脑睡一觉醒来，不会被当成卡住。老版本 MacGlass 不发心跳：一次都没收到就什么都不做
+        [DllImport("kernel32.dll")] static extern bool QueryUnbiasedInterruptTime(out ulong t);
+        static long WdNowMs() { ulong t; return QueryUnbiasedInterruptTime(out t) ? (long)(t / 10000UL) : Environment.TickCount; }
+        static void StartWatchdogHeartbeat()
+        {
+            long last = 0, prev = 0; int steady = 0; bool released = false;
+            object gate = new object();
+            new Thread(() =>
+            {
+                try
+                {
+                    string line;
+                    while ((line = Console.In.ReadLine()) != null)
+                    {
+                        lock (gate)
+                        {
+                            long now = WdNowMs();
+                            prev = last; last = now;
+                            if (!released) continue;
+                            steady = (prev > 0 && now - prev <= 1500) ? steady + 1 : 0;
+                            if (steady >= 3)
+                            {
+                                released = false; steady = 0;
+                                TaskbarGuard.Paused = false; // 下一次钩子 / 每秒兜底就会把任务栏藏回去
+                            }
+                        }
+                    }
+                }
+                catch { }
+            }) { IsBackground = true, Name = "wd-heartbeat-in" }.Start();
+            new Thread(() =>
+            {
+                while (true)
+                {
+                    Thread.Sleep(250);
+                    try
+                    {
+                        lock (gate)
+                        {
+                            if (last == 0 || released) continue;
+                            if (WdNowMs() - last < 8000) continue;
+                            released = true; steady = 0;
+                            TaskbarGuard.Paused = true;
+                        }
+                        SetTaskbarVisible(true);
+                    }
+                    catch { }
+                }
+            }) { IsBackground = true, Name = "wd-heartbeat-check" }.Start();
         }
 
         // 等 MacGlass 退出，或者它叫我们停（watchdog-stop）
@@ -3692,7 +4089,7 @@ namespace MacGlassBridge
                     // 先截到临时文件再换上去：主进程不会读到写了一半的图
                     string tmp = path + ".tmp";
                     RECT r;
-                    if (CaptureVisibleToFile(h, tmp, 1920, out r))
+                    if (CaptureVisibleToFile(h, tmp, 1280, out r))
                     {
                         try { if (File.Exists(path)) File.Delete(path); File.Move(tmp, path); } catch { }
                         siSnapW = r.Right - r.Left; siSnapH = r.Bottom - r.Top; siSnapSizeHwnd = h.ToInt64();
@@ -3796,16 +4193,16 @@ namespace MacGlassBridge
                                 // 上次截完以后没碰过键盘鼠标：画面多半没变，15 秒内不重截（每 2.5 秒截一张整窗 + 压 JPEG，配置低的电脑、4K 屏上一直占着 CPU）
                                 uint inputAt = SiLastInput();
                                 long fgKey = fg.ToInt64();
-                                bool idleSame = fgKey == siSnapHwnd && inputAt == siSnapInput && age < 15000;
+                                bool idleSame = fgKey == siSnapHwnd && inputAt == siSnapInput && age < 25000;
                                 // 截完以后窗口改过大小：那张图对不上了（神奇效果会拉伸），不用它，马上重截
                                 RECT nowVis, nowWin;
                                 bool sizeOk = GetVisibleRect(fg, out nowVis, out nowWin) && siSnapSizeHwnd == fgKey
                                     && Math.Abs((nowVis.Right - nowVis.Left) - siSnapW) <= 4 && Math.Abs((nowVis.Bottom - nowVis.Top) - siSnapH) <= 4;
-                                bool fresh = sizeOk && (age < 5000 || idleSame); // 5 秒一张就够：按「—」时钩子会马上补截最新的，这张只是兜底
+                                bool fresh = sizeOk && (age < 12000 || idleSame); // 12 秒兜底一张，减少对重负载/GPU 软件的 PrintWindow 干扰
                                 // 截图放到后台线程：PrintWindow 要等那个软件配合画一帧，软件一忙 / 卡住，这次查询就被拖住，
-                                // 菜单栏、程序坞跟着顿（和是哪个软件无关）。这里只用已经截好的那张（20 秒内、大小对得上的）
+                                // 菜单栏、程序坞跟着顿（和是哪个软件无关）。这里只用已经截好的那张（30 秒内、大小对得上的）
                                 if (!fresh && !IsHungAppWindow(fg)) { siSnapHwnd = fgKey; siSnapInput = inputAt; SiSnapAsync(fg, snap); }
-                                if (age < 20000 && sizeOk) fgSnap = snap;
+                                if (age < 30000 && sizeOk) fgSnap = snap;
                             }
                         }
                     }

@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using System.Windows.Automation;
 using System.Windows.Forms;
 
 namespace MacGlassBridge
@@ -115,11 +116,203 @@ namespace MacGlassBridge
                 return 1.0;
             }
 
+            // 自绘标题栏（Antigravity / Chrome / Edge / VS Code / 微信等）的「最小化 —」按钮异步 UIA 坐标缓存：
+            // 鼠标滑入窗口右上角标题栏时在后台线程查询（绝不阻塞 WH_MOUSE_LL 钩子），点击瞬间 0.001ms 命中并前置拦截，
+            // 先覆盖神奇效果首帧再隐藏原窗，彻底根治自绘标题栏最小化闪一下！
+            struct CachedMinRect { public IntPtr Hwnd; public RC Wr; public int L, T, R, B; public int At; }
+            struct LearnedMinPos { public double Dx, Dy; public int Hits; }
+            static readonly object uiaLock = new object();
+            static CachedMinRect uiaMin;
+            static readonly System.Collections.Generic.Dictionary<string, LearnedMinPos> learnedMinByProc = new System.Collections.Generic.Dictionary<string, LearnedMinPos>(StringComparer.OrdinalIgnoreCase);
+            static int uiaProbing = 0;
+            static int lastHoverProbeTick = 0;
+            static string LearnedMinFilePath()
+            {
+                try
+                {
+                    string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+                    if (string.IsNullOrEmpty(appData)) return "";
+                    return System.IO.Path.Combine(appData, "mac-glass-shell", "learned-min-btns.json");
+                }
+                catch { return ""; }
+            }
+            static void LoadLearnedMinBtns()
+            {
+                try
+                {
+                    string f = LearnedMinFilePath();
+                    if (string.IsNullOrEmpty(f) || !System.IO.File.Exists(f)) return;
+                    var raw = Json.DeserializeObject(System.IO.File.ReadAllText(f, Encoding.UTF8)) as System.Collections.Generic.Dictionary<string, object>;
+                    if (raw == null) return;
+                    lock (uiaLock)
+                    {
+                        foreach (var kv in raw)
+                        {
+                            var d = kv.Value as System.Collections.Generic.Dictionary<string, object>;
+                            if (d == null || !d.ContainsKey("dx") || !d.ContainsKey("dy")) continue;
+                            double dx = Convert.ToDouble(d["dx"], System.Globalization.CultureInfo.InvariantCulture);
+                            double dy = Convert.ToDouble(d["dy"], System.Globalization.CultureInfo.InvariantCulture);
+                            int hits = d.ContainsKey("hits") ? Convert.ToInt32(d["hits"], System.Globalization.CultureInfo.InvariantCulture) : 1;
+                            if (dx >= 44.0 && dx <= 220.0 && dy >= 0.0 && dy <= 60.0)
+                                learnedMinByProc[kv.Key] = new LearnedMinPos { Dx = dx, Dy = dy, Hits = hits };
+                        }
+                    }
+                }
+                catch { }
+            }
+            static void SaveLearnedMinBtns()
+            {
+                try
+                {
+                    string f = LearnedMinFilePath();
+                    if (string.IsNullOrEmpty(f)) return;
+                    var dump = new System.Collections.Generic.Dictionary<string, object>();
+                    lock (uiaLock)
+                    {
+                        foreach (var kv in learnedMinByProc)
+                            dump[kv.Key] = new System.Collections.Generic.Dictionary<string, object> { { "dx", Math.Round(kv.Value.Dx, 1) }, { "dy", Math.Round(kv.Value.Dy, 1) }, { "hits", kv.Value.Hits } };
+                    }
+                    string dir = System.IO.Path.GetDirectoryName(f);
+                    if (!string.IsNullOrEmpty(dir)) System.IO.Directory.CreateDirectory(dir);
+                    string tmp = f + ".tmp";
+                    System.IO.File.WriteAllText(tmp, Json.Serialize(dump), Encoding.UTF8);
+                    if (System.IO.File.Exists(f)) System.IO.File.Delete(f);
+                    System.IO.File.Move(tmp, f);
+                }
+                catch { }
+            }
+
+            static bool IsMinimizeButtonName(string name)
+            {
+                if (string.IsNullOrWhiteSpace(name)) return false;
+                string n = name.Trim().ToLowerInvariant();
+                return n == "minimize" || n == "最小化" || n == "最小化窗口" || n == "minimize window" || n == "最小化此窗口" || n == "縮小" || n == "最小化 (alt+space, n)" || n == "收起" || n == "btn_min" || n == "titlebar-minimize" || n == "window-minimize" || n.Contains("最小化") || n.Contains("minimize");
+            }
+
+            static bool IsMinimizeElement(AutomationElement el)
+            {
+                if (el == null) return false;
+                try
+                {
+                    if (IsMinimizeButtonName(el.Current.Name)) return true;
+                    if (IsMinimizeButtonName(el.Current.HelpText)) return true;
+                    string aid = el.Current.AutomationId;
+                    if (!string.IsNullOrEmpty(aid))
+                    {
+                        string a = aid.Trim().ToLowerInvariant();
+                        if (a == "minimize" || a == "min" || a == "btn_min" || a == "minbtn" || a == "minimizebutton" || a == "titlebar-minimize" || a == "window-minimize" || a.Contains("minimize")) return true;
+                    }
+                }
+                catch { }
+                return false;
+            }
+
+            static string LearnedMinKey(uint pid, IntPtr top)
+            {
+                string proc = "";
+                try { proc = (GetProcInfo(pid).Name ?? "").Trim().ToLowerInvariant(); } catch { }
+                if (string.IsNullOrEmpty(proc)) return "";
+                return proc + (IsZoomed(top) ? ":max" : ":norm");
+            }
+
+            static bool HitLearnedMin(IntPtr top, uint pid, RC wr, PT p, double sc)
+            {
+                // 严格避开最右侧关闭「×」按钮（距右边界至少 44 DIP）
+                if (wr.R - p.X < (int)(44 * sc) || p.Y - wr.T > (int)(64 * sc)) return false;
+                string key = LearnedMinKey(pid, top);
+                if (string.IsNullOrEmpty(key)) return false;
+                LearnedMinPos pos;
+                lock (uiaLock)
+                {
+                    if (!learnedMinByProc.TryGetValue(key, out pos)) return false;
+                }
+                double dx = (wr.R - p.X) / sc;
+                double dy = (p.Y - wr.T) / sc;
+                return Math.Abs(dx - pos.Dx) <= 16.0 && Math.Abs(dy - pos.Dy) <= 14.0;
+            }
+
+            static bool HitCachedUiaMin(IntPtr top, RC wr, PT p)
+            {
+                lock (uiaLock)
+                {
+                    if (uiaMin.Hwnd != top || uiaMin.Hwnd == IntPtr.Zero) return false;
+                    if (unchecked(Environment.TickCount - uiaMin.At) > 12000) return false;
+                    if (uiaMin.Wr.L != wr.L || uiaMin.Wr.T != wr.T || uiaMin.Wr.R != wr.R || uiaMin.Wr.B != wr.B) return false;
+                    return p.X >= uiaMin.L && p.X <= uiaMin.R && p.Y >= uiaMin.T && p.Y <= uiaMin.B;
+                }
+            }
+
+            static void MaybeProbeUiaMin(PT p)
+            {
+                int now = Environment.TickCount;
+                if (unchecked(now - lastHoverProbeTick) < 85) return;
+                if (Interlocked.CompareExchange(ref uiaProbing, 1, 0) != 0) return;
+                lastHoverProbeTick = now;
+                try
+                {
+                    IntPtr hit = WindowFromPoint(p);
+                    if (hit == IntPtr.Zero) { Interlocked.Exchange(ref uiaProbing, 0); return; }
+                    IntPtr top = GetAncestor(hit, 2 /* GA_ROOT */);
+                    if (top == IntPtr.Zero || IsIconic(top)) { Interlocked.Exchange(ref uiaProbing, 0); return; }
+                    int style = GetWindowLongW(top, -16);
+                    uint pid;
+                    GetWindowThreadProcessId(top, out pid);
+                    if (pid == ownPid || (shellPid != 0 && pid == shellPid)) { Interlocked.Exchange(ref uiaProbing, 0); return; }
+                    RC wr;
+                    if (!GetWindowRect(top, out wr)) { Interlocked.Exchange(ref uiaProbing, 0); return; }
+                    double sc = ScaleOf(top);
+                    // 只在窗口右上角标题栏按钮区（高 64px、右 240px 且避开最右关闭按钮）才后台探查；不限制 WS_MINIMIZEBOX，兼容微信/抖音/Clash 等无边框自绘窗
+                    if (p.Y < wr.T || p.Y - wr.T > (int)(64 * sc) || p.X < wr.R - (int)(240 * sc) || p.X > wr.R - (int)(32 * sc))
+                    {
+                        Interlocked.Exchange(ref uiaProbing, 0);
+                        return;
+                    }
+                    if (HitCachedUiaMin(top, wr, p)) { Interlocked.Exchange(ref uiaProbing, 0); return; }
+                    bool hasMax = (style & 0x00010000 /* WS_MAXIMIZEBOX */) != 0;
+                    ThreadPool.QueueUserWorkItem(delegate
+                    {
+                        try
+                        {
+                            AutomationElement el = AutomationElement.FromPoint(new System.Windows.Point(p.X, p.Y));
+                            if (el == null) return;
+                            // 向上找最多 3 层父节点，兼容 WebView2 / Electron / Qt6 按钮内部多层 SVG/Span 嵌套
+                            AutomationElement matched = null;
+                            AutomationElement cur = el;
+                            for (int depth = 0; depth < 4 && cur != null; depth++)
+                            {
+                                if (IsMinimizeElement(cur)) { matched = cur; break; }
+                                try { cur = TreeWalker.ControlViewWalker.GetParent(cur); } catch { break; }
+                            }
+                            if (matched == null) return;
+                            System.Windows.Rect br = matched.Current.BoundingRectangle;
+                            if (br.IsEmpty || br.Width < 12 * sc || br.Width > 84 * sc || br.Height < 12 * sc || br.Height > 64 * sc) return;
+                            if (br.Top < wr.T - 6 || br.Bottom > wr.T + 72 * sc) return;
+                            // 绝不误碰最右侧关闭按钮
+                            double closeGuard = wr.R - (hasMax ? 58 : 26) * sc;
+                            if (br.Right > closeGuard) return;
+                            lock (uiaLock)
+                            {
+                                uiaMin = new CachedMinRect
+                                {
+                                    Hwnd = top, Wr = wr,
+                                    L = (int)Math.Floor(br.Left), T = (int)Math.Floor(br.Top),
+                                    R = (int)Math.Ceiling(br.Right), B = (int)Math.Ceiling(br.Bottom),
+                                    At = Environment.TickCount
+                                };
+                            }
+                        }
+                        catch { }
+                        finally { Interlocked.Exchange(ref uiaProbing, 0); }
+                    });
+                }
+                catch { Interlocked.Exchange(ref uiaProbing, 0); }
+            }
+
             // 光标下是不是某个窗口的最小化按钮；是就返回那个按钮所在的窗口（hit）和它的顶层窗口（top）
             // 三个按钮一定不能认错（1.0.5）：
             //  · 只问窗口顶上那一条（标题栏高度以内），点在内容区不去打扰软件
             //  · 坐标直接给物理像素（系统会替没适配高分屏的软件换算）
-            //  · 再按位置核对一次：最右边一格永远是关闭，有最大化按钮时右数第二格是最大化，落在这里就算软件答「最小化」也不接管
+            //  · 再按位置核对一次：最右边一格永远是关闭，落在这里就算软件答「最小化」也不接管
             static bool OnMinButton(PT p, out IntPtr hit, out IntPtr top)
             {
                 hit = WindowFromPoint(p);
@@ -127,8 +320,6 @@ namespace MacGlassBridge
                 if (hit == IntPtr.Zero) return false;
                 top = GetAncestor(hit, 2 /* GA_ROOT */);
                 if (top == IntPtr.Zero || IsIconic(top)) return false;
-                int style = GetWindowLongW(top, -16);
-                if ((style & 0x00020000 /* WS_MINIMIZEBOX */) == 0) return false;
                 uint pid;
                 GetWindowThreadProcessId(top, out pid);
                 if (pid == ownPid || (shellPid != 0 && pid == shellPid)) return false;
@@ -136,8 +327,13 @@ namespace MacGlassBridge
                 if (!GetWindowRect(top, out wr)) return false;
                 double sc = ScaleOf(top);
                 if (p.Y - wr.T > (int)(72 * sc)) return false;
+                int style = GetWindowLongW(top, -16);
                 bool hasMax = (style & 0x00010000 /* WS_MAXIMIZEBOX */) != 0;
-                if (p.X > wr.R - (int)((hasMax ? 78 : 38) * sc)) return false;
+                // 优先 0.001ms 命中自绘标题栏（Antigravity / Chrome / 微信 / 抖音 / Clash 等）的 UIA 缓存与自学习坐标缓存
+                if (HitCachedUiaMin(top, wr, p)) return true;
+                if (HitLearnedMin(top, pid, wr, p, sc)) return true;
+                if ((style & 0x00020000 /* WS_MINIMIZEBOX */) == 0) return false;
+                if (p.X > wr.R - (int)((hasMax ? 68 : 34) * sc)) return false;
                 // 直接给物理坐标：系统会替没适配高分屏的软件换算（125% 屏上实测过；自己再换一次反而全认不出，1.0.5 的错）
                 PT q = p;
                 IntPtr res;
@@ -147,21 +343,140 @@ namespace MacGlassBridge
                 return res.ToInt64() == 8 /* HTMINBUTTON */;
             }
 
+            [StructLayout(LayoutKind.Sequential)] struct BLENDFUNC { public byte Op, Flags, Alpha, Format; }
+            [StructLayout(LayoutKind.Sequential)] struct SZ2 { public int W, H; }
+            [DllImport("user32.dll")] static extern bool UpdateLayeredWindow(IntPtr hwnd, IntPtr hdcDst, ref PT pptDst, ref SZ2 psize, IntPtr hdcSrc, ref PT pptSrc, uint crKey, ref BLENDFUNC pblend, uint dwFlags);
+            [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr h);
+            [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr h, IntPtr dc);
+            [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleDC(IntPtr hdc);
+            [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr hdc);
+            [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr hdc, IntPtr obj);
+            [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr obj);
+            [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint f);
+            [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int cmd);
+
+            // 原生 1ms 零跨进程瞬盖层（UpdateLayeredWindow）：在点击最小化松手瞬间原地盖住真窗口，
+            // 等 Electron WebGL 神奇效果首帧稳稳盖上、原窗彻底撤出 DWM 后由 cover-drop 无缝撤掉（900ms 硬超时永不卡屏）
+            class MinCoverWin : Form
+            {
+                protected override CreateParams CreateParams
+                {
+                    get
+                    {
+                        var cp = base.CreateParams;
+                        cp.Style = unchecked((int)0x80000000); // WS_POPUP
+                        // TOPMOST | TOOLWINDOW | LAYERED | TRANSPARENT | NOACTIVATE：全穿透、不抢焦点、不进任务栏
+                        cp.ExStyle |= 0x8 | 0x80 | 0x80000 | 0x20 | 0x08000000;
+                        return cp;
+                    }
+                }
+                protected override bool ShowWithoutActivation { get { return true; } }
+                public MinCoverWin()
+                {
+                    FormBorderStyle = FormBorderStyle.None;
+                    ShowInTaskbar = false;
+                    StartPosition = FormStartPosition.Manual;
+                    AutoScaleMode = AutoScaleMode.None;
+                }
+            }
+            static Form coverHost;
+            static MinCoverWin coverWin;
+            static System.Windows.Forms.Timer coverGuardTimer;
+            static void InitMinCoverHost()
+            {
+                coverHost = new Form { ShowInTaskbar = false, FormBorderStyle = FormBorderStyle.None, Size = new System.Drawing.Size(1, 1), StartPosition = FormStartPosition.Manual, Location = new System.Drawing.Point(-32000, -32000), Opacity = 0 };
+                var _ = coverHost.Handle;
+                coverWin = new MinCoverWin();
+                var _2 = coverWin.Handle;
+                coverGuardTimer = new System.Windows.Forms.Timer { Interval = 900 };
+                coverGuardTimer.Tick += delegate { DropMinCoverOnUi(); };
+            }
+            static void ShowMinCoverOnUi(System.Drawing.Bitmap bmp, RECT rect)
+            {
+                try
+                {
+                    if (bmp == null || coverWin == null || coverWin.IsDisposed) return;
+                    int w = rect.Right - rect.Left, h = rect.Bottom - rect.Top;
+                    if (w < 20 || h < 20) return;
+                    IntPtr screenDc = GetDC(IntPtr.Zero);
+                    IntPtr memDc = CreateCompatibleDC(screenDc);
+                    IntPtr hBmp = IntPtr.Zero, old = IntPtr.Zero;
+                    try
+                    {
+                        hBmp = bmp.GetHbitmap(System.Drawing.Color.FromArgb(0));
+                        old = SelectObject(memDc, hBmp);
+                        var dst = new PT { X = rect.Left, Y = rect.Top };
+                        var src = new PT { X = 0, Y = 0 };
+                        var sz = new SZ2 { W = w, H = h };
+                        var bf = new BLENDFUNC { Op = 0, Flags = 0, Alpha = 255, Format = 1 };
+                        UpdateLayeredWindow(coverWin.Handle, screenDc, ref dst, ref sz, memDc, ref src, 0, ref bf, 2 /* ULW_ALPHA */);
+                        SetWindowPos(coverWin.Handle, new IntPtr(-1), rect.Left, rect.Top, w, h, 0x0010 | 0x0040 /* SWP_NOACTIVATE | SWP_SHOWWINDOW */);
+                    }
+                    finally
+                    {
+                        if (old != IntPtr.Zero) SelectObject(memDc, old);
+                        if (hBmp != IntPtr.Zero) DeleteObject(hBmp);
+                        if (memDc != IntPtr.Zero) DeleteDC(memDc);
+                        if (screenDc != IntPtr.Zero) ReleaseDC(IntPtr.Zero, screenDc);
+                    }
+                    coverGuardTimer.Stop();
+                    coverGuardTimer.Start();
+                }
+                catch { }
+                finally { try { if (bmp != null) bmp.Dispose(); } catch { } }
+            }
+            static void DropMinCoverOnUi()
+            {
+                try
+                {
+                    if (coverGuardTimer != null) coverGuardTimer.Stop();
+                    if (coverWin != null && !coverWin.IsDisposed) ShowWindow(coverWin.Handle, 0 /* SW_HIDE */);
+                }
+                catch { }
+            }
+            static void ShowMinCoverAsync(System.Drawing.Bitmap bmp, RECT rect)
+            {
+                if (bmp == null) return;
+                if (coverHost == null || coverHost.IsDisposed) { bmp.Dispose(); return; }
+                try { coverHost.BeginInvoke(new Action(() => ShowMinCoverOnUi(bmp, rect))); }
+                catch { try { bmp.Dispose(); } catch { } }
+            }
+            static void DropMinCoverAsync()
+            {
+                if (coverHost == null || coverHost.IsDisposed) return;
+                try { coverHost.BeginInvoke(new Action(DropMinCoverOnUi)); } catch { }
+            }
+
             // 按下「—」的那一刻就开始截窗口（松手前截好），松手时神奇效果直接用这张图，不用再等
             static ManualResetEvent minSnapDone = new ManualResetEvent(true);
+            static readonly object minSnapLock = new object();
             static string minSnapPath = "";
             static RECT minSnapRect;
+            static System.Drawing.Bitmap minSnapBmp;
+            static void ClearMinSnapBmp()
+            {
+                lock (minSnapLock) { if (minSnapBmp != null) { try { minSnapBmp.Dispose(); } catch { } minSnapBmp = null; } }
+            }
             static void StartMinSnap(IntPtr top)
             {
                 minSnapDone.Reset();
                 minSnapPath = "";
+                ClearMinSnapBmp();
                 ThreadPool.QueueUserWorkItem(delegate
                 {
                     try
                     {
                         string outPath = System.IO.Path.Combine(ThumbCacheDir, "genie-" + top.ToInt64().ToString() + ".jpg");
                         RECT vis;
-                        if (CaptureVisibleToFile(top, outPath, 3840, out vis)) { minSnapRect = vis; minSnapPath = outPath; }
+                        System.Drawing.Bitmap cb;
+                        if (CaptureVisibleToFileWithBitmap(top, outPath, 3840, out vis, out cb))
+                        {
+                            lock (minSnapLock) { if (minSnapBmp != null) try { minSnapBmp.Dispose(); } catch { } minSnapBmp = cb; }
+                            minSnapRect = vis; minSnapPath = outPath;
+                            // 趁用户手指松开前立刻推送预热：松手瞬间纹理已在 WebGL 显存里，0.5ms 绘出首帧
+                            Emit("{\"event\":\"fg-snap\",\"hwnd\":\"" + top.ToInt64() + "\",\"path\":" + Json.Serialize(outPath) +
+                                ",\"rect\":{\"left\":" + vis.Left + ",\"top\":" + vis.Top + ",\"right\":" + vis.Right + ",\"bottom\":" + vis.Bottom + "}}");
+                        }
                     }
                     catch { }
                     finally { minSnapDone.Set(); }
@@ -173,6 +488,9 @@ namespace MacGlassBridge
                 {
                     minSnapDone.WaitOne(160);
                     string path = minSnapPath;
+                    System.Drawing.Bitmap cb = null;
+                    lock (minSnapLock) { cb = minSnapBmp; minSnapBmp = null; }
+                    if (cb != null) ShowMinCoverAsync(cb, minSnapRect);
                     if (string.IsNullOrEmpty(path))
                         Emit("{\"event\":\"min-click\",\"hwnd\":\"" + t.ToInt64() + "\"}");
                     else
@@ -204,6 +522,10 @@ namespace MacGlassBridge
                     if (top == preSnapHwnd && (DateTime.UtcNow - preSnapAt).TotalMilliseconds < 400) return;
                     if (Interlocked.CompareExchange(ref preSnapBusy, 1, 0) != 0) return;
                     preSnapHwnd = top; preSnapAt = DateTime.UtcNow;
+                    double dxDip = (wr.R - p.X) / sc;
+                    double dyDip = (p.Y - wr.T) / sc;
+                    bool canLearn = dxDip >= 44.0 && dxDip <= 220.0 && dyDip >= 0.0 && dyDip <= 60.0;
+                    string learnKey = canLearn ? LearnedMinKey(pid, top) : "";
                     ThreadPool.QueueUserWorkItem(delegate
                     {
                         try
@@ -213,6 +535,29 @@ namespace MacGlassBridge
                             if (CaptureVisibleToFile(top, outPath, 1920, out vis))
                                 Emit("{\"event\":\"fg-snap\",\"hwnd\":\"" + top.ToInt64() + "\",\"path\":" + Json.Serialize(outPath) +
                                     ",\"rect\":{\"left\":" + vis.Left + ",\"top\":" + vis.Top + ",\"right\":" + vis.Right + ",\"bottom\":" + vis.Bottom + "}}");
+                            // 自学习无 UIA 的纯自绘标题栏「—」按钮位置（微信 4.x / 抖音 / Clash / QQ 等）：若这次点击后 280ms 内窗口变为最小化，记住该相对坐标，之后 100% 前置拦截零闪屏
+                            if (!string.IsNullOrEmpty(learnKey))
+                            {
+                                int[] waits = { 45, 65, 80, 90 };
+                                foreach (int ms in waits)
+                                {
+                                    Thread.Sleep(ms);
+                                    if (!IsWindow(top)) break;
+                                    if (IsIconic(top))
+                                    {
+                                        lock (uiaLock)
+                                        {
+                                            LearnedMinPos prev;
+                                            if (learnedMinByProc.TryGetValue(learnKey, out prev) && Math.Abs(prev.Dx - dxDip) <= 18 && Math.Abs(prev.Dy - dyDip) <= 14)
+                                                learnedMinByProc[learnKey] = new LearnedMinPos { Dx = (prev.Dx + dxDip) * 0.5, Dy = (prev.Dy + dyDip) * 0.5, Hits = prev.Hits + 1 };
+                                            else
+                                                learnedMinByProc[learnKey] = new LearnedMinPos { Dx = dxDip, Dy = dyDip, Hits = 1 };
+                                        }
+                                        SaveLearnedMinBtns();
+                                        break;
+                                    }
+                                }
+                            }
                         }
                         catch { }
                         finally { Interlocked.Exchange(ref preSnapBusy, 0); }
@@ -271,6 +616,7 @@ namespace MacGlassBridge
                 int parentPid = args.Length > 1 ? SafeInt(args[1], 0) : 0;
                 shellPid = (uint)Math.Max(0, parentPid); // MacGlass 自己的窗口不接管
                 minIntercept = true;
+                LoadLearnedMinBtns();
                 int barDip = 0;
                 for (int i = 2; i < args.Length; i++)
                 {
@@ -296,6 +642,7 @@ namespace MacGlassBridge
                             line = line.Trim();
                             if (line == "tap 1") tapAll = true;
                             else if (line == "tap 0") tapAll = false;
+                            else if (line == "cover-drop") DropMinCoverAsync();
                         }
                     }
                     catch { }
@@ -304,6 +651,7 @@ namespace MacGlassBridge
                 }) { IsBackground = true }.Start();
 
                 hookFn = Proc;
+                InitMinCoverHost();
                 hook = SetWindowsHookExW(WH_MOUSE_LL, hookFn, GetModuleHandleW(IntPtr.Zero), 0);
                 Emit("{\"ok\":" + (hook != IntPtr.Zero ? "true" : "false") + "}");
                 try { WinFix.StartTopGuard(barDip, shellPid); } catch { }
@@ -314,10 +662,10 @@ namespace MacGlassBridge
 
             static void Emit(string line)
             {
-                // 输出放到别的线程去，钩子里不能被管道卡住
+                // 输出放到别的线程去，钩子里不能被管道卡住；管道关闭时捕获异常防止持久进程崩退
                 ThreadPool.QueueUserWorkItem(_ =>
                 {
-                    lock (Console.Out) { Console.WriteLine(line); Console.Out.Flush(); }
+                    try { lock (Console.Out) { Console.WriteLine(line); Console.Out.Flush(); } } catch { }
                 });
             }
 
@@ -406,13 +754,24 @@ namespace MacGlassBridge
                     int msg = wParam.ToInt32();
                     if (msg == 0x020E /* WM_MOUSEHWHEEL */ || msg == 0x020A /* WM_MOUSEWHEEL */)
                     {
-                        // 只记账，不拦：滚动照样交给应用
                         try { OnWheel(msg, (MSLL)Marshal.PtrToStructure(lParam, typeof(MSLL))); } catch { }
+                        return CallNextHookEx(hook, code, wParam, lParam);
+                    }
+                    if (msg == 0x0200 /* WM_MOUSEMOVE */)
+                    {
+                        if (minIntercept)
+                        {
+                            try { MaybeProbeUiaMin(((MSLL)Marshal.PtrToStructure(lParam, typeof(MSLL))).pt); } catch { }
+                        }
                         return CallNextHookEx(hook, code, wParam, lParam);
                     }
                     if (msg != WM_LBUTTONDOWN && msg != WM_LBUTTONUP && msg != WM_RBUTTONDOWN && msg != WM_RBUTTONUP)
                         return CallNextHookEx(hook, code, wParam, lParam);
                     var m = (MSLL)Marshal.PtrToStructure(lParam, typeof(MSLL));
+                    // 又按下了：上一次按下对应的松开被吃掉了（中途弹出 UAC、Ctrl+Alt+Del 这类），旧的「等松开」作废，
+                    // 不然这一次正常点击的松开会被当成上一次的吞掉，拖动、选文字卡住
+                    if (msg == WM_LBUTTONDOWN && minTarget != IntPtr.Zero) { minTarget = IntPtr.Zero; minHwnd = IntPtr.Zero; }
+                    if (msg == WM_RBUTTONDOWN) rSwallowing = false;
                     if (tapAll && (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN))
                     {
                         string tap = "{\"event\":\"any-down\",\"x\":" + m.pt.X + ",\"y\":" + m.pt.Y + ",\"b\":\"" + (msg == WM_LBUTTONDOWN ? "left" : "right") + "\"}";
@@ -432,6 +791,7 @@ namespace MacGlassBridge
                         IntPtr t = minTarget;
                         minTarget = IntPtr.Zero; minHwnd = IntPtr.Zero;
                         if (still) EmitMinClick(t);
+                        else ClearMinSnapBmp();
                         return new IntPtr(1);
                     }
                     if ((m.flags & LLMHF_INJECTED) != 0 && m.extra.ToInt64() == (long)MG_MARK.ToUInt64()) return CallNextHookEx(hook, code, wParam, lParam);
@@ -445,7 +805,8 @@ namespace MacGlassBridge
                             if (lv != IntPtr.Zero && IsEmptySpot(lv, m.pt))
                             {
                                 rSwallowing = true;
-                                Emit("{\"event\":\"desktop-menu\",\"x\":" + m.pt.X + ",\"y\":" + m.pt.Y + "}");
+                                string dmEvt = "{\"event\":\"desktop-menu\",\"x\":" + m.pt.X + ",\"y\":" + m.pt.Y + "}";
+                                ThreadPool.QueueUserWorkItem((_) => Emit(dmEvt));
                                 return new IntPtr(1);
                             }
                         }

@@ -169,6 +169,7 @@ namespace MacGlassBridge
             string exeDir = (Path.GetDirectoryName(exe) ?? "").TrimEnd('\\') + "\\";
             if (string.Equals(exeDir, root, StringComparison.OrdinalIgnoreCase)) exeDir = ""; // 程序就在安装目录里：这个目录可能还放着别的软件，只按公司 / 产品认
             uint me = (uint)System.Diagnostics.Process.GetCurrentProcess().Id;
+            string selfExe = self != 0 ? QaPath(self) : ""; // MacGlass 主进程的 exe（开发时是 electron.exe）：它的子进程同一个 exe
             var group = new HashSet<uint> { pid };
             foreach (var p in System.Diagnostics.Process.GetProcesses())
             {
@@ -178,6 +179,11 @@ namespace MacGlassBridge
                     if (id == 0 || id == 4 || id == me || id == self) continue;
                     string path = QaPath(id);
                     if (path.Length == 0) continue;
+                    // MacGlass 自己（界面、GPU 子进程和主进程是同一个 exe）、系统外壳：不管目录怎么算，都不能算进别的软件里
+                    if (selfExe.Length > 0 && string.Equals(path, selfExe, StringComparison.OrdinalIgnoreCase)) continue;
+                    string pn = Path.GetFileName(path).ToLowerInvariant();
+                    if (pn == "macglass shell.exe" || pn == "win32-bridge.exe" || pn == "explorer.exe" || pn == "dwm.exe" || pn == "csrss.exe" || pn == "winlogon.exe" ||
+                        pn == "applicationframehost.exe" || pn == "shellexperiencehost.exe" || pn == "startmenuexperiencehost.exe" || pn == "svchost.exe" || pn == "services.exe") continue;
                     if (string.Equals(path, exe, StringComparison.OrdinalIgnoreCase) || (root.Length > 0 && path.StartsWith(root, StringComparison.OrdinalIgnoreCase) && QaSameApp(exe, exeDir, path)))
                         group.Add(id);
                 }
@@ -204,8 +210,7 @@ namespace MacGlassBridge
                 string c = cn.ToString();
                 if (c == "#32768" || c == "IME" || c == "MSCTFIME UI" || c.StartsWith("tooltips")) return true;
                 if (!QaUserVisible(h)) return true;
-                QaPost(h, 0x0010, IntPtr.Zero, IntPtr.Zero);
-                closed++;
+                if (QaPost(h, 0x0010, IntPtr.Zero, IntPtr.Zero)) closed++;
                 return true;
             }, IntPtr.Zero);
             res["closed"] = closed;
@@ -242,14 +247,20 @@ namespace MacGlassBridge
             }
             // 3. 没有看得见的窗口了 / 只剩没人用的最小化窗口 / 用户确认强制退出：结束
             int killed = 0;
+            int denied = 0;
             foreach (var p in group)
             {
                 IntPtr hp = QaOpen(0x0001 /* TERMINATE */, false, p);
-                if (hp == IntPtr.Zero) continue;
+                if (hp == IntPtr.Zero)
+                {
+                    if (Marshal.GetLastWin32Error() == 5 /* ERROR_ACCESS_DENIED */) denied++;
+                    continue;
+                }
                 if (QaTerminate(hp, 0)) killed++;
                 QaClose(hp);
             }
             res["killed"] = killed;
+            if (killed == 0 && denied > 0) res["error"] = "access denied";
         }
 
         class QaState { public int Alive, Visible, Attention; public List<IntPtr> Remaining = new List<IntPtr>(); }

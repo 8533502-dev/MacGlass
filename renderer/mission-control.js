@@ -79,7 +79,18 @@ function computeLayout(items, area, mode) {
     if (!best || usage > best.usage * 1.001) best = { usage, scale, rows: realRows };
     else if (realRows.length > best.rows.length + 1) break; // 越分越差了
   }
-  if (!best) return items.map(() => ({ x: area.x, y: area.y, w: 40, h: 30 }));
+  if (!best) {
+    const cols = Math.max(1, Math.ceil(Math.sqrt(n)));
+    const rows = Math.max(1, Math.ceil(n / cols));
+    const cw = Math.max(40, Math.floor((area.w - (cols - 1) * gapX) / cols));
+    const ch = Math.max(30, Math.floor((area.h - (rows - 1) * gapY) / rows));
+    return items.map((_, i) => ({
+      x: Math.round(area.x + (i % cols) * (cw + gapX)),
+      y: Math.round(area.y + Math.floor(i / cols) * (ch + gapY)),
+      w: cw,
+      h: ch,
+    }));
+  }
 
   const s = best.scale;
   const slots = new Array(n);
@@ -93,7 +104,7 @@ function computeLayout(items, area, mode) {
     for (const w of sorted) {
       const sw = w.w * s;
       const sh = w.h * s;
-      slots[w.i] = { x: Math.round(x), y: Math.round(y + (rowHs[ri] - sh) / 2), w: Math.round(sw), h: Math.round(sh) };
+      slots[w.i] = { x: Math.round(x), y: Math.round(y + (rowHs[ri] - sh) / 2), w: Math.max(1, Math.round(sw)), h: Math.max(1, Math.round(sh)) };
       x += sw + gapX;
     }
     y += rowHs[ri] + gapY;
@@ -112,9 +123,9 @@ function layoutArea(mode) {
 
 // 从格子变到真实位置的 transform（transform-origin 左上角）
 function transformTo(slot, real) {
-  const sx = real.w / slot.w;
-  const sy = real.h / slot.h;
-  return `translate(${(real.x - slot.x).toFixed(1)}px, ${(real.y - slot.y).toFixed(1)}px) scale(${sx.toFixed(4)}, ${sy.toFixed(4)})`;
+  const sx = real.w / Math.max(1, slot.w);
+  const sy = real.h / Math.max(1, slot.h);
+  return `translate3d(${(real.x - slot.x).toFixed(1)}px, ${(real.y - slot.y).toFixed(1)}px, 0) scale3d(${sx.toFixed(4)}, ${sy.toFixed(4)}, 1)`;
 }
 
 function thumbUrl(p, stamp) {
@@ -235,7 +246,7 @@ function open(p) {
   const mySeq = seq;
   // 先在后台把窗口截图解码好再飞（最多等 150 毫秒）：以前一开始就在第一帧里同步解码好几张大图，动画头上卡一下（实测 92ms）
   const decodes = tiles.map((t) => (t.img && t.img.decode ? t.img.decode().catch(() => { }) : null)).filter(Boolean);
-  Promise.race([Promise.all(decodes), new Promise((r) => setTimeout(r, 150))]).then(() => requestAnimationFrame(() => requestAnimationFrame(() => {
+  Promise.race([Promise.all(decodes), new Promise((r) => setTimeout(r, 80))]).then(() => requestAnimationFrame(() => {
     if (seq !== mySeq || state !== 'opening') return;
     document.body.classList.add('mc-open');
     for (const t of tiles) {
@@ -251,7 +262,7 @@ function open(p) {
       const hov = stage.querySelector('.mc-win:hover');
       if (hov) setSel(Number(hov.dataset.idx));
     }, dur() + 20);
-  })));
+  }));
 }
 
 // 截不到画面的窗口：卡片停稳以后，让主进程在卡片位置盖系统实时缩略图（关的时候先收掉）
@@ -319,9 +330,10 @@ function close(targetIdx) {
   const target = tiles[targetIdx] || null;
   document.body.classList.add('mc-animating');
   document.body.classList.remove('mc-open');
-  // 飞回去的时候用当前的位置（打开动画没放完就关，也是从当前位置开始）
-  tiles.forEach((t) => {
-    const cur = getComputedStyle(t.el).transform;
+  // 批量读取当前 transform 再批量写回，避免 N 个窗口交错读写触发布局抖动
+  const curTransforms = tiles.map((t) => getComputedStyle(t.el).transform);
+  tiles.forEach((t, i) => {
+    const cur = curTransforms[i];
     t.el.style.transition = 'none';
     t.el.style.transform = cur === 'none' ? '' : cur;
   });
@@ -416,9 +428,10 @@ if (shell.onMissionControlShow) {
     else if (p.type === 'close') close(-1);
   });
 }
-// 窗口被主进程藏起来（失焦等）以后，下次打开从头来
+// 窗口被主进程藏起来（失焦等）以后，下次打开从头来（含正在开场动画时被取消，中止挂起的 pushLive）
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden && state !== 'opening') {
+  if (document.hidden) {
+    seq++;
     hideLive();
     clearAnimTimer();
     state = 'idle';

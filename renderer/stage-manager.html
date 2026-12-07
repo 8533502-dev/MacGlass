@@ -5,91 +5,288 @@
   <title></title>
   <link rel="stylesheet" href="./styles/liquid-glass.css" />
   <style>
-    /* macOS 台前调度：左侧一列斜着摆的窗口缩略图，按 App 叠在一起，左下角压着 App 图标，没有卡片底板 */
+    /* 1:1 Apple macOS Sequoia 台前调度（Stage Manager）纯净工业设计：
+       · 去除一切非 Mac 杂乱悬浮圆钮、蓝底数字泡、假骨架条与灰色侧边拉手
+       · 160×100 (16:10) 纯净微缩实景窗口 + 14° 自然透视（perspective:1050px）+ 0.5px 镜面内高光 + 多层柔和景深阴影
+       · 外下角纯净悬浮应用图标（组合工作区自动叠放多应用图标）
+       · 支持全屏指针捕获：拖到另一张卡片上磁吸合组，拖向屏幕中央同屏并排 */
+    :root {
+      --sm-spring: cubic-bezier(0.22, 1, 0.36, 1);
+    }
     body {
-      padding: 14px 0 14px 14px;
+      padding: 16px 18px;
       display: flex;
       flex-direction: column;
       justify-content: center;
+      align-items: flex-start;
       pointer-events: none;
-      --ph-bg: #2a2a2d;
-      --ph-bar: #3a3a3e;
-      --ph-line: rgba(255, 255, 255, 0.1);
+      --win-glass: linear-gradient(160deg, rgba(46, 48, 56, 0.88) 0%, rgba(28, 30, 36, 0.92) 100%);
+      --win-bar: rgba(255, 255, 255, 0.06);
+      --pill-bg: rgba(26, 28, 34, 0.86);
+      --pill-fg: rgba(255, 255, 255, 0.95);
+      --pill-bd: rgba(255, 255, 255, 0.18);
     }
+    body.side-right { align-items: flex-end; }
     body.theme-light {
-      --ph-bg: #f7f7f9;
-      --ph-bar: #e9e9ed;
-      --ph-line: rgba(0, 0, 0, 0.07);
+      --win-glass: linear-gradient(160deg, rgba(250, 251, 254, 0.92) 0%, rgba(234, 236, 242, 0.95) 100%);
+      --win-bar: rgba(0, 0, 0, 0.045);
+      --pill-bg: rgba(250, 251, 254, 0.92);
+      --pill-fg: rgba(20, 22, 28, 0.90);
+      --pill-bd: rgba(0, 0, 0, 0.10);
     }
+
     #stage-list {
       display: flex;
       flex-direction: column;
       gap: 26px;
       pointer-events: none;
-      perspective: 700px;
+      perspective: 1050px;
       perspective-origin: 0% 50%;
+      will-change: transform, opacity;
+      transition: transform 0.36s var(--sm-spring), opacity 0.24s ease;
     }
+    body.side-right #stage-list { perspective-origin: 100% 50%; }
+    #stage-list { position: relative; }
+    /* 被拿掉的卡片：脱离排版原地淡出（其余卡片同时补位）；launching = 画面已交给神奇效果，只剩角上图标淡出 */
+    .stage-card.ghost { position: absolute; pointer-events: none !important; z-index: 1; }
+    .stage-card.ghost::before { pointer-events: none; }
+    .stage-card.retiring { opacity: 0 !important; transition: opacity 0.18s ease !important; }
+    .stage-card.launching .stage-layer { opacity: 0 !important; transition: none !important; }
+    .stage-card.launching .stage-tip { display: none; }
+    .stage-card.launching .stage-icons { opacity: 0; transition: opacity 0.18s ease; }
+    body.covered #stage-list { transform: translate3d(-132%, 0, 0); opacity: 0; }
+    body.side-right.covered #stage-list { transform: translate3d(132%, 0, 0); opacity: 0; }
+
     .stage-card {
       pointer-events: auto;
       position: relative;
-      width: 164px;
-      height: 106px;
+      width: 160px;
+      height: 100px;
       cursor: default;
+      touch-action: none;
+      --flip-y: 0px;
       transform-style: preserve-3d;
-      transform: rotateY(20deg) scale(0.94);
       transform-origin: 0% 50%;
-      transition: transform 0.32s var(--spring), filter 0.2s ease;
+      transform: translate3d(0, var(--flip-y), 0) rotateY(14deg) scale(0.96);
+      will-change: transform, opacity;
+      backface-visibility: hidden;
+      transition: transform 0.36s var(--sm-spring), opacity 0.16s ease;
     }
-    .stage-card.enter { animation: stageIn 0.42s var(--smooth) both; }
-    /* 悬停只动里面的画面（卡片本身的感应区域不变）：以前整张卡片转动缩放，鼠标停在边上会进出循环、指针来回闪 */
-    .stage-inner { position: absolute; inset: 0; transform-style: preserve-3d; transform-origin: 0% 50%; transition: transform 0.32s var(--spring); }
-    .stage-card:hover .stage-inner { transform: rotateY(-11deg) scale(1.06) translateX(6px); }
-    .stage-card:active .stage-inner { transform: rotateY(-11deg) scale(1.0) translateX(6px); transition-duration: 0.1s; }
-    .stage-card.leaving { opacity: 0; transition: opacity 0.18s ease; }
-    /* 前台窗口压到这一列：整列滑到屏幕左边外面（鼠标碰到屏幕左边缘时主程序让它滑回来） */
-    #stage-list { transition: transform 0.36s var(--smooth), opacity 0.3s ease; }
-    body.covered #stage-list { transform: translateX(-120%); opacity: 0; }
-    @keyframes stageIn {
-      from { opacity: 0; translate: -60px 0; }
-      to { opacity: 1; translate: 0 0; }
+    .stage-card::before {
+      content: '';
+      position: absolute;
+      inset: -12px -14px;
+      pointer-events: auto;
     }
+    body.side-right .stage-card {
+      transform-origin: 100% 50%;
+      transform: translate3d(0, var(--flip-y), 0) rotateY(-14deg) scale(0.96);
+    }
+    .stage-card.flip-prep { transition: none !important; }
+    .stage-card.enter { animation: stageInL 0.36s var(--sm-spring) both; }
+    body.side-right .stage-card.enter { animation: stageInR 0.36s var(--sm-spring) both; }
+    .stage-card.dragging { transition: none !important; z-index: 50; }
+    .stage-card.landing { opacity: 0 !important; pointer-events: none; transition: transform 0.36s var(--sm-spring) !important; }
+    .stage-card.flying-out { opacity: 0 !important; pointer-events: none; transition: opacity 0.06s linear !important; }
+
+    .stage-inner {
+      position: absolute;
+      inset: 0;
+      transform-style: preserve-3d;
+      transform-origin: 0% 50%;
+      will-change: transform;
+      transition: transform 0.32s var(--sm-spring);
+    }
+    body.side-right .stage-inner { transform-origin: 100% 50%; }
+    .stage-card.neighbor:not(.dragging) .stage-inner { transform: rotateY(-2deg) scale(1.015) translate3d(3px, 0, 0); }
+    body.side-right .stage-card.neighbor:not(.dragging) .stage-inner { transform: rotateY(2deg) scale(1.015) translate3d(-3px, 0, 0); }
+    .stage-card:hover:not(.dragging) .stage-inner { transform: rotateY(-7deg) scale(1.055) translate3d(8px, 0, 10px); }
+    .stage-card:active:not(.dragging) .stage-inner { transform: rotateY(-7deg) scale(1.01) translate3d(7px, 0, 6px); transition-duration: 0.09s; }
+    body.side-right .stage-card:hover:not(.dragging) .stage-inner { transform: rotateY(7deg) scale(1.055) translate3d(-8px, 0, 10px); }
+    body.side-right .stage-card:active:not(.dragging) .stage-inner { transform: rotateY(7deg) scale(1.01) translate3d(-7px, 0, 6px); transition-duration: 0.09s; }
+
+    /* 拖拽另一张卡片悬停于本卡上方时：macOS 原生蓝色磁吸光环与放大反馈 */
+    .stage-card.drop-target .stage-inner {
+      transform: rotateY(-5deg) scale(1.08) translate3d(10px, 0, 14px) !important;
+    }
+    body.side-right .stage-card.drop-target .stage-inner {
+      transform: rotateY(5deg) scale(1.08) translate3d(-10px, 0, 14px) !important;
+    }
+    .stage-card.drop-target .stage-layer.front {
+      box-shadow: 0 0 0 2.5px #0a84ff, 0 16px 36px rgba(10, 132, 255, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.4);
+    }
+
+    @keyframes stageInL { from { opacity: 0; translate: -50px 0; } to { opacity: 1; translate: 0 0; } }
+    @keyframes stageInR { from { opacity: 0; translate: 50px 0; } to { opacity: 1; translate: 0 0; } }
+
     .stage-layer {
       position: absolute;
       inset: 0;
-      border-radius: 9px;
+      border-radius: 11px;
       overflow: hidden;
-      background: var(--ph-bg);
-      box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.35), inset 0 0 0 0.5px rgba(255, 255, 255, 0.12), 0 4px 10px rgba(0, 0, 0, 0.28), 0 1px 3px rgba(0, 0, 0, 0.18);
+      background: var(--win-glass);
+      box-shadow:
+        0 0 0 0.5px rgba(0, 0, 0, 0.36),
+        inset 0 0 0 0.5px rgba(255, 255, 255, 0.20),
+        inset 0 1px 0 rgba(255, 255, 255, 0.32),
+        0 14px 30px rgba(0, 0, 0, 0.34),
+        0 3px 8px rgba(0, 0, 0, 0.20);
+      will-change: transform;
+      backface-visibility: hidden;
+      transition: transform 0.32s var(--sm-spring), box-shadow 0.2s ease;
     }
-    .stage-layer.back1 { transform: translate3d(9px, -7px, -14px) scale(0.96); filter: brightness(0.82); }
-    .stage-layer.back2 { transform: translate3d(17px, -13px, -28px) scale(0.92); filter: brightness(0.68); }
-    .stage-thumb {
-      width: 100%;
-      height: 100%;
-      object-fit: cover;
-      object-position: top center;
-      display: block;
+    .stage-layer.back1::after, .stage-layer.back2::after {
+      content: '';
+      position: absolute;
+      inset: 0;
+      background: #000;
+      pointer-events: none;
+      transition: opacity 0.24s ease;
     }
-    /* 没有截图时：画一个空白窗口 */
-    .stage-ph { width: 100%; height: 100%; display: flex; flex-direction: column; }
-    .stage-ph-bar { height: 14px; background: var(--ph-bar); display: flex; align-items: center; gap: 3px; padding-left: 6px; flex-shrink: 0; }
-    .stage-ph-bar i { width: 5px; height: 5px; border-radius: 50%; display: block; }
-    .stage-ph-body { flex: 1; display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; }
-    .stage-ph-body b { height: 5px; border-radius: 3px; background: var(--ph-line); display: block; }
-    .stage-icon {
+    .stage-layer.back1::after { opacity: 0.16; }
+    .stage-layer.back2::after { opacity: 0.30; }
+    .stage-card:hover .stage-layer.back1::after { opacity: 0.08; }
+    .stage-card:hover .stage-layer.back2::after { opacity: 0.20; }
+
+    /* macOS 多窗口组层叠：静置精致错落，悬停微微扇形散开 */
+    .stage-layer.back1 { transform: translate3d(9px, -7px, -14px) scale(0.94); }
+    .stage-layer.back2 { transform: translate3d(17px, -13px, -28px) scale(0.88); }
+    .stage-card:hover .stage-layer.back1 { transform: translate3d(15px, -10px, -16px) rotateZ(1.2deg) scale(0.95); }
+    .stage-card:hover .stage-layer.back2 { transform: translate3d(26px, -17px, -30px) rotateZ(2.2deg) scale(0.90); }
+    body.side-right .stage-layer.back1 { transform: translate3d(-9px, -7px, -14px) scale(0.94); }
+    body.side-right .stage-layer.back2 { transform: translate3d(-17px, -13px, -28px) scale(0.88); }
+    body.side-right .stage-card:hover .stage-layer.back1 { transform: translate3d(-15px, -10px, -16px) rotateZ(-1.2deg) scale(0.95); }
+    body.side-right .stage-card:hover .stage-layer.back2 { transform: translate3d(-26px, -17px, -30px) rotateZ(-2.2deg) scale(0.90); }
+
+    .stage-thumb { width: 100%; height: 100%; object-fit: cover; object-position: top center; display: block; }
+    /* 尚未完成 DWM 补截时的纯净磨砂玻璃窗口底板（居中高清图标，绝不画简陋假线条） */
+    .stage-glass-card {
+      width: 100%; height: 100%;
+      display: flex; flex-direction: column;
+      background: var(--win-glass);
+    }
+    .stage-glass-top {
+      height: 16px; background: var(--win-bar);
+      border-bottom: 0.5px solid rgba(255, 255, 255, 0.07);
+      flex-shrink: 0;
+    }
+    .stage-glass-body {
+      flex: 1; display: flex; align-items: center; justify-content: center;
+    }
+    .stage-glass-ico {
+      width: 34px; height: 34px; object-fit: contain; opacity: 0.86;
+      filter: drop-shadow(0 3px 8px rgba(0, 0, 0, 0.28));
+    }
+
+    /* macOS 标志性外下角悬浮应用图标（组合工作区优雅叠放 2~3 个图标） */
+    .stage-icons {
       position: absolute;
       left: -8px;
-      bottom: -12px;
-      width: 34px;
-      height: 34px;
-      object-fit: contain;
-      filter: drop-shadow(0 2px 4px rgba(0, 0, 0, 0.35));
-      transform: translateZ(6px);
+      bottom: -10px;
+      display: flex;
+      align-items: flex-end;
+      transform: translateZ(12px);
+      pointer-events: none;
     }
+    body.side-right .stage-icons { left: auto; right: -8px; flex-direction: row-reverse; }
+    .stage-icon {
+      width: 36px;
+      height: 36px;
+      object-fit: contain;
+      filter: drop-shadow(0 4px 9px rgba(0, 0, 0, 0.42));
+    }
+    .stage-icon.sub {
+      width: 26px;
+      height: 26px;
+      margin-left: -9px;
+      margin-bottom: 1px;
+      filter: drop-shadow(0 3px 6px rgba(0, 0, 0, 0.38));
+    }
+    body.side-right .stage-icon.sub { margin-left: 0; margin-right: -9px; }
+
+    /* 悬停轻提示（位于卡片内侧外缘，完全不遮挡实景缩略图与角标图标） */
+    .stage-tip {
+      position: absolute;
+      left: 34px;
+      bottom: -10px;
+      max-width: 132px;
+      padding: 2.5px 9px;
+      border-radius: 99px;
+      background: var(--pill-bg);
+      border: 0.5px solid var(--pill-bd);
+      color: var(--pill-fg);
+      font-size: 10.5px;
+      font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      opacity: 0;
+      transform: translateZ(14px) translateY(3px);
+      transition: opacity 0.16s ease, transform 0.18s var(--sm-spring);
+      pointer-events: none;
+      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.30);
+    }
+    body.side-right .stage-tip { left: auto; right: 34px; }
+    .stage-card:hover:not(.dragging) .stage-tip { opacity: 1; transform: translateZ(14px) translateY(0); }
+
+    .stage-drag-badge {
+      position: absolute;
+      left: 50%;
+      top: 50%;
+      transform: translate(-50%, -50%) translateZ(20px);
+      padding: 5px 11px;
+      border-radius: 99px;
+      background: rgba(10, 132, 255, 0.95);
+      color: #fff;
+      font-size: 11px;
+      font-weight: 600;
+      white-space: nowrap;
+      box-shadow: 0 6px 18px rgba(10, 132, 255, 0.45);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.12s ease;
+    }
+    .stage-card.drag-ready .stage-drag-badge { opacity: 1; }
+
+    #stage-more-hint {
+      display: none; margin-top: 8px; padding: 3px 10px; border-radius: 99px;
+      background: var(--pill-bg); border: 0.5px solid var(--pill-bd); color: var(--pill-fg);
+      font-size: 10.5px; font-weight: 600; opacity: 0.85; pointer-events: none;
+    }
+    #stage-more-hint.show { display: inline-block; }
+
+    #stage-empty-tip {
+      display: none; max-width: 196px; padding: 10px 12px; border-radius: 14px;
+      background: var(--pill-bg); border: 0.5px solid var(--pill-bd); color: var(--pill-fg);
+      font-size: 11.5px; line-height: 1.5; box-shadow: 0 10px 26px rgba(0, 0, 0, 0.30);
+      pointer-events: none; animation: stageInL 0.3s var(--sm-spring) both;
+    }
+    #stage-empty-tip.show { display: block; }
+
+    #stage-menu {
+      position: fixed; display: none; flex-direction: column;
+      min-width: 176px; padding: 5px; border-radius: 12px;
+      background: var(--pill-bg); border: 0.5px solid var(--pill-bd);
+      box-shadow: 0 14px 34px rgba(0, 0, 0, 0.44);
+      backdrop-filter: blur(24px) saturate(1.5);
+      pointer-events: auto; z-index: 60;
+    }
+    #stage-menu.open { display: flex; }
+    .sm-item {
+      border: none; background: transparent; color: var(--pill-fg);
+      font-size: 12px; text-align: left; padding: 6px 10px; border-radius: 7px;
+      cursor: default; transition: background 0.1s ease, color 0.1s ease;
+    }
+    .sm-item:hover { background: #0a84ff; color: #fff; }
+    .sm-item.danger:hover { background: #ff453a; color: #fff; }
+    .sm-sep { height: 1px; background: var(--pill-bd); margin: 4px 6px; }
   </style>
 </head>
 <body>
+  <div id="stage-empty-tip">macOS 台前调度已就绪<br>切换应用后后台工作区将自动收纳于此，拖拽卡片可合组同屏</div>
   <div id="stage-list"></div>
+  <div id="stage-more-hint"></div>
+  <div id="stage-menu"></div>
   <script src="./stage-manager.js"></script>
 </body>
 </html>

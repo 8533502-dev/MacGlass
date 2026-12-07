@@ -95,7 +95,8 @@ function requestUrl(urlStr, headers = {}, maxRedirects = 5, track = null) {
       (res) => {
         if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && maxRedirects > 0) {
           res.resume();
-          const next = new URL(res.headers.location, parsed);
+          let next;
+          try { next = new URL(res.headers.location, parsed); } catch { return reject(new Error('更新地址重定向格式无效')); }
           // 不许从 https 跳到 http（被人在网络中间改成明文就能换掉更新包）
           if (parsed.protocol === 'https:' && next.protocol !== 'https:') return reject(new Error('更新地址被重定向到了不安全的 http 链接，已拒绝'));
           // 跳到别的网站时不带上自己的口令
@@ -181,10 +182,12 @@ async function checkForUpdates(manifestUrl = DEFAULT_MANIFEST_URL, token = '') {
     const isCnSrc = (src) => src.url.startsWith(CN_MIRROR) || src.beta;
     let cnLeft = sources.filter(isCnSrc).length; // 国内服务器（正式版、测试版）都回话了才算
     let cnDone = cnLeft === 0;
+    let cnDeadlinePassed = false;
     let graceOver = false;
+    let cnTimer = null;
     const startAt = Date.now();
-    const finish = () => { clearTimeout(graceTimer); clearTimeout(hardTimer); resolve(); };
-    const maybeFinish = () => { if (graceOver && (cnDone || Date.now() - startAt >= 6000)) finish(); };
+    const finish = () => { clearTimeout(graceTimer); clearTimeout(cnTimer); clearTimeout(hardTimer); resolve(); };
+    const maybeFinish = () => { if (graceOver && (cnDone || cnDeadlinePassed || Date.now() - startAt >= 5950)) finish(); };
     const hardTimer = setTimeout(finish, 20000);
     for (const src of sources) {
       const isCn = isCnSrc(src);
@@ -197,7 +200,7 @@ async function checkForUpdates(manifestUrl = DEFAULT_MANIFEST_URL, token = '') {
             graceTimer = setTimeout(() => {
               graceOver = true;
               maybeFinish();
-              if (!cnDone) setTimeout(() => maybeFinish(), Math.max(0, 6000 - (Date.now() - startAt)));
+              if (!cnDone && !cnTimer) cnTimer = setTimeout(() => { cnDeadlinePassed = true; maybeFinish(); }, Math.max(0, 6000 - (Date.now() - startAt)));
             }, 1500);
           }
         })
@@ -324,7 +327,7 @@ function readZip(buf) {
     if (crc32(data) !== crc) throw new Error(`更新包里的 ${name} 校验失败`);
     // 不许写到应用目录外面
     const clean = path.posix.normalize(name);
-    if (clean.startsWith('../') || path.posix.isAbsolute(clean) || /^[a-zA-Z]:/.test(clean)) continue;
+    if (clean === '..' || clean.startsWith('../') || path.posix.isAbsolute(clean) || /^[a-zA-Z]:/.test(clean)) continue;
     out.push({ name: clean, data });
   }
   return out;
@@ -411,13 +414,31 @@ function installUpdate(zipPath, expectedVersion) {
   // 先把要被换掉的旧文件备份起来：新版本连续启动不起来时，services/boot-guard.js 拿它退回旧版本
   try { backupBeforeInstall(ordered, getCurrentVersion(), newVersion); } catch (e) { /* 备份失败不挡更新 */ }
   let written = 0;
-  for (const e of ordered) {
-    if (e.name.split('/')[0] === 'node_modules') continue;
-    if (replaceFile(path.join(APP_ROOT, ...e.name.split('/')), e.data) === 'written') written++;
+  const touched = [];
+  try {
+    for (const e of ordered) {
+      if (e.name.split('/')[0] === 'node_modules') continue;
+      if (replaceFile(path.join(APP_ROOT, ...e.name.split('/')), e.data) === 'written') {
+        written++;
+        touched.push(e.name);
+      }
+    }
+    const now = getCurrentVersion();
+    if (now !== newVersion) throw new Error(`文件已写入，但读回来的版本还是 ${now}`);
+    return { ok: true, mode: 'inplace', version: newVersion, written };
+  } catch (err) {
+    // 中途写失败时立即把已改写的文件从刚建好的备份里还原，避免磁盘上残留新旧混装半残版本
+    const bdir = backupDir();
+    for (const rel of touched) {
+      try {
+        const bak = path.join(bdir, 'files', ...rel.split('/'));
+        const dst = path.join(APP_ROOT, ...rel.split('/'));
+        if (fs.existsSync(bak)) replaceFile(dst, fs.readFileSync(bak));
+        else if (fs.existsSync(dst)) fs.renameSync(dst, `${dst}${OLD_SUFFIX}${Date.now()}`);
+      } catch { }
+    }
+    throw err;
   }
-  const now = getCurrentVersion();
-  if (now !== newVersion) throw new Error(`文件已写入，但读回来的版本还是 ${now}`);
-  return { ok: true, mode: 'inplace', version: newVersion, written };
 }
 
 function backupDir() {
@@ -458,14 +479,20 @@ function launchElevatedCopy(stageDir) {
     '@echo off',
     'chcp 65001 >nul',
     `timeout /t 2 /nobreak >nul`,
-    `robocopy "${stageDir}" "${APP_ROOT}" /E /R:5 /W:1 /NP /LOG:"${logPath}"`,
+    `robocopy "${stageDir}" "${APP_ROOT}" /E /R:30 /W:1 /NP /LOG:"${logPath}"`,
     `start "" "${exe}" ${relaunchArgs} --mg-after-update`,
     '',
   ].join('\r\n');
   fs.writeFileSync(cmdPath, script, 'utf8');
-  const ps = `Start-Process -FilePath 'cmd.exe' -ArgumentList '/c','""${cmdPath.replace(/'/g, "''")}""' -Verb RunAs -WindowStyle Hidden`;
-  const child = spawn('powershell.exe', ['-NoProfile', '-Command', ps], { detached: true, stdio: 'ignore', windowsHide: true });
-  child.unref();
+  const ps = `Start-Process -FilePath 'cmd.exe' -ArgumentList '/c','""${cmdPath.replace(/['\u2018\u2019\u201A\u201B]/g, (c) => c + c)}""' -Verb RunAs -WindowStyle Hidden`;
+  // 等 UAC 有结果：同意了 Start-Process 正常结束（退出码 0）；点了「否」它会报错（退出码 1）。
+  // 以前不等结果就退出 MacGlass，点「否」以后脚本没跑，MacGlass 也就再没起来
+  return new Promise((resolve) => {
+    let child;
+    try { child = spawn('powershell.exe', ['-NoProfile', '-Command', ps], { stdio: 'ignore', windowsHide: true }); } catch { resolve(false); return; }
+    child.on('error', () => resolve(false));
+    child.on('exit', (code) => resolve(code === 0));
+  });
 }
 
 // 启动时清掉上次更新换下来的旧文件（当时正在用，删不掉）

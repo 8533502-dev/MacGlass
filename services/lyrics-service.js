@@ -10,6 +10,7 @@ function fetchJson(url, headers = {}, timeout = 3500) {
     let req;
     try {
       req = https.get(url, { timeout, headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) MacGlass', ...headers } }, (res) => {
+        res.on('error', () => resolve(null));
         if (res.statusCode !== 200) { res.resume(); return resolve(null); }
         let data = '';
         res.setEncoding('utf8');

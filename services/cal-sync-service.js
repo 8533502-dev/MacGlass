@@ -36,6 +36,28 @@ const tag1 = (xml, name) => tagAll(xml, name)[0];
 const hasTag = (xml, name) => new RegExp(`<(?:[\\w-]+:)?${name}[\\s/>]`, 'i').test(xml || '');
 
 // ───── iCalendar 解析 + 重复展开 ─────
+const tzFmtCache = new Map();
+function zonedToDate(y, mo, da, hr, mi, sc, tz) {
+  try {
+    let fmt = tzFmtCache.get(tz);
+    if (!fmt) {
+      fmt = new Intl.DateTimeFormat('en-US', {
+        timeZone: tz, hour12: false,
+        year: 'numeric', month: '2-digit', day: '2-digit',
+        hour: '2-digit', minute: '2-digit', second: '2-digit',
+      });
+      tzFmtCache.set(tz, fmt);
+    }
+    const guess = Date.UTC(y, mo - 1, da, hr, mi, sc);
+    const parts = {};
+    for (const p of fmt.formatToParts(new Date(guess))) if (p.type !== 'literal') parts[p.type] = Number(p.value);
+    const ph = parts.hour === 24 ? 0 : parts.hour;
+    const asUtc = Date.UTC(parts.year, parts.month - 1, parts.day, ph, parts.minute, parts.second);
+    return new Date(guess + (guess - asUtc));
+  } catch {
+    return new Date(y, mo - 1, da, hr, mi, sc);
+  }
+}
 function icsTime(v, params) {
   v = String(v || '').trim();
   const m = /^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})?(Z)?)?$/.exec(v);
@@ -44,7 +66,11 @@ function icsTime(v, params) {
   let d;
   if (allDay) d = new Date(+m[1], +m[2] - 1, +m[3]);
   else if (m[7]) d = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +(m[6] || 0)));
-  else d = new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +(m[6] || 0)); // 带 TZID 的按本地时间算（国内日历基本都是 Asia/Shanghai）
+  else {
+    const tzm = /TZID=([^;:]+)/i.exec(params || '');
+    const tz = tzm ? tzm[1].replace(/^["']|["']$/g, '').trim() : '';
+    d = tz ? zonedToDate(+m[1], +m[2], +m[3], +m[4], +m[5], +(m[6] || 0), tz) : new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +(m[6] || 0));
+  }
   return { d, allDay };
 }
 function parseVEvents(text) {
@@ -89,14 +115,16 @@ function parseVEvents(text) {
       ev.rrule = r;
     }
   }
-  return out.filter((e) => e.start && e.start.d && !isNaN(e.start.d) && e.status !== 'CANCELLED');
+  // 保留带 RECURRENCE-ID 的 CANCELLED 记录，供 expand() 从重复系列里排除已取消的单次日程
+  return out.filter((e) => e.start && e.start.d && !isNaN(e.start.d) && (e.status !== 'CANCELLED' || e.recurId));
 }
 const WD = { SU: 0, MO: 1, TU: 2, WE: 3, TH: 4, FR: 5, SA: 6 };
 // 把一条（可能重复的）日程展开成 [from, to] 之间的具体开始时间
 function occurrences(ev, from, to) {
   const s = ev.start.d;
+  const endD = ev.end && ev.end.d;
   const r = ev.rrule;
-  if (!r) return s >= from && s <= to ? [s] : (ev.endD && ev.endD >= from && s <= to ? [s] : []);
+  if (!r) return s >= from && s <= to ? [s] : (endD && endD >= from && s <= to ? [s] : []);
   const interval = Math.max(1, Number(r.INTERVAL) || 1);
   const count = Number(r.COUNT) || 0;
   const until = r.UNTIL ? (icsTime(r.UNTIL, '') || {}).d : null;
@@ -116,11 +144,13 @@ function occurrences(ev, from, to) {
   if (freq === 'DAILY') {
     for (let i = 0; guard++ < 4000; i += interval) if (!keep(at(s.getFullYear(), s.getMonth(), s.getDate() + i))) break;
   } else if (freq === 'WEEKLY') {
-    const days = r.BYDAY ? r.BYDAY.split(',').map((x) => WD[x.slice(-2).toUpperCase()]).filter((x) => x != null).sort() : [s.getDay()];
-    const wkStart = at(s.getFullYear(), s.getMonth(), s.getDate() - s.getDay()); // 从周日算
+    const wkst = r.WKST && WD[String(r.WKST).toUpperCase()] != null ? WD[String(r.WKST).toUpperCase()] : 1; // RFC 5545 默认周一
+    const rawDays = r.BYDAY ? r.BYDAY.split(',').map((x) => WD[x.slice(-2).toUpperCase()]).filter((x) => x != null) : [s.getDay()];
+    const offsets = [...new Set(rawDays.map((wd) => (wd - wkst + 7) % 7))].sort((a, b) => a - b);
+    const wkStart = at(s.getFullYear(), s.getMonth(), s.getDate() - ((s.getDay() - wkst + 7) % 7));
     outer: for (let w = 0; guard++ < 2000; w += interval) {
-      for (const wd of days) {
-        const d = at(wkStart.getFullYear(), wkStart.getMonth(), wkStart.getDate() + w * 7 + wd);
+      for (const off of offsets) {
+        const d = at(wkStart.getFullYear(), wkStart.getMonth(), wkStart.getDate() + w * 7 + off);
         if (!keep(d)) break outer;
       }
     }
@@ -158,6 +188,7 @@ function expand(text, { from, to, srcId, color, calName }) {
   for (const e of vevents) if (e.recurId) { const k = e.uid || ''; if (!overridden.has(k)) overridden.set(k, new Set()); overridden.get(k).add(ymd(e.recurId.d)); }
   const out = [];
   for (const e of vevents) {
+    if (e.status === 'CANCELLED') continue;
     const dur = e.end && e.end.d ? e.end.d - e.start.d : e.durMs || (e.start.allDay ? 86400000 : 3600000);
     const skip = new Set([...(e.exdates || []), ...(!e.recurId && overridden.get(e.uid || '') ? overridden.get(e.uid || '') : [])]);
     for (const d of occurrences(e, from, to)) {
@@ -251,7 +282,9 @@ function create({ app, safeStorage, net }) {
       if (comps && !/VEVENT/i.test(comps)) continue; // 只放提醒事项（VTODO）的列表不要
       // 一个 response 里可能有 200 / 404 两段 propstat，取有值的
       const href = xmlUnesc((tag1(resp, 'href') || '').trim());
-      const name = xmlUnesc((tag1(resp, 'displayname') || '').trim()) || decodeURIComponent(href.replace(/\/$/, '').split('/').pop() || '日历');
+      let fallbackName = href.replace(/\/$/, '').split('/').pop() || '日历';
+      try { fallbackName = decodeURIComponent(fallbackName); } catch { }
+      const name = xmlUnesc((tag1(resp, 'displayname') || '').trim()) || fallbackName;
       let color = xmlUnesc((tag1(resp, 'calendar-color') || '').trim());
       if (/^#[0-9a-f]{8}$/i.test(color)) color = color.slice(0, 7);
       if (href) cals.push({ href: new URL(href, homeUrl).toString(), name, color: /^#[0-9a-f]{6}$/i.test(color) ? color : '' });
@@ -369,9 +402,13 @@ function create({ app, safeStorage, net }) {
     const user = String(cfg.user || '').trim();
     const pass = String(cfg.pass || '');
     if (kind !== 'ics' && (!user || !pass)) return { ok: false, error: '用户名和密码都要填' };
+    let defaultName = `${PRESETS[kind].name}${user ? ` · ${user}` : ''}`;
+    if (kind === 'ics') {
+      try { defaultName = new URL(url).hostname.replace(/^www\./, ''); } catch { defaultName = '网络日历'; }
+    }
     const src = {
       id: crypto.randomBytes(4).toString('hex'), kind, url, user,
-      name: String(cfg.name || '').trim().slice(0, 30) || (kind === 'ics' ? (new URL(url).hostname.replace(/^www\./, '')) : `${PRESETS[kind].name}${user ? ` · ${user}` : ''}`),
+      name: String(cfg.name || '').trim().slice(0, 30) || defaultName,
       color: COLORS[sources.length % COLORS.length], hidden: [],
     };
     // 先试一次：能连上、能找到日历才保存

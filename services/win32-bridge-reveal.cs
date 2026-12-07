@@ -91,7 +91,7 @@ namespace MacGlassBridge
 
             const uint SWP_NOSIZE = 0x1, SWP_NOZORDER = 0x4, SWP_NOACTIVATE = 0x10, SWP_ASYNC = 0x4000, SWP_NOOWNERZORDER = 0x200;
 
-            class Item { public IntPtr H; public int X, Y, ToX, ToY; public int UX, UY, UToX, UToY; public bool Zoomed; public R Normal; public int W, Hh; public int LastX, LastY; public bool Sent; public int UW, UH; public bool Mined; }
+            class Item { public IntPtr H; public int X, Y, ToX, ToY; public int UX, UY, UToX, UToY; public bool Zoomed; public R Normal; public int W, Hh; public int LastX, LastY; public bool Sent; public int UW, UH; public bool Mined; public bool MinToTray; }
 
             static string StateFile() { return Path.Combine(Path.GetTempPath(), "macglass-reveal.txt"); }
 
@@ -102,7 +102,7 @@ namespace MacGlassBridge
 
             static string Line(Item it)
             {
-                return it.H.ToInt64() + " " + it.X + " " + it.Y + " " + it.ToX + " " + it.ToY + (it.Zoomed ? " 1 " + it.Normal.L + " " + it.Normal.T + " " + it.Normal.Rt + " " + it.Normal.B : "") + " s " + it.W + " " + it.Hh + (it.Mined ? " m" : "");
+                return it.H.ToInt64() + " " + it.X + " " + it.Y + " " + it.ToX + " " + it.ToY + (it.Zoomed ? " 1 " + it.Normal.L + " " + it.Normal.T + " " + it.Normal.Rt + " " + it.Normal.B : "") + " s " + it.W + " " + it.Hh + (it.Mined ? (it.MinToTray ? " mt" : " m") : "");
             }
 
             // 0 不动；1 应用窗口（自己往外推）；2 跟着主人走的对话框（另存为、设置…：主人推到哪它平移到哪，不留在屏幕中间）
@@ -322,6 +322,11 @@ namespace MacGlassBridge
                 }
                 if (anyMin)
                 {
+                    // 记下哪些是「一最小化就自己缩回托盘」的：只有它们，收回时才从托盘拿回来。
+                    // 推开期间用户点 × 关掉（藏进托盘）的窗口不算，收回时不能把它重新弹出来
+                    Thread.Sleep(450);
+                    foreach (var it in items)
+                        if (it.Mined && IsWindow(it.H) && !IsWindowVisible(it.H)) it.MinToTray = true;
                     lines.Clear();
                     foreach (var it in items) lines.Add(Line(it));
                     try { File.WriteAllLines(StateFile(), lines.ToArray()); } catch { }
@@ -329,10 +334,19 @@ namespace MacGlassBridge
                 return items.Count;
             }
 
+            [System.Runtime.InteropServices.DllImport("kernel32.dll")] static extern ulong GetTickCount64();
+
             public static int Off()
             {
                 string f = StateFile();
                 if (!File.Exists(f)) return 0;
+                // 重启电脑以前留下的记录：里面的窗口句柄早就不是那些窗口了（可能正好被别的窗口用上），不能拿来挪窗口
+                try
+                {
+                    DateTime boot = DateTime.Now - TimeSpan.FromMilliseconds((double)GetTickCount64());
+                    if (File.GetLastWriteTime(f) < boot) { File.Delete(f); return 0; }
+                }
+                catch { }
                 var items = new List<Item>();
                 try
                 {
@@ -340,7 +354,8 @@ namespace MacGlassBridge
                     {
                         var p = line.Trim().Split(' ');
                         // 最后的「m」：推不走、改成最小化的窗口
-                        bool mined = p.Length > 0 && p[p.Length - 1] == "m";
+                        bool mined = p.Length > 0 && (p[p.Length - 1] == "m" || p[p.Length - 1] == "mt");
+                        bool minToTray = p.Length > 0 && p[p.Length - 1] == "mt";
                         if (mined) Array.Resize(ref p, p.Length - 1);
                         // 尾巴「s 宽 高」：推开前的窗口大小
                         int sw = 0, sh = 0;
@@ -358,7 +373,8 @@ namespace MacGlassBridge
                         if (mined)
                         {
                             // 原样还原（最大化的还是最大化），不抢前台
-                            if (IsIconic(h) || !IsWindowVisible(h)) ShowWindowAsync(h, 4 /* SW_SHOWNOACTIVATE */); // 最小化时缩回托盘的也拿回来
+                            // 一最小化就缩回托盘的也拿回来；但推开后被用户关掉（藏起来）的窗口保持关着，不能「刷新一下又冒出来」
+                            if (IsIconic(h) || (minToTray && !IsWindowVisible(h))) ShowWindowAsync(h, 4 /* SW_SHOWNOACTIVATE */);
                             continue;
                         }
                         if (IsIconic(h) && zoomed)

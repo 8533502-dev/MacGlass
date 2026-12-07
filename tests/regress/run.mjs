@@ -90,7 +90,7 @@ try { console.log('版本：' + await main(`return require('electron').app.getVe
 catch (e) { console.log('连不上 MacGlass（调试端口没开，或 ssh 转发没建）：' + e.message); process.exit(2); }
 
 for (const c of cases) {
-  if (filter && !c.id.includes(filter)) continue;
+  if (filter && !filter.split(',').some((f) => f && c.id.includes(f))) continue; // 逗号隔开可以挑几条连着跑
   if (c.real && !ctx.real) { results.push({ c, st: 'skip', msg: '要动鼠标键盘（MG_SKIP_REAL）' }); continue; }
   const t0 = Date.now();
   let st = 'pass', msg = '';

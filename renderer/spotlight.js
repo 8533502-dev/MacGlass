@@ -55,8 +55,8 @@ const SYSTEM_ACTIONS = [
   { title: '按 macOS 方式排列桌面图标（靠右）', glyph: 'arrangeMac', run: () => window.macShell.arrangeDesktop('mac') },
   { title: '按 Windows 方式排列桌面图标（靠左）', glyph: 'arrangeWin', run: () => window.macShell.arrangeDesktop('win') },
   { title: '锁定屏幕', glyph: 'lock', run: () => window.macShell.lockScreen() },
-  { title: '打开废纸篓', glyph: 'trash', run: () => window.macShell.openRecycleBin() },
-  { title: '清空废纸篓', glyph: 'trashEmpty', tint: 'orange', run: () => window.macShell.emptyRecycleBin() },
+  { title: '打开回收站', glyph: 'trash', run: () => window.macShell.openRecycleBin() },
+  { title: '清空回收站', glyph: 'trashEmpty', tint: 'orange', run: () => window.macShell.emptyRecycleBin() },
 ];
 
 // ---------- 计算器 ----------
@@ -93,6 +93,12 @@ function scoreText(text, q) {
   if (n.includes(q)) return 3;
   if (ini && ini.includes(q)) return 2;
   if (pm === 1 && q.replace(/\s+/g, '').length >= 3) return 1.5;
+  if (window.mgPinyin) {
+    const ms = window.mgPinyin.score(text, q);
+    if (ms >= 80) return 3.6;
+    if (ms >= 50) return 2.6;
+    if (ms > 0) return 1.8;
+  }
   return 0;
 }
 
@@ -253,9 +259,16 @@ function appIconBox(app, box) {
     if (url) setBitmap(box, url);
     return;
   }
-  if (!app.path) return;
+  const src = app.iconPath || app.iconFrom || app.path;
+  if (!src) return;
   iconCache.set(key, '');
-  window.macShell.extractIcon(app.path).then((res) => {
+  if (app.iconPath && /\.(png|jpe?g|webp|ico|svg)$/i.test(app.iconPath)) {
+    const url = window.macShell.fileUrl(app.iconPath);
+    iconCache.set(key, url);
+    setBitmap(box, url);
+    return;
+  }
+  window.macShell.extractIcon(src).then((res) => {
     const url = (res && res.iconDataUrl) || '';
     iconCache.set(key, url);
     if (url) {
@@ -399,14 +412,20 @@ function jumpSection(dir) {
   syncSelectedRow(true);
 }
 
+let execBusy = false;
 async function executeItem(item, reveal = false) {
-  if (!item) return;
-  if (reveal && item.revealPath) {
-    await window.macShell.revealInExplorer(item.revealPath);
-  } else {
-    await item.run();
-  }
+  if (!item || execBusy) return;
+  execBusy = true;
   window.macShell.hideSpotlight();
+  try {
+    if (reveal && item.revealPath) {
+      await window.macShell.revealInExplorer(item.revealPath);
+    } else {
+      await item.run();
+    }
+  } catch { } finally {
+    execBusy = false;
+  }
 }
 
 // ---------- 模式（应用程序 / 文件 / 操作 / 剪贴板） ----------
@@ -533,8 +552,8 @@ function syncVibAll() {
   document.querySelectorAll('.sp-glass').forEach((el) => {
     let x = 0, y = 0;
     for (let n = el; n; n = n.offsetParent) { x += n.offsetLeft; y += n.offsetTop; }
-    el.style.setProperty('--vx', `${Math.round(window.screenX - (screen.availLeft != null && screen.left != null ? screen.left : 0) + x)}px`);
-    el.style.setProperty('--vy', `${Math.round(window.screenY - (screen.top != null ? screen.top : 0) + y)}px`);
+    el.style.setProperty('--vx', `${Math.round(window.screenX - (screen.availLeft != null ? screen.availLeft : 0) + x)}px`);
+    el.style.setProperty('--vy', `${Math.round(window.screenY - (screen.availTop != null ? screen.availTop : 0) + y)}px`);
   });
 }
 if (typeof ResizeObserver !== 'undefined') {
@@ -549,6 +568,7 @@ if (window.macShell.onWallpaperUpdate) window.macShell.onWallpaperUpdate((w) => 
 async function init() {
   renderModes();
   state = await window.macShell.getState();
+  if (window.mgI18n && state && state.settings) window.mgI18n.apply(state.settings.language || 'zh-CN');
   installedApps = await window.macShell.listInstalledApps();
   localFiles = await window.macShell.listLocalFiles();
   const initialTheme = await window.macShell.getResolvedTheme();
@@ -561,13 +581,16 @@ async function init() {
     const prevLen = (state.clipboardHistory || []).length;
     const prevTop = state.clipboardHistory && state.clipboardHistory[0] ? state.clipboardHistory[0].id : '';
     state = st;
+    if (window.mgI18n && state && state.settings) window.mgI18n.apply(state.settings.language || 'zh-CN');
     const nextLen = (state.clipboardHistory || []).length;
     const nextTop = state.clipboardHistory && state.clipboardHistory[0] ? state.clipboardHistory[0].id : '';
     if (prevLen !== nextLen || prevTop !== nextTop) {
       buildItems();
     }
   });
+  let focusSeq = 0;
   window.macShell.onSpotlightFocus(async () => {
+    const mySeq = ++focusSeq;
     // macOS：再次打开时保留上次的搜索词并全选，直接打字就会替换
     if (mode !== 'all') { mode = 'all'; renderModes(); }
     buildItems();
@@ -575,12 +598,20 @@ async function init() {
     inputEl.focus();
     inputEl.select();
     try {
-      localFiles = await window.macShell.listLocalFiles();
+      const files = await window.macShell.listLocalFiles();
+      if (mySeq !== focusSeq) return;
+      localFiles = files;
+      const curSel = flatItems[selectedIdx];
+      const curKey = curSel ? `${curSel.section}|${curSel.title}|${curSel.sub || ''}` : '';
       buildItems();
+      if (curKey) {
+        const idx = flatItems.findIndex((it) => `${it.section}|${it.title}|${it.sub || ''}` === curKey);
+        if (idx >= 0) { selectedIdx = idx; syncSelectedRow(false); }
+      }
     } catch { }
     try {
       const apps = await window.macShell.listInstalledApps();
-      if (Array.isArray(apps) && apps.length) installedApps = apps;
+      if (mySeq === focusSeq && Array.isArray(apps) && apps.length) installedApps = apps;
     } catch { }
   });
 }

@@ -610,15 +610,13 @@ namespace MacGlassBridge
                         bool usePin = pinX != int.MinValue && pinX >= pb.Left && pinX < pb.Right && pinY >= pb.Top && pinY < pb.Bottom;
                         foreach (int i in fresh)
                         {
-                            int[] sv; int tx, ty; bool viaSaved = false;
-                            if (saved.TryGetValue(names[i], out sv) && okSpot(pb.Right - sv[0], pb.Top + sv[1]) && !clash(pb.Right - sv[0], pb.Top + sv[1])) { tx = pb.Right - sv[0]; ty = pb.Top + sv[1]; viaSaved = true; }
-                            else
-                            {
-                                int c = usePin ? nearestFree(pinX - cellW / 2, pinY - cellH / 2) : -1;
-                                if (c < 0) for (int k = 0; k < cells.Count; k++) if (!clash(cells[k][0], cells[k][1])) { c = k; break; }
-                                if (c < 0) break;
-                                tx = cells[c][0]; ty = cells[c][1];
-                            }
+                            int tx, ty; bool viaSaved = false;
+                            // 新保存/新建/下载的文件优先直接落到右上角第一个避开小组件的空格子（除非明确给了有效右键落点 pin），
+                            // 不复用已删除同名文件的历史左侧残留坐标，防止新文件又跳到左侧小组件区
+                            int c = usePin ? nearestFree(pinX - cellW / 2, pinY - cellH / 2) : -1;
+                            if (c < 0) for (int k = 0; k < cells.Count; k++) if (!clash(cells[k][0], cells[k][1])) { c = k; break; }
+                            if (c < 0) break;
+                            tx = cells[c][0]; ty = cells[c][1];
                             string from = sx[i] + "," + sy[i];
                             if (moveTo(i, tx, ty)) moved++;
                             placed.Add(new[] { tx, ty });

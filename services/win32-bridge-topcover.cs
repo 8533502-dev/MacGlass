@@ -26,6 +26,7 @@ namespace MacGlassBridge
             try { uint dx, dy; if (TcDpi(mon, 0, out dx, out dy) == 0 && dx >= 48) scale = dx / 96.0; } catch { }
             int strip = top + Math.Max(40, (int)Math.Ceiling(24 * scale) + 16);
             IntPtr found = IntPtr.Zero;
+            IntPtr fgNow = GetForegroundWindow();
             EnumWindows((h, l) =>
             {
                 try
@@ -60,6 +61,10 @@ namespace MacGlassBridge
                     if (!zoomed && (st & WS_CAPTION) != WS_CAPTION && !covers) return true;
                     // 盖满整屏、没标题栏、没最大化、又不是全屏程序：透明浮层，往下接着找
                     if (covers && !zoomed && (st & WS_CAPTION) != WS_CAPTION && !IsForegroundFullscreen(h, excludePid)) return true;
+                    // 盖满整屏、置顶、却不是正在用的那个窗口（也不属于它）：剪贴板同步 / 拖放 / 截图这类透明浮层
+                    // （Chromium / Electron 的透明窗口不带 WS_EX_LAYERED，样式上和真窗口一样，只能这样认）。
+                    // 真正在玩的全屏游戏、看的全屏视频一定是前台窗口，不受影响
+                    if (covers && !zoomed && (ex & 0x00000008 /* WS_EX_TOPMOST */) != 0 && fgNow != IntPtr.Zero && h != fgNow && GetAncestor(h, 3 /* GA_ROOTOWNER */) != fgNow) return true;
                     found = h;
                     return false;
                 }

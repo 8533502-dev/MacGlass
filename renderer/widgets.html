@@ -218,6 +218,68 @@
     .w-clock { display: flex; align-items: center; justify-content: center; }
     .w-clock svg.dial { width: 150px; height: 150px; }
 
+    /* 机械翻页钟（拟物金属铰链分体翻页卡片） */
+    .w-flip {
+      display: flex; flex-direction: column; align-items: center; justify-content: center;
+      height: 100%; padding: 14px; gap: 8px;
+    }
+    .flip-row { display: flex; align-items: center; justify-content: center; gap: 10px; width: 100%; }
+    .size-s .flip-row { gap: 7px; }
+    .flip-card {
+      position: relative;
+      flex: 1;
+      max-width: 110px;
+      height: 102px;
+      border-radius: 14px;
+      background: linear-gradient(180deg, #27292e 0%, #1d1f24 49%, #14161a 50%, #1c1e23 100%);
+      border: 0.5px solid rgba(255, 255, 255, 0.14);
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), 0 8px 20px rgba(0, 0, 0, 0.42);
+      display: flex; align-items: center; justify-content: center;
+      overflow: hidden;
+      perspective: 420px;
+    }
+    body.theme-light .flip-card {
+      background: linear-gradient(180deg, #ffffff 0%, #f1f2f6 49%, #e6e8ee 50%, #f7f8fb 100%);
+      border-color: rgba(0, 0, 0, 0.10);
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.9), 0 6px 16px rgba(0, 0, 0, 0.12);
+    }
+    .size-s .flip-card { height: 86px; border-radius: 12px; }
+    .flip-card::after {
+      content: ""; position: absolute; left: 0; right: 0; top: 50%; height: 2px;
+      margin-top: -1px; background: rgba(0, 0, 0, 0.52);
+      box-shadow: 0 1px 0 rgba(255, 255, 255, 0.08);
+      pointer-events: none; z-index: 3;
+    }
+    body.theme-light .flip-card::after { background: rgba(0, 0, 0, 0.16); }
+    .flip-num {
+      font-size: 62px; font-weight: 700; line-height: 1;
+      font-variant-numeric: tabular-nums; letter-spacing: -0.03em;
+      color: #f4f5f7;
+      text-shadow: 0 2px 4px rgba(0, 0, 0, 0.35);
+      user-select: none;
+    }
+    body.theme-light .flip-num { color: #1c1e24; text-shadow: none; }
+    .size-s .flip-num { font-size: 46px; }
+    .flip-card.sec-card { max-width: 72px; }
+    .flip-card.sec-card .flip-num { font-size: 42px; color: #ff9f0a; }
+    body.theme-light .flip-card.sec-card .flip-num { color: #ff7a00; }
+    .flip-card.flipping .flip-num { animation: flipPop 0.34s cubic-bezier(0.22, 1, 0.36, 1); }
+    @keyframes flipPop {
+      0% { transform: rotateX(-55deg) scale(0.95); opacity: 0.45; }
+      60% { transform: rotateX(8deg) scale(1.02); opacity: 1; }
+      100% { transform: none; opacity: 1; }
+    }
+    .flip-ampm {
+      position: absolute; left: 7px; top: 6px;
+      font-size: 9px; font-weight: 700; letter-spacing: 0.4px;
+      color: rgba(255, 255, 255, 0.52); z-index: 4;
+    }
+    body.theme-light .flip-ampm { color: rgba(0, 0, 0, 0.45); }
+    .flip-meta {
+      font-size: 11.5px; font-weight: 600; color: var(--label-2);
+      letter-spacing: 0.2px; white-space: nowrap;
+    }
+
     /* 世界时钟 */
     .w-digital { display: flex; flex-direction: column; justify-content: center; height: 100%; padding: 0 18px; }
     .wd-date { font-size: 13px; font-weight: 600; color: var(--label-2); white-space: nowrap; }

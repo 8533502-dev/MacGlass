@@ -35,6 +35,8 @@ namespace MacGlassBridge
             static IntPtr hook = IntPtr.Zero;
             static uint hookedPid;
             static volatile bool stopped;
+            // MacGlass 卡住期间暂停：任务栏先还给用户，恢复流畅后再接着藏
+            public static volatile bool Paused;
 
             // 守护进程退出、要把任务栏还回去之前先停掉，不然刚显示又被藏回去
             public static void Stop() { stopped = true; }
@@ -55,7 +57,7 @@ namespace MacGlassBridge
 
             static void HideAll()
             {
-                if (stopped) return;
+                if (stopped || Paused) return;
                 // tray-host 自己也注册了一个 Shell_TrayWnd（还一直抢最上层），FindWindow 会先找到它：要找资源管理器的那个
                 IntPtr t = FindExplorerTrayWnd();
                 if (t != IntPtr.Zero && IsWindowVisible(t)) ShowWindowAsync(t, 0);
@@ -84,7 +86,7 @@ namespace MacGlassBridge
                     fn = (h, ev, w, idObject, idChild, th, time) =>
                     {
                         // 任务栏一出现就藏回去（异步，不等资源管理器）
-                        if (!stopped && idObject == 0 && w != IntPtr.Zero && IsTray(w)) ShowWindowAsync(w, 0);
+                        if (!stopped && !Paused && idObject == 0 && w != IntPtr.Zero && IsTray(w)) ShowWindowAsync(w, 0);
                     };
                     Rehook();
                     HideAll();

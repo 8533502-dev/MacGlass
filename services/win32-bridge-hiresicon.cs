@@ -62,6 +62,25 @@ namespace MacGlassBridge
                 return null;
             }
 
+            // 兜底：当 NIM_MODIFY 未带 hIcon 或 hIcon 无法读取时，直接取进程主程序高清图标并转 PNG
+            public static string FromExePng(uint pid)
+            {
+                if (pid == 0) return "";
+                try
+                {
+                    using (Bitmap b = FromExe(pid))
+                    {
+                        if (b == null) return "";
+                        using (var ms = new System.IO.MemoryStream())
+                        {
+                            b.Save(ms, ImageFormat.Png);
+                            return "data:image/png;base64," + Convert.ToBase64String(ms.ToArray());
+                        }
+                    }
+                }
+                catch { return ""; }
+            }
+
             static Bitmap FromResource(IntPtr hIcon)
             {
                 var ii = new ICONINFOEX();

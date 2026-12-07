@@ -50,11 +50,24 @@ namespace MacGlassBridge
                 if (WlanEnumInterfaces(h, IntPtr.Zero, out ifl) != 0) { Console.WriteLine("{\"ok\":false,\"noWifi\":true}"); return true; }
                 int n = Marshal.ReadInt32(ifl);
                 if (n < 1) { WlanFreeMemory(ifl); Console.WriteLine("{\"ok\":false,\"noWifi\":true}"); return true; }
-                // 第一块无线网卡：WLAN_INTERFACE_INFO 从偏移 8 开始，开头是 GUID
-                byte[] gb = new byte[16];
-                Marshal.Copy(new IntPtr(ifl.ToInt64() + 8), gb, 0, 16);
-                Guid g = new Guid(gb);
-                WlanFreeMemory(ifl);
+                // 遍历全部无线网卡，优先选已连接(1)或非虚拟/就绪网卡，避免多网卡或 Wi-Fi Direct 排在索引 0 导致 Wi-Fi 控制全失效
+                Guid g = Guid.Empty;
+                int bestRank = -1;
+                try
+                {
+                    for (int idx = 0; idx < n; idx++)
+                    {
+                        long off = ifl.ToInt64() + 8 + idx * 532L;
+                        byte[] gb = new byte[16];
+                        Marshal.Copy(new IntPtr(off), gb, 0, 16);
+                        string desc = Marshal.PtrToStringUni(new IntPtr(off + 16)) ?? "";
+                        int state = Marshal.ReadInt32(new IntPtr(off + 528));
+                        bool virt = desc.IndexOf("Virtual", StringComparison.OrdinalIgnoreCase) >= 0 || desc.IndexOf("Direct", StringComparison.OrdinalIgnoreCase) >= 0;
+                        int rank = (state == 1 ? 100 : (state != 0 ? 50 : 10)) + (virt ? 0 : 20);
+                        if (rank > bestRank) { bestRank = rank; g = new Guid(gb); }
+                    }
+                }
+                finally { WlanFreeMemory(ifl); }
 
                 if (c == "wifi-connect" && args.Length > 1)
                 {
@@ -63,7 +76,10 @@ namespace MacGlassBridge
                 }
                 else if (c == "wifi-join" && args.Length > 1)
                 {
-                    outJson = WifiJoin(h, g, args[1], args.Length > 2 ? args[2] : "");
+                    // 密码从标准输入读（--pwd-stdin）：放在命令行参数里，同一用户的别的程序能看到
+                    string pwd = args.Length > 2 ? args[2] : "";
+                    if (pwd == "--pwd-stdin") { try { Console.InputEncoding = new UTF8Encoding(false); pwd = Console.In.ReadLine() ?? ""; } catch { pwd = ""; } }
+                    outJson = WifiJoin(h, g, args[1], pwd);
                 }
                 else if (c == "wifi-disconnect")
                 {
@@ -92,40 +108,46 @@ namespace MacGlassBridge
                     }
                     bool on = WifiRadioOn(h, g);
                     var sb = new StringBuilder("{\"ok\":true,\"on\":").Append(on ? "true" : "false").Append(",\"networks\":[");
-                    IntPtr nl;
-                    if (on && WlanGetAvailableNetworkList(h, ref g, 0, IntPtr.Zero, out nl) == 0)
+                    IntPtr nl = IntPtr.Zero;
+                    if (on && WlanGetAvailableNetworkList(h, ref g, 0, IntPtr.Zero, out nl) == 0 && nl != IntPtr.Zero)
                     {
-                        int cnt = Marshal.ReadInt32(nl);
                         var best = new Dictionary<string, int[]>();   // ssid → [signal, secure, connected, known]
                         var prof = new Dictionary<string, string>();
                         var order = new List<string>();
-                        for (int i = 0; i < cnt; i++)
+                        var names = new Dictionary<string, string>();
+                        try
                         {
-                            long e = nl.ToInt64() + 8 + i * 628L;
-                            string profile = Marshal.PtrToStringUni(new IntPtr(e)) ?? "";
-                            int slen = Math.Min(32, Marshal.ReadInt32(new IntPtr(e + 512)));
-                            byte[] sbytes = new byte[Math.Max(0, slen)];
-                            if (slen > 0) Marshal.Copy(new IntPtr(e + 516), sbytes, 0, slen);
-                            string ssid = Encoding.UTF8.GetString(sbytes);
-                            if (string.IsNullOrEmpty(ssid)) continue; // 隐藏网络
-                            int signal = Marshal.ReadInt32(new IntPtr(e + 604));
-                            int secure = Marshal.ReadInt32(new IntPtr(e + 608));
-                            int flags = Marshal.ReadInt32(new IntPtr(e + 620));
-                            int connected = (flags & 1) != 0 ? 1 : 0;
-                            int known = (flags & 2) != 0 ? 1 : 0;
-                            int[] cur;
-                            if (!best.TryGetValue(ssid, out cur)) { best[ssid] = new int[] { signal, secure, connected, known }; order.Add(ssid); }
-                            else { cur[0] = Math.Max(cur[0], signal); cur[2] |= connected; cur[3] |= known; }
-                            if (known == 1 && profile.Length > 0 && !prof.ContainsKey(ssid)) prof[ssid] = profile;
+                            int cnt = Marshal.ReadInt32(nl);
+                            for (int i = 0; i < cnt; i++)
+                            {
+                                long e = nl.ToInt64() + 8 + i * 628L;
+                                string profile = Marshal.PtrToStringUni(new IntPtr(e)) ?? "";
+                                int slen = Math.Min(32, Marshal.ReadInt32(new IntPtr(e + 512)));
+                                byte[] sbytes = new byte[Math.Max(0, slen)];
+                                if (slen > 0) Marshal.Copy(new IntPtr(e + 516), sbytes, 0, slen);
+                                if (slen <= 0) continue; // 隐藏网络
+                                string ssidName = SsidDecode(sbytes);
+                                string ssid = SsidHex(sbytes); // 按原始字节区分网络（名字可能是 GBK 编码，解出来的文字不可靠）
+                                if (!names.ContainsKey(ssid)) names[ssid] = ssidName;
+                                int signal = Marshal.ReadInt32(new IntPtr(e + 604));
+                                int secure = Marshal.ReadInt32(new IntPtr(e + 608));
+                                int flags = Marshal.ReadInt32(new IntPtr(e + 620));
+                                int connected = (flags & 1) != 0 ? 1 : 0;
+                                int known = (flags & 2) != 0 ? 1 : 0;
+                                int[] cur;
+                                if (!best.TryGetValue(ssid, out cur)) { best[ssid] = new int[] { signal, secure, connected, known }; order.Add(ssid); }
+                                else { cur[0] = Math.Max(cur[0], signal); cur[2] |= connected; cur[3] |= known; }
+                                if (known == 1 && profile.Length > 0 && !prof.ContainsKey(ssid)) prof[ssid] = profile;
+                            }
                         }
-                        WlanFreeMemory(nl);
+                        finally { WlanFreeMemory(nl); }
                         int k = 0;
                         foreach (var ssid in order)
                         {
                             var v = best[ssid];
                             if (k++ > 0) sb.Append(',');
                             string pf; prof.TryGetValue(ssid, out pf);
-                            sb.Append("{\"ssid\":").Append(Json.Serialize(ssid)).Append(",\"signal\":").Append(v[0])
+                            sb.Append("{\"ssid\":").Append(Json.Serialize(names[ssid])).Append(",\"hex\":").Append(Json.Serialize(ssid)).Append(",\"signal\":").Append(v[0])
                               .Append(",\"secure\":").Append(v[1] != 0 ? "true" : "false")
                               .Append(",\"connected\":").Append(v[2] != 0 ? "true" : "false")
                               .Append(",\"known\":").Append(v[3] != 0 ? "true" : "false")
@@ -145,9 +167,11 @@ namespace MacGlassBridge
         // 加入一个没保存过的网络：按它的加密方式写一份配置（和 Windows 自己输密码后存的一样），再连接；
         // 8 秒内没连上（多半是密码错）就把这份配置删掉，不留错密码
         //   wifi-join <ssid> [密码]  → {"ok":true} / {"ok":false,"reason":"auth"|"unsupported"|"notfound"}
-        static string WifiJoin(IntPtr h, Guid g, string ssid, string password)
+        // ssid 参数可以是「hex:原始字节」（列表里给的），也可以是名字
+        static string WifiJoin(IntPtr h, Guid g, string ssidArg, string password)
         {
             int auth = -1, cipher = 0;
+            byte[] raw = null;
             IntPtr nl;
             if (WlanGetAvailableNetworkList(h, ref g, 0, IntPtr.Zero, out nl) == 0)
             {
@@ -159,7 +183,8 @@ namespace MacGlassBridge
                     if (slen <= 0) continue;
                     byte[] b = new byte[slen];
                     Marshal.Copy(new IntPtr(e + 516), b, 0, slen);
-                    if (Encoding.UTF8.GetString(b) != ssid) continue;
+                    if (!SsidMatches(b, ssidArg)) continue;
+                    raw = b;
                     auth = Marshal.ReadInt32(new IntPtr(e + 612));
                     cipher = Marshal.ReadInt32(new IntPtr(e + 616));
                 }
@@ -172,9 +197,8 @@ namespace MacGlassBridge
             else if (auth == 4) { authName = "WPAPSK"; encName = cipher == 4 ? "AES" : "TKIP"; }
             else if (auth == 9) { authName = "WPA3SAE"; encName = "AES"; }
             else return "{\"ok\":false,\"reason\":\"unsupported\"}"; // 企业网络（账号密码登录）交给 Windows
-            byte[] raw = Encoding.UTF8.GetBytes(ssid);
-            var hex = new StringBuilder();
-            foreach (byte x in raw) hex.Append(x.ToString("X2"));
+            string hex = SsidHex(raw);
+            string ssid = SsidDecode(raw); // 配置的名字（Windows 网络列表里显示的）；连接按 hex 认
             string esc = System.Security.SecurityElement.Escape(ssid);
             var xml = new StringBuilder();
             xml.Append("<?xml version=\"1.0\"?><WLANProfile xmlns=\"http://www.microsoft.com/networking/WLAN/profile/v1\">")
@@ -192,7 +216,7 @@ namespace MacGlassBridge
             for (int t = 0; t < 16; t++)
             {
                 System.Threading.Thread.Sleep(500);
-                if (WifiConnectedTo(h, g, ssid)) return "{\"ok\":true}";
+                if (WifiConnectedTo(h, g, "hex:" + hex)) return "{\"ok\":true}";
             }
             WlanDeleteProfile(h, ref g, ssid, IntPtr.Zero);
             return "{\"ok\":false,\"reason\":\"auth\"}";
@@ -212,10 +236,29 @@ namespace MacGlassBridge
                 if (slen <= 0) continue;
                 byte[] b = new byte[slen];
                 Marshal.Copy(new IntPtr(e + 516), b, 0, slen);
-                hit = Encoding.UTF8.GetString(b) == ssid;
+                hit = SsidMatches(b, ssid);
             }
             WlanFreeMemory(nl);
             return hit;
+        }
+
+        static string SsidHex(byte[] b)
+        {
+            var sbh = new StringBuilder();
+            foreach (byte x in b) sbh.Append(x.ToString("X2"));
+            return sbh.ToString();
+        }
+        // 网络名的字节按 UTF-8 解，解不通（老路由器常用 GBK 存中文名）再按 GBK，最后按 Latin-1
+        static string SsidDecode(byte[] b)
+        {
+            try { return new UTF8Encoding(false, true).GetString(b); } catch { }
+            try { return Encoding.GetEncoding(936, EncoderFallback.ExceptionFallback, DecoderFallback.ExceptionFallback).GetString(b); } catch { }
+            return Encoding.GetEncoding(28591).GetString(b);
+        }
+        static bool SsidMatches(byte[] b, string arg)
+        {
+            if (arg != null && arg.StartsWith("hex:")) return string.Equals(SsidHex(b), arg.Substring(4), StringComparison.OrdinalIgnoreCase);
+            return SsidDecode(b) == arg;
         }
 
         static bool WifiRadioOn(IntPtr h, Guid g)

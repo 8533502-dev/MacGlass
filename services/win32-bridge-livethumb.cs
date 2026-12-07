@@ -52,6 +52,7 @@ namespace MacGlassBridge
             [DllImport("user32.dll")] static extern int SetWindowRgn(IntPtr h, IntPtr rgn, bool redraw);
             [DllImport("gdi32.dll")] static extern IntPtr CreateRoundRectRgn(int l, int t, int r, int b, int w, int h);
             [DllImport("user32.dll")] static extern bool IsWindow(IntPtr h);
+            [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
             [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RC r);
             [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr h, int attr, out RC r, int size);
 
@@ -88,6 +89,7 @@ namespace MacGlassBridge
             static readonly object outLock = new object();
             static System.Windows.Forms.Timer fadeTimer;
             static int fadeStep;
+            static int fadeStepDelta = 32;
 
             static void Emit(string json)
             {
@@ -134,10 +136,12 @@ namespace MacGlassBridge
             {
                 if (line == "hide") { HideAll(); return; }
                 if (line == "snap") { Snap(); return; }
-                if (line.StartsWith("show "))
+                if (line.StartsWith("show ") || line.StartsWith("showfit "))
                 {
+                    bool fitAspect = line.StartsWith("showfit ");
+                    string body = fitAspect ? line.Substring(8) : line.Substring(5);
                     HideAll();
-                    foreach (var part in line.Substring(5).Split(';'))
+                    foreach (var part in body.Split(';'))
                     {
                         var v = part.Split(',');
                         if (v.Length < 5) continue;
@@ -145,25 +149,21 @@ namespace MacGlassBridge
                         int l, t, r, b, rad = 0;
                         if (!long.TryParse(v[0], out src) || !int.TryParse(v[1], out l) || !int.TryParse(v[2], out t) || !int.TryParse(v[3], out r) || !int.TryParse(v[4], out b)) continue;
                         if (v.Length > 5) int.TryParse(v[5], out rad);
-                        if (r - l < 8 || b - t < 8 || !IsWindow(new IntPtr(src))) continue;
-                        ShowOne(new IntPtr(src), l, t, r - l, b - t, rad);
+                        IntPtr sh = new IntPtr(src);
+                        if (r - l < 8 || b - t < 8 || !IsWindow(sh) || (fitAspect && IsIconic(sh))) continue;
+                        ShowOne(sh, l, t, r - l, b - t, rad, fitAspect);
                     }
+                    fadeStepDelta = fitAspect ? 64 : 32;
                     StartFade();
                     Emit("{\"event\":\"live-shown\",\"n\":" + overlays.Count + "}");
                 }
             }
 
-            static void ShowOne(IntPtr src, int x, int y, int w, int h, int rad)
+            static void ShowOne(IntPtr src, int x, int y, int w, int h, int rad, bool fitAspect = false)
             {
                 var o = new Overlay { Src = src, X = x, Y = y, W = w, H = h };
                 IntPtr oh = o.Handle;
                 SetLayeredWindowAttributes(oh, 0, 255, 2); // LWA_ALPHA
-                if (rad > 0)
-                {
-                    SetWindowRgn(oh, CreateRoundRectRgn(0, 0, w + 1, h + 1, rad * 2, rad * 2), false);
-                    int pref = 2; // Win11 圆角
-                    try { DwmSetWindowAttribute(oh, 33, ref pref, 4); } catch { }
-                }
                 IntPtr thumb;
                 if (DwmRegisterThumbnail(oh, src, out thumb) != 0 || thumb == IntPtr.Zero) { o.Dispose(); return; }
                 o.Thumb = thumb;
@@ -171,6 +171,7 @@ namespace MacGlassBridge
                 var p = new TP { dwFlags = TNP_RECTDEST | TNP_VISIBLE | TNP_OPACITY | TNP_CLIENTONLY, rcDestination = new RC { L = 0, T = 0, R = w, B = h }, opacity = 0, fVisible = 1, fSourceClientAreaOnly = 0 };
                 RC win, vis;
                 SZ ss;
+                int srcW = 0, srcH = 0;
                 if (GetWindowRect(src, out win) && DwmGetWindowAttribute(src, 9 /* DWMWA_EXTENDED_FRAME_BOUNDS */, out vis, Marshal.SizeOf(typeof(RC))) == 0
                     && DwmQueryThumbnailSourceSize(thumb, out ss) == 0 && ss.W > 0 && ss.H > 0 && win.R > win.L && win.B > win.T)
                 {
@@ -182,12 +183,47 @@ namespace MacGlassBridge
                         R = (int)Math.Round(Math.Min(win.R - win.L, vis.R - win.L) * kx),
                         B = (int)Math.Round(Math.Min(win.B - win.T, vis.B - win.T) * ky),
                     };
-                    if (p.rcSource.R - p.rcSource.L > 8 && p.rcSource.B - p.rcSource.T > 8) p.dwFlags |= TNP_RECTSRC;
+                    if (p.rcSource.R - p.rcSource.L > 8 && p.rcSource.B - p.rcSource.T > 8)
+                    {
+                        p.dwFlags |= TNP_RECTSRC;
+                        srcW = p.rcSource.R - p.rcSource.L;
+                        srcH = p.rcSource.B - p.rcSource.T;
+                    }
+                    else { srcW = ss.W; srcH = ss.H; }
+                }
+                else if (DwmQueryThumbnailSourceSize(thumb, out ss) == 0 && ss.W > 0 && ss.H > 0)
+                {
+                    srcW = ss.W; srcH = ss.H;
+                }
+                // 程序坞悬停预览（fitAspect=true）：严格保持窗口真实宽高比居中贴合，绝不把竖屏微信/宽屏抖音拉变形
+                int ox = x, oy = y, ow = w, oh2 = h;
+                if (fitAspect && srcW > 0 && srcH > 0)
+                {
+                    double aspect = (double)srcW / srcH;
+                    ow = w;
+                    oh2 = (int)Math.Round(w / aspect);
+                    if (oh2 > h)
+                    {
+                        oh2 = h;
+                        ow = (int)Math.Round(h * aspect);
+                    }
+                    ow = Math.Max(8, Math.Min(w, ow));
+                    oh2 = Math.Max(8, Math.Min(h, oh2));
+                    ox = x + (w - ow) / 2;
+                    oy = y + (h - oh2) / 2;
+                    o.X = ox; o.Y = oy; o.W = ow; o.H = oh2;
+                    p.rcDestination = new RC { L = 0, T = 0, R = ow, B = oh2 };
+                }
+                if (rad > 0)
+                {
+                    SetWindowRgn(oh, CreateRoundRectRgn(0, 0, ow + 1, oh2 + 1, rad * 2, rad * 2), false);
+                    int pref = 2; // Win11 圆角
+                    try { DwmSetWindowAttribute(oh, 33, ref pref, 4); } catch { }
                 }
                 DwmUpdateThumbnailProperties(thumb, ref p);
                 o.Show();
-                // HWND_TOPMOST，盖在调度中心上面；不激活
-                SetWindowPos(oh, new IntPtr(-1), x, y, w, h, 0x0010 | 0x0040);
+                // HWND_TOPMOST，盖在预览卡片上面；不激活、鼠标完全穿透
+                SetWindowPos(oh, new IntPtr(-1), ox, oy, ow, oh2, 0x0010 | 0x0040);
                 overlays.Add(o);
             }
 
@@ -200,7 +236,7 @@ namespace MacGlassBridge
                     fadeTimer.Tick += delegate
                     {
                         fadeStep++;
-                        byte a = (byte)Math.Min(255, fadeStep * 32);
+                        byte a = (byte)Math.Min(255, fadeStep * fadeStepDelta);
                         foreach (var o in overlays) SetOpacity(o, a);
                         if (a >= 255) fadeTimer.Stop();
                     };

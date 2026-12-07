@@ -304,13 +304,15 @@
   <div class="sp-bar sp-glass" id="sp-bar">
     <svg class="sp-mag" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="6.8"/><path d="M15.6 15.6 20.6 20.6"/></svg>
     <span class="sp-token" id="sp-token"></span>
-    <input id="sp-input" placeholder="聚焦搜索" autocomplete="off" spellcheck="false" />
+    <input id="sp-input" placeholder="聚焦搜索" data-i18n-placeholder="spotlight.search" autocomplete="off" spellcheck="false" />
     <div class="sp-modes" id="sp-modes"></div>
   </div>
   <div class="sp-panel sp-glass" id="sp-panel">
     <div id="sp-results"></div>
   </div>
   <script src="../services/pinyin-lite.js"></script>
+  <script src="./pinyin-search.js"></script>
+  <script src="./i18n.js"></script>
   <script src="./spotlight.js"></script>
 </body>
 </html>

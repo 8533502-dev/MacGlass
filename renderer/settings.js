@@ -18,22 +18,34 @@ const PANE_TITLES = {
   desktop: '桌面与程序坞',
   notif: '通知',
   conflicts: '冲突与兼容',
+  perf: '性能加速',
   menubar: '菜单栏',
   shortcuts: '键盘快捷键',
   about: '关于本机',
 };
 
 // ── 面板切换 + 工具栏前进/后退（和 macOS 系统设置一样记历史） ──
-let currentPane = 'update';
-const history = ['update'];
+let currentPane = 'general';
+const history = ['general'];
 let histIdx = 0;
 
+// 侧栏上没有自己那一项的页（macOS 里它们在「通用」下面）：高亮「通用」。软件更新有新版本时侧栏会出现「软件更新可用」
+function navKeyFor(key) {
+  if (key === 'about') return 'about';
+  if (key === 'update') return document.getElementById('nav-upd')?.classList.contains('upd-none') ? 'general' : 'update';
+  return key;
+}
+function syncNavActive() {
+  const navKey = navKeyFor(currentPane);
+  navItems.forEach((n) => n.classList.toggle('active', n.getAttribute('data-pane') === navKey));
+}
 function showPane(key) {
-  if (!PANE_TITLES[key]) key = 'update';
+  if (!PANE_TITLES[key]) key = 'general';
   currentPane = key;
   if (key === 'menubar') refreshTrayVis(); else stopTrayVis();
   if (key === 'conflicts') loadConflicts();
-  navItems.forEach((n) => n.classList.toggle('active', !n.classList.contains('sb-account') && n.getAttribute('data-pane') === key));
+  if (key === 'perf') refreshPerfPane();
+  syncNavActive();
   panes.forEach((p) => p.classList.toggle('active', p.id === `pane-${key}`));
   titleEl.textContent = PANE_TITLES[key];
   bodyEl.scrollTop = 0;
@@ -44,7 +56,7 @@ function showPane(key) {
 }
 
 function switchPane(key, record = true) {
-  if (!PANE_TITLES[key]) key = 'update';
+  if (!PANE_TITLES[key]) key = 'general';
   closeMenu();
   if (record && key !== currentPane) {
     history.splice(histIdx + 1);
@@ -68,6 +80,21 @@ navItems.forEach((n) => n.addEventListener('click', () => {
 
 // 通用 →「退出 MacGlass…」（苹果菜单里已经去掉了，放在这里）
 document.getElementById('btn-quit').addEventListener('click', () => window.macShell.quitApp());
+const btnRecoverTaskbar = document.getElementById('btn-recover-taskbar');
+if (btnRecoverTaskbar) {
+  btnRecoverTaskbar.addEventListener('click', async () => {
+    btnRecoverTaskbar.disabled = true;
+    btnRecoverTaskbar.textContent = '正在恢复…';
+    try {
+      await window.macShell.recoverTaskbar();
+      btnRecoverTaskbar.textContent = '已恢复';
+      setTimeout(() => { btnRecoverTaskbar.textContent = '立即恢复'; btnRecoverTaskbar.disabled = false; }, 1800);
+    } catch {
+      btnRecoverTaskbar.textContent = '立即恢复';
+      btnRecoverTaskbar.disabled = false;
+    }
+  });
+}
 // 公开发布的版本不带上传账号：按钮改成「导出诊断信息」，存到桌面，发给开发者
 let diagUpload = true;
 if (window.macShell.diagEnabled) {
@@ -220,6 +247,7 @@ function showPopupMenu(btn, options, current, onPick) {
       onPick(options[i].value);
     }, 130);
   }
+  if (!options || !options.length) return;
   win.appendChild(menu);
   const wr = win.getBoundingClientRect();
   const br = btn.getBoundingClientRect();
@@ -471,6 +499,9 @@ function renderState() {
   slScale.setValue(((Number(s.dockScale) || 1) - SCALE_MIN) / (SCALE_MAX - SCALE_MIN));
   slMag.setValue(s.dockMagnification === false ? 0 : tFromMag(Number(s.dockMagAmount) || (typeof s.dockMagnification === 'number' ? s.dockMagnification : 1.75)));
   popDeskIcons.querySelector('.pop-text').textContent = s.macDesktopIcons === false ? '左上角' : '右上角';
+  const nsVal = s.desktopNewIconSpot || 'right';
+  const nsOpt = DESK_NEWSPOT_OPTIONS.find((o) => o.value === nsVal) || DESK_NEWSPOT_OPTIONS[0];
+  if (popDeskNewSpot) popDeskNewSpot.querySelector('.pop-text').textContent = nsOpt.label;
   document.getElementById('sw-reducemotion').classList.toggle('on', s.reduceMotion === true);
   document.getElementById('sw-tray-newhidden').classList.toggle('on', s.trayNewHidden === true);
   document.getElementById('sw-swipe').classList.toggle('on', s.swipeSpaces !== false);
@@ -486,23 +517,58 @@ function renderState() {
   document.getElementById('sw-wallreveal').classList.toggle('on', s.clickWallpaperReveal !== false);
   document.getElementById('sw-maxcover').classList.toggle('on', s.maximizeCoversMenubar !== false);
   document.getElementById('sw-deskmenu').classList.toggle('on', s.desktopMacMenu !== false);
-  document.getElementById('sw-hc').classList.toggle('on', s.hotCornersEnabled !== false);
   document.getElementById('sw-fsauto').classList.toggle('on', s.fullscreenAutoHide !== false);
   document.getElementById('sw-fsedge').classList.toggle('on', s.fullscreenEdgeReveal === true);
   document.getElementById('sw-clip').classList.toggle('on', Boolean(s.clipboardEnabled));
   document.getElementById('sw-traycolor').classList.toggle('on', Boolean(s.menubarTrayColor));
   document.getElementById('sw-stage').classList.toggle('on', Boolean(s.stageManagerEnabled));
-  document.getElementById('sw-tl').classList.toggle('on', Boolean(s.trafficLightsEnabled));
   document.getElementById('sw-widgets').classList.toggle('on', Boolean(s.widgetsEnabled));
   document.getElementById('sw-mackbd').classList.toggle('on', s.macKeyboard !== false);
   document.getElementById('sw-macnotif').classList.toggle('on', s.macStyleNotifications !== false);
   document.getElementById('sw-dnd').classList.toggle('on', Boolean(s.doNotDisturb));
   document.getElementById('sw-aibrief').classList.toggle('on', s.aiBrief !== false);
   document.getElementById('sw-airelief').classList.toggle('on', s.aiRelief !== false);
+  document.getElementById('sw-perf-manual')?.classList.toggle('on', Boolean(s.perfBoostManual));
+  document.getElementById('sw-perf-auto')?.classList.toggle('on', s.perfAutoGame !== false);
+  document.getElementById('sw-perf-power')?.classList.toggle('on', s.perfPowerPlan !== false);
+  document.getElementById('sw-perf-quiet')?.classList.toggle('on', s.perfBackgroundQuiet !== false);
+  document.getElementById('sw-dock-minapp')?.classList.toggle('on', Boolean(s.dockMinimizeIntoApp));
+  document.getElementById('sw-dock-hoverprev')?.classList.toggle('on', s.dockHoverPreview !== false);
+  document.getElementById('sw-dock-flat')?.classList.toggle('on', Boolean(s.dockFlatLayout));
+  document.getElementById('sw-dock-recent')?.classList.toggle('on', Boolean(s.dockShowRecent));
+  document.getElementById('sw-mac-cursor')?.classList.toggle('on', Boolean(s.macCursorEnabled));
+  document.getElementById('sw-auto-game-scene')?.classList.toggle('on', Boolean(s.autoGameDockScene));
+  const curSizeRow = document.getElementById('row-cursor-size');
+  if (curSizeRow) curSizeRow.style.opacity = s.macCursorEnabled ? '' : '0.45';
+  const curSz = s.macCursorSize || 'm';
+  const curSzOpt = CURSOR_SIZE_OPTIONS.find((o) => o.value === curSz) || CURSOR_SIZE_OPTIONS[1];
+  if (popCursorSize) popCursorSize.querySelector('.pop-text').textContent = curSzOpt.label;
+
+  const langCode = s.language || 'zh-CN';
+  const langOpt = LANG_OPTIONS.find((o) => o.value === langCode) || LANG_OPTIONS[0];
+  if (popLang) popLang.querySelector('.pop-text').textContent = langOpt.label;
+  if (window.mgI18n) window.mgI18n.apply(langCode);
+
+  const gs = s.glassStyle === 'classic' ? 'classic' : 'tahoe';
+  const gsOpt = GLASS_OPTIONS.find((o) => o.value === gs) || GLASS_OPTIONS[0];
+  if (popGlassStyle) popGlassStyle.querySelector('.pop-text').textContent = gsOpt.label;
+
+  const stOn = Boolean(s.stageManagerEnabled);
+  ['row-stage-side', 'row-stage-hide', 'row-stage-anim'].forEach((id) => {
+    const r = document.getElementById(id);
+    if (r) r.style.opacity = stOn ? '' : '0.48';
+  });
+  const stSideOpt = STAGE_SIDE_OPTIONS.find((o) => o.value === (s.stageManagerSide || 'left')) || STAGE_SIDE_OPTIONS[0];
+  if (popStageSide) popStageSide.querySelector('.pop-text').textContent = stSideOpt.label;
+  const stHideOpt = STAGE_HIDE_OPTIONS.find((o) => o.value === (s.stageManagerHideMode || 'auto')) || STAGE_HIDE_OPTIONS[0];
+  if (popStageHide) popStageHide.querySelector('.pop-text').textContent = stHideOpt.label;
+  const stAnimOpt = STAGE_ANIM_OPTIONS.find((o) => o.value === (s.stageManagerAnim || 'scale')) || STAGE_ANIM_OPTIONS[0];
+  if (popStageAnim) popStageAnim.querySelector('.pop-text').textContent = stAnimOpt.label;
+
+  renderIconPackUi();
+  renderDockSceneUi();
 
   markMinfx(MINFX_VALUES.includes(s.minimizeEffect) ? s.minimizeEffect : 'genie');
-  document.getElementById('hc-art').classList.toggle('off', s.hotCornersEnabled === false);
-  renderHotCorners(s);
 
   const tm = s.themeMode || 'dark';
   document.querySelectorAll('.appear-opt').forEach((o) => o.classList.toggle('sel', o.getAttribute('data-mode') === tm));
@@ -514,9 +580,13 @@ function bindSwitch(id, key, opts = {}) {
   el.addEventListener('click', async () => {
     const s = (state && state.settings) || {};
     const cur = opts.defaultOn ? s[key] !== false : Boolean(s[key]);
-    el.classList.toggle('on', !cur);
-    if (opts.isTaskbar) await window.macShell.toggleTaskbar(!cur);
-    else await window.macShell.updateSettings({ [key]: !cur });
+    const next = !cur;
+    if (state && state.settings) state.settings[key] = next;
+    el.classList.toggle('on', next);
+    try {
+      if (opts.isTaskbar) await window.macShell.toggleTaskbar(next);
+      else await window.macShell.updateSettings({ [key]: next });
+    } catch { }
   });
 }
 
@@ -541,55 +611,293 @@ bindSwitch('sw-ql', 'quickLookEnabled', { defaultOn: true });
 bindSwitch('sw-wallreveal', 'clickWallpaperReveal', { defaultOn: true });
 bindSwitch('sw-maxcover', 'maximizeCoversMenubar', { defaultOn: true });
 bindSwitch('sw-deskmenu', 'desktopMacMenu', { defaultOn: true });
-bindSwitch('sw-hc', 'hotCornersEnabled', { defaultOn: true });
-// 触发角：四个角各选一个功能（和 macOS「桌面与程序坞 → 触发角…」一样的选项）
-const HC_OPTIONS = [
-  { value: 'mission', label: '调度中心' },
-  { value: 'app', label: '应用程序窗口' },
-  { value: 'desktop', label: '桌面' },
-  { value: 'notif', label: '通知中心' },
-  { value: 'launchpad', label: '启动台' },
-  { value: 'lock', label: '锁定屏幕' },
-  { value: '', label: '—' },
-];
-const HC_DEFAULT = { tl: 'mission', tr: 'notif', bl: 'launchpad', br: 'desktop' };
-const hcMap = (s) => ({ ...HC_DEFAULT, ...((s && s.hotCorners) || {}) });
-function renderHotCorners(s) {
-  const m = hcMap(s);
-  document.querySelectorAll('.hc-tag[data-corner]').forEach((b) => {
-    const v = m[b.dataset.corner] || '';
-    b.querySelector('.pop-text').textContent = (HC_OPTIONS.find((o) => o.value === v) || HC_OPTIONS[HC_OPTIONS.length - 1]).label;
-    b.classList.toggle('none', !v);
-  });
-}
-document.querySelectorAll('.hc-tag[data-corner]').forEach((b) => {
-  b.addEventListener('mousedown', (e) => {
-    if (e.button !== 0) return;
-    e.preventDefault();
-    const s = (state && state.settings) || {};
-    const m = hcMap(s);
-    showPopupMenu(b, HC_OPTIONS, m[b.dataset.corner] || '', (v) => {
-      const next = { ...m, [b.dataset.corner]: v };
-      state.settings = { ...s, hotCorners: next, hotCornersEnabled: true };
-      renderHotCorners(state.settings);
-      window.macShell.updateSettings({ hotCorners: next, hotCornersEnabled: true });
-    });
-  });
-});
-// 触发角配图跟着开关立刻变淡/变亮（不等主进程回传）
-document.getElementById('sw-hc').addEventListener('click', (e) => document.getElementById('hc-art').classList.toggle('off', !e.currentTarget.classList.contains('on')));
 bindSwitch('sw-fsauto', 'fullscreenAutoHide', { defaultOn: true });
 bindSwitch('sw-fsedge', 'fullscreenEdgeReveal', { defaultOn: false });
 bindSwitch('sw-clip', 'clipboardEnabled');
 bindSwitch('sw-traycolor', 'menubarTrayColor');
 bindSwitch('sw-stage', 'stageManagerEnabled');
-bindSwitch('sw-tl', 'trafficLightsEnabled');
 bindSwitch('sw-widgets', 'widgetsEnabled');
 bindSwitch('sw-mackbd', 'macKeyboard', { defaultOn: true });
 bindSwitch('sw-macnotif', 'macStyleNotifications', { defaultOn: true });
 bindSwitch('sw-dnd', 'doNotDisturb');
+bindSwitch('sw-mac-cursor', 'macCursorEnabled');
+bindSwitch('sw-auto-game-scene', 'autoGameDockScene');
+
+const DESK_NEWSPOT_OPTIONS = [
+  { value: 'right', label: '右上角空位（避开小组件）' },
+  { value: 'pin', label: '右键新建放点击处，其它放右上角' },
+  { value: 'win', label: '按系统默认（左上角）' },
+];
+const popDeskNewSpot = document.getElementById('pop-desknewspot');
+if (popDeskNewSpot) {
+  popDeskNewSpot.addEventListener('mousedown', (e) => {
+    e.preventDefault();
+    if (openMenu && openMenu.btn === popDeskNewSpot) { closeMenu(); return; }
+    const cur = (state && state.settings && state.settings.desktopNewIconSpot) || 'right';
+    showPopupMenu(popDeskNewSpot, DESK_NEWSPOT_OPTIONS, cur, (v) => {
+      popDeskNewSpot.querySelector('.pop-text').textContent = (DESK_NEWSPOT_OPTIONS.find((o) => o.value === v) || DESK_NEWSPOT_OPTIONS[0]).label;
+      if (state && state.settings) state.settings.desktopNewIconSpot = v;
+      window.macShell.updateSettings({ desktopNewIconSpot: v });
+    });
+  });
+}
+
+// ── macOS 鼠标指针大小（s / m / l / xl 四档多 DPI 清晰尺寸）──
+const CURSOR_SIZE_OPTIONS = [
+  { value: 's', label: '小号（紧凑）' },
+  { value: 'm', label: '标准（推荐）' },
+  { value: 'l', label: '偏大（适合 4K 屏）' },
+  { value: 'xl', label: '大号（高可见度）' },
+];
+const popCursorSize = document.getElementById('pop-cursorsize');
+if (popCursorSize) {
+  popCursorSize.addEventListener('mousedown', (e) => {
+    e.preventDefault();
+    if (openMenu && openMenu.btn === popCursorSize) { closeMenu(); return; }
+    const cur = (state && state.settings && state.settings.macCursorSize) || 'm';
+    showPopupMenu(popCursorSize, CURSOR_SIZE_OPTIONS, cur, (v) => {
+      popCursorSize.querySelector('.pop-text').textContent = (CURSOR_SIZE_OPTIONS.find((o) => o.value === v) || CURSOR_SIZE_OPTIONS[1]).label;
+      if (state && state.settings) state.settings.macCursorSize = v;
+      window.macShell.updateSettings({ macCursorSize: v });
+    });
+  });
+}
+
+// ── 界面语言（i18n）──
+const LANG_OPTIONS = [
+  { value: 'zh-CN', label: '简体中文' },
+  { value: 'zh-TW', label: '繁體中文' },
+  { value: 'en', label: 'English' },
+];
+const popLang = document.getElementById('pop-lang');
+if (popLang) {
+  popLang.addEventListener('mousedown', (e) => {
+    e.preventDefault();
+    if (openMenu && openMenu.btn === popLang) { closeMenu(); return; }
+    const cur = (state && state.settings && state.settings.language) || 'zh-CN';
+    showPopupMenu(popLang, LANG_OPTIONS, cur, (v) => {
+      popLang.querySelector('.pop-text').textContent = (LANG_OPTIONS.find((o) => o.value === v) || LANG_OPTIONS[0]).label;
+      if (window.mgI18n) window.mgI18n.apply(v);
+      window.macShell.updateSettings({ language: v });
+    });
+  });
+}
+
+// ── 玻璃视觉质感（Tahoe 液态玻璃 / 经典毛玻璃）──
+const GLASS_OPTIONS = [
+  { value: 'tahoe', label: 'Tahoe 液态玻璃' },
+  { value: 'classic', label: '经典毛玻璃' },
+];
+const popGlassStyle = document.getElementById('pop-glassstyle');
+if (popGlassStyle) {
+  popGlassStyle.addEventListener('mousedown', (e) => {
+    e.preventDefault();
+    if (openMenu && openMenu.btn === popGlassStyle) { closeMenu(); return; }
+    const cur = (state && state.settings && state.settings.glassStyle) || 'tahoe';
+    showPopupMenu(popGlassStyle, GLASS_OPTIONS, cur, (v) => {
+      popGlassStyle.querySelector('.pop-text').textContent = (GLASS_OPTIONS.find((o) => o.value === v) || GLASS_OPTIONS[0]).label;
+      window.macShell.updateSettings({ glassStyle: v });
+    });
+  });
+}
+
+// ── 台前调度高级配置（停靠位置 / 列表显示方式 / 切换动画） ──
+const STAGE_SIDE_OPTIONS = [
+  { value: 'left', label: '屏幕左侧' },
+  { value: 'right', label: '屏幕右侧（避开左侧小组件）' },
+];
+const STAGE_HIDE_OPTIONS = [
+  { value: 'auto', label: '窗口遮挡时自动隐藏' },
+  { value: 'always', label: '始终收起，碰边缘呼出' },
+  { value: 'never', label: '始终置顶显示' },
+];
+const STAGE_ANIM_OPTIONS = [
+  { value: 'scale', label: '流畅缩放（推荐）' },
+  { value: 'genie', label: '神奇漏斗' },
+];
+function bindPopupOpt(el, opts, key, defVal) {
+  if (!el) return;
+  el.addEventListener('mousedown', (e) => {
+    e.preventDefault();
+    if (openMenu && openMenu.btn === el) { closeMenu(); return; }
+    const cur = (state && state.settings && state.settings[key]) || defVal;
+    showPopupMenu(el, opts, cur, (v) => {
+      el.querySelector('.pop-text').textContent = (opts.find((o) => o.value === v) || opts[0]).label;
+      if (state && state.settings) state.settings[key] = v;
+      window.macShell.updateSettings({ [key]: v });
+    });
+  });
+}
+const popStageSide = document.getElementById('pop-stageside');
+const popStageHide = document.getElementById('pop-stagehide');
+const popStageAnim = document.getElementById('pop-stageanim');
+bindPopupOpt(popStageSide, STAGE_SIDE_OPTIONS, 'stageManagerSide', 'left');
+bindPopupOpt(popStageHide, STAGE_HIDE_OPTIONS, 'stageManagerHideMode', 'auto');
+bindPopupOpt(popStageAnim, STAGE_ANIM_OPTIONS, 'stageManagerAnim', 'scale');
+
+// ── 插件化 macOS 圆角磁贴图标包 ──
+let iconPacksList = [{ id: 'none', name: '系统原版图标', count: 0 }];
+const popIconPack = document.getElementById('pop-iconpack');
+const btnIconPackImport = document.getElementById('btn-iconpack-import');
+const btnIconPackDir = document.getElementById('btn-iconpack-dir');
+const iconPackDesc = document.getElementById('iconpack-desc');
+
+function renderIconPackUi() {
+  if (!popIconPack) return;
+  const curId = (state && state.settings && state.settings.iconPack) || 'none';
+  const cur = iconPacksList.find((p) => p.id === curId) || iconPacksList[0];
+  popIconPack.querySelector('.pop-text').textContent = cur ? cur.name : '系统原版图标';
+  if (iconPackDesc && cur && cur.id !== 'none') {
+    iconPackDesc.textContent = `${cur.description || '已启用圆角磁贴图标包'}（覆盖 ${cur.count || 0} 项应用映射，支持右键单独替换）`;
+  } else if (iconPackDesc) {
+    iconPackDesc.textContent = '统一程序坞与启动台应用图标风格；也可在程序坞图标上右键「选项 → 更换图标…」单独替换';
+  }
+}
+async function refreshIconPacks() {
+  if (!window.macShell.listIconPacks) return;
+  try {
+    const list = await window.macShell.listIconPacks();
+    if (Array.isArray(list) && list.length) iconPacksList = list;
+  } catch { }
+  renderIconPackUi();
+}
+if (popIconPack) {
+  popIconPack.addEventListener('mousedown', async (e) => {
+    e.preventDefault();
+    if (openMenu && openMenu.btn === popIconPack) { closeMenu(); return; }
+    await refreshIconPacks();
+    const cur = (state && state.settings && state.settings.iconPack) || 'none';
+    const opts = iconPacksList.map((p) => ({ value: p.id, label: p.count ? `${p.name} (${p.count})` : p.name }));
+    showPopupMenu(popIconPack, opts, cur, (v) => {
+      if (state && state.settings) state.settings.iconPack = v;
+      renderIconPackUi();
+      window.macShell.updateSettings({ iconPack: v });
+    });
+  });
+}
+if (btnIconPackImport) {
+  btnIconPackImport.addEventListener('click', async () => {
+    if (!window.macShell.importIconPack) return;
+    btnIconPackImport.disabled = true;
+    try {
+      const r = await window.macShell.importIconPack();
+      if (r && r.ok) {
+        if (Array.isArray(r.packs)) iconPacksList = r.packs;
+        if (state && state.settings) state.settings.iconPack = r.id;
+        renderIconPackUi();
+      } else if (r && !r.canceled && r.error && iconPackDesc) {
+        iconPackDesc.textContent = `导入失败：${r.error}`;
+      }
+    } finally {
+      btnIconPackImport.disabled = false;
+    }
+  });
+}
+if (btnIconPackDir) {
+  btnIconPackDir.addEventListener('click', () => {
+    if (window.macShell.openIconPacksDir) window.macShell.openIconPacksDir();
+  });
+}
+refreshIconPacks();
+
+// ── 多场景程序坞预设（日常 / 工作 / 游戏）──
+const popDockScene = document.getElementById('pop-dockscene');
+const btnDockSceneSave = document.getElementById('btn-dockscene-save');
+function renderDockSceneUi() {
+  if (!popDockScene || !state) return;
+  const scenes = Array.isArray(state.dockScenes) && state.dockScenes.length
+    ? state.dockScenes
+    : [{ id: 'default', name: '日常' }, { id: 'work', name: '工作' }, { id: 'game', name: '游戏' }];
+  const curId = state.activeDockScene || 'default';
+  const cur = scenes.find((x) => x.id === curId) || scenes[0];
+  popDockScene.querySelector('.pop-text').textContent = cur ? cur.name : '日常';
+}
+if (popDockScene) {
+  popDockScene.addEventListener('mousedown', (e) => {
+    e.preventDefault();
+    if (openMenu && openMenu.btn === popDockScene) { closeMenu(); return; }
+    const scenes = (state && Array.isArray(state.dockScenes) && state.dockScenes.length)
+      ? state.dockScenes
+      : [{ id: 'default', name: '日常' }, { id: 'work', name: '工作' }, { id: 'game', name: '游戏' }];
+    const cur = (state && state.activeDockScene) || 'default';
+    showPopupMenu(popDockScene, scenes.map((x) => ({ value: x.id, label: x.name })), cur, (v) => {
+      if (window.macShell.switchDockScene) window.macShell.switchDockScene(v);
+    });
+  });
+}
+if (btnDockSceneSave) {
+  btnDockSceneSave.addEventListener('click', async () => {
+    if (!window.macShell.saveDockScene) return;
+    const cur = (state && state.activeDockScene) || 'default';
+    btnDockSceneSave.disabled = true;
+    try {
+      await window.macShell.saveDockScene(cur);
+      btnDockSceneSave.textContent = '已保存';
+      setTimeout(() => { btnDockSceneSave.textContent = '保存当前布局'; btnDockSceneSave.disabled = false; }, 1400);
+    } catch {
+      btnDockSceneSave.disabled = false;
+    }
+  });
+}
 bindSwitch('sw-aibrief', 'aiBrief', { defaultOn: true });
 bindSwitch('sw-airelief', 'aiRelief', { defaultOn: true });
+bindSwitch('sw-perf-manual', 'perfBoostManual');
+bindSwitch('sw-perf-auto', 'perfAutoGame', { defaultOn: true });
+bindSwitch('sw-perf-power', 'perfPowerPlan', { defaultOn: true });
+bindSwitch('sw-perf-quiet', 'perfBackgroundQuiet', { defaultOn: true });
+bindSwitch('sw-dock-minapp', 'dockMinimizeIntoApp');
+bindSwitch('sw-dock-hoverprev', 'dockHoverPreview', { defaultOn: true });
+bindSwitch('sw-dock-flat', 'dockFlatLayout');
+bindSwitch('sw-dock-recent', 'dockShowRecent');
+
+// ── 性能加速状态与一键安全内存整理 ──
+function fmtPerfMb(mb) {
+  const n = Number(mb) || 0;
+  return n >= 1024 ? `${(n / 1024).toFixed(1)} GB` : `${Math.round(n)} MB`;
+}
+function renderPerfPane(p) {
+  const title = document.getElementById('perf-hero-title');
+  const desc = document.getElementById('perf-hero-desc');
+  const trimDesc = document.getElementById('perf-trim-desc');
+  if (!title || !desc || !p) return;
+  if (p.active) {
+    title.textContent = p.reason === 'game' ? '全屏游戏自动加速中' : '性能加速已开启';
+  } else {
+    title.textContent = p.perfAutoGame !== false ? '标准模式（全屏游戏自动加速）' : '标准模式';
+  }
+  const parts = [];
+  if (p.powerName) parts.push(`电源计划：${p.powerName}${p.acOnline === false ? '（电池供电）' : ''}`);
+  if (p.memTotalMb > 0) parts.push(`内存占用 ${p.memLoadPct}%（可用 ${fmtPerfMb(p.memAvailMb)} / 共 ${fmtPerfMb(p.memTotalMb)}）`);
+  desc.textContent = parts.join(' · ') || '已就绪';
+  if (trimDesc) {
+    if (p.lastTrimAt > 0 && p.lastFreedMb > 0) {
+      trimDesc.textContent = `上次已安全释放 ${fmtPerfMb(p.lastFreedMb)} · 当前可用 ${fmtPerfMb(p.memAvailMb)}`;
+    } else if (p.memTotalMb > 0) {
+      trimDesc.textContent = `当前已用 ${fmtPerfMb(p.memUsedMb)}，可用 ${fmtPerfMb(p.memAvailMb)}（${p.memLoadPct}%）`;
+    }
+  }
+}
+async function refreshPerfPane() {
+  if (!window.macShell.perfStatus) return;
+  try { renderPerfPane(await window.macShell.perfStatus()); } catch { }
+}
+if (window.macShell.onPerfUpdate) window.macShell.onPerfUpdate((p) => renderPerfPane(p));
+document.getElementById('btn-st-perf-trim')?.addEventListener('click', async (e) => {
+  const b = e.currentTarget;
+  if (!window.macShell.perfTrimMemory || b.disabled) return;
+  b.disabled = true;
+  b.textContent = '整理中…';
+  try {
+    const r = await window.macShell.perfTrimMemory();
+    if (r && r.status) renderPerfPane(r.status);
+    b.textContent = r && r.freedMb > 0 ? `已释放 ${fmtPerfMb(r.freedMb)}` : '已整理';
+  } catch {
+    b.textContent = '立即整理';
+  } finally {
+    b.disabled = false;
+    setTimeout(() => { b.textContent = '立即整理'; }, 3000);
+  }
+});
 
 // ── 灵动岛 AI：服务商 / Key / 接口地址 / 模型。Key 保存后只显示前后四位；测试会真的调一次 ──
 const aiKeyEl = document.getElementById('ai-key');
@@ -622,18 +930,22 @@ document.getElementById('pop-aiprov').addEventListener('mousedown', (e) => {
   if (openMenu && openMenu.btn === btn) { closeMenu(); return; }
   const list = ((aiSt && aiSt.providers) || []).map((p) => ({ value: p.id, label: p.has ? `${p.name}（已填 Key）` : p.name }));
   showPopupMenu(btn, list, (aiSt && aiSt.provider) || 'minimax', async (v) => {
-    paintAiStatus(await window.macShell.hub('assist-config', { provider: v }));
-    aiTestDesc.innerHTML = AI_TEST_HINT;
-    paintAiStatus(aiSt);
+    try {
+      paintAiStatus(await window.macShell.hub('assist-config', { provider: v }));
+      aiTestDesc.innerHTML = AI_TEST_HINT;
+      paintAiStatus(aiSt);
+    } catch { }
   });
 });
 document.getElementById('ai-key-save').addEventListener('click', async () => {
   const v = aiKeyEl.value.trim();
   if (!v) return;
-  const st = await window.macShell.hub('assist-key', v);
-  aiKeyEl.value = '';
-  aiTestDesc.innerHTML = AI_TEST_HINT;
-  paintAiStatus(st);
+  try {
+    const st = await window.macShell.hub('assist-key', v);
+    aiKeyEl.value = '';
+    aiTestDesc.innerHTML = AI_TEST_HINT;
+    paintAiStatus(st);
+  } catch { }
 });
 aiKeyEl.addEventListener('keydown', (e) => { if (e.key === 'Enter') document.getElementById('ai-key-save').click(); });
 const saveAiCfg = async (k, el) => {
@@ -729,6 +1041,8 @@ async function runCheck() {
   if (res.hasUpdate && res.manifest) {
     latestManifest = res.manifest;
     badgeEl.classList.add('show');
+    document.getElementById('nav-upd')?.classList.remove('upd-none');
+    syncNavActive();
     const size = res.manifest.size ? ` · ${(res.manifest.size / 1024 / 1024).toFixed(1)} MB` : '';
     document.getElementById('upd-ver-title').textContent = `MacGlass ${res.manifest.version}`;
     statusEl.textContent = `有可用更新${size}（当前 ${res.currentVersion}）`;
@@ -740,6 +1054,8 @@ async function runCheck() {
   } else {
     latestManifest = null;
     badgeEl.classList.remove('show');
+    document.getElementById('nav-upd')?.classList.add('upd-none');
+    syncNavActive();
     document.getElementById('upd-ver-title').textContent = `MacGlass ${res.currentVersion}`;
     statusEl.textContent = 'MacGlass 已是最新版本';
   }
@@ -917,9 +1233,13 @@ async function refreshTrayVis() {
     list.style.display = icons.length ? '' : 'none';
     document.getElementById('tray-vis-empty').style.display = icons.length ? 'none' : '';
   }
-  // 停在这页时跟着变（新开的软件放进托盘、退出的软件图标消失）
-  if (currentPane === 'menubar') trayVisTimer = setTimeout(refreshTrayVis, 2000);
+  // 停在这页且窗口可见时跟着变（窗口隐藏时暂停轮询，省电省 CPU）
+  if (currentPane === 'menubar' && !document.hidden) trayVisTimer = setTimeout(refreshTrayVis, 2000);
 }
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) stopTrayVis();
+  else if (currentPane === 'menubar' && !trayVisTimer) refreshTrayVis();
+});
 function stopTrayVis() { clearTimeout(trayVisTimer); trayVisTimer = null; }
 async function trayVisAll(show) {
   const keys = trayVisIcons.map(trayVisKey);
@@ -953,6 +1273,14 @@ function renderConflicts() {
   const badge = document.getElementById('nav-conflict-badge');
   const live = conflicts.filter((c) => !c.ignored);
   if (badge) { badge.textContent = String(live.length); badge.classList.toggle('show', live.length > 0); }
+  const heroIco = document.getElementById('conflict-hero-ico');
+  const heroTitle = document.getElementById('conflict-hero-title');
+  if (heroIco && heroTitle) {
+    heroIco.classList.toggle('ico-green', !live.length);
+    heroIco.classList.toggle('ico-orange', live.length > 0);
+    heroIco.querySelector('use').setAttribute('href', live.length ? '#i-warn' : '#i-okbig');
+    heroTitle.textContent = live.length ? `发现 ${live.length} 个冲突` : '没有发现冲突';
+  }
   if (!list) return;
   list.innerHTML = '';
   empty.style.display = conflicts.length ? 'none' : '';
@@ -995,3 +1323,88 @@ document.getElementById('btn-conflict-recheck')?.addEventListener('click', async
   renderConflicts();
 });
 loadConflicts();
+
+// ── 时光机快照与全量配置迁移 ──
+function fmtSnapTime(ts) {
+  if (!ts) return '';
+  const d = new Date(ts);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getMonth() + 1}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+async function loadSnapshots() {
+  const listEl = document.getElementById('tm-snap-list');
+  if (!listEl || !window.macShell.listSnapshots) return;
+  let snaps = [];
+  try { snaps = await window.macShell.listSnapshots(); } catch { snaps = []; }
+  listEl.innerHTML = '';
+  if (!Array.isArray(snaps) || !snaps.length) {
+    const emp = document.createElement('div');
+    emp.className = 'tm-snap-empty';
+    emp.textContent = '暂无历史快照；点击右上角「立即快照」，或在切换场景 / 图标包 / 小组件时会自动留存';
+    listEl.appendChild(emp);
+    return;
+  }
+  snaps.slice(0, 6).forEach((sn) => {
+    const row = document.createElement('div');
+    row.className = 'tm-snap-row';
+    const info = document.createElement('div');
+    const t = document.createElement('div');
+    t.className = 'tm-snap-title';
+    t.textContent = sn.label || '配置快照';
+    const meta = document.createElement('div');
+    meta.className = 'tm-snap-meta';
+    meta.textContent = `${fmtSnapTime(sn.createdAt)}${sn.summary ? ` · ${sn.summary}` : ''}`;
+    info.append(t, meta);
+    const btn = document.createElement('button');
+    btn.className = 'mac-btn';
+    btn.textContent = '还原';
+    btn.addEventListener('click', async () => {
+      btn.disabled = true; btn.textContent = '还原中…';
+      try {
+        const res = await window.macShell.restoreSnapshot(sn.id);
+        const desc = document.getElementById('tm-status-desc');
+        if (desc) desc.textContent = res && res.ok ? `已还原快照「${sn.label || ''}」，并已自动保留还原前备份` : (res && res.error) || '还原失败';
+        await loadSnapshots();
+      } finally {
+        btn.disabled = false; btn.textContent = '还原';
+      }
+    });
+    row.append(info, btn);
+    listEl.appendChild(row);
+  });
+}
+document.getElementById('btn-tm-snap')?.addEventListener('click', async (e) => {
+  const b = e.currentTarget; b.disabled = true; b.textContent = '保存中…';
+  try {
+    const res = await window.macShell.createSnapshot('手动快照');
+    const desc = document.getElementById('tm-status-desc');
+    if (desc) desc.textContent = res && res.ok ? '已创建当前布局与外观的时光机快照' : (res && res.error) || '创建失败';
+    await loadSnapshots();
+  } finally {
+    b.disabled = false; b.textContent = '立即快照';
+  }
+});
+document.getElementById('btn-tm-export')?.addEventListener('click', async (e) => {
+  const b = e.currentTarget; b.disabled = true;
+  try {
+    const res = await window.macShell.exportConfig();
+    const desc = document.getElementById('tm-status-desc');
+    if (desc && res && !res.canceled) desc.textContent = res.ok ? `已导出配置至 ${res.filePath}` : (res.error || '导出失败');
+  } finally {
+    b.disabled = false;
+  }
+});
+document.getElementById('btn-tm-import')?.addEventListener('click', async (e) => {
+  const b = e.currentTarget; b.disabled = true;
+  try {
+    const res = await window.macShell.importConfig();
+    const desc = document.getElementById('tm-status-desc');
+    if (desc && res && !res.canceled) {
+      desc.textContent = res.ok ? '已导入配置并实时生效（导入前状态已自动留存快照）' : (res.error || '导入失败');
+      if (res.ok) await loadSnapshots();
+    }
+  } finally {
+    b.disabled = false;
+  }
+});
+loadSnapshots();

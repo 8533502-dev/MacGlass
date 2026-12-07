@@ -2,6 +2,7 @@
 //   数据存 userData/hub.json（只收白名单里的键，写盘合并 0.4 秒）
 //   剪贴板历史存 userData/clip/（clip.json + 图片），最近 30 条 + 固定的
 //   .ics 导入、天气（Open-Meteo，含日出日落 / 逐小时 / 7 天）、按 IP 定位、系统性能和蓝牙电量（bridge 常驻 hub 进程）
+const { encodePngFile } = require('./png-worker');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
@@ -23,10 +24,21 @@ function create({ app, clip, nativeImage, dialog, net, win32, send, sensitive })
     }, 400);
   }
   function flush() {
-    if (!saveTimer) return;
-    clearTimeout(saveTimer);
-    saveTimer = null;
-    try { fs.writeFileSync(file + '.tmp', JSON.stringify(data)); fs.renameSync(file + '.tmp', file); } catch { }
+    if (saveTimer) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+      try { fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(file + '.tmp', JSON.stringify(data)); fs.renameSync(file + '.tmp', file); } catch {
+        try { fs.writeFileSync(file, JSON.stringify(data)); } catch { }
+      }
+    }
+    if (clipTimer) { clearInterval(clipTimer); clipTimer = null; }
+    if (clipSaveTimer) {
+      clearTimeout(clipSaveTimer);
+      clipSaveTimer = null;
+      try { fs.mkdirSync(clipDir, { recursive: true }); fs.writeFileSync(clipFile + '.tmp', JSON.stringify(clips)); fs.renameSync(clipFile + '.tmp', clipFile); } catch {
+        try { fs.writeFileSync(clipFile, JSON.stringify(clips)); } catch { }
+      }
+    }
   }
   function load() { return data; }
   function save(key, value) {
@@ -120,6 +132,28 @@ function create({ app, clip, nativeImage, dialog, net, win32, send, sensitive })
   }
 
   // ───── .ics 导入 ─────
+  const icsTzCache = new Map();
+  function icsZonedDate(y, mo, da, hr, mi, sc, tz) {
+    try {
+      let fmt = icsTzCache.get(tz);
+      if (!fmt) {
+        fmt = new Intl.DateTimeFormat('en-US', {
+          timeZone: tz, hour12: false,
+          year: 'numeric', month: '2-digit', day: '2-digit',
+          hour: '2-digit', minute: '2-digit', second: '2-digit',
+        });
+        icsTzCache.set(tz, fmt);
+      }
+      const guess = Date.UTC(y, mo - 1, da, hr, mi, sc);
+      const parts = {};
+      for (const p of fmt.formatToParts(new Date(guess))) if (p.type !== 'literal') parts[p.type] = Number(p.value);
+      const ph = parts.hour === 24 ? 0 : parts.hour;
+      const asUtc = Date.UTC(parts.year, parts.month - 1, parts.day, ph, parts.minute, parts.second);
+      return new Date(guess + (guess - asUtc));
+    } catch {
+      return new Date(y, mo - 1, da, hr, mi, sc);
+    }
+  }
   function icsDate(v, params) {
     v = String(v || '').trim();
     const m = /^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})?(Z)?)?$/.exec(v);
@@ -128,7 +162,11 @@ function create({ app, clip, nativeImage, dialog, net, win32, send, sensitive })
     let d;
     if (allDay) d = new Date(+m[1], +m[2] - 1, +m[3]);
     else if (m[7]) d = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +(m[6] || 0)));
-    else d = new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +(m[6] || 0)); // 带 TZID 的按本地时间算
+    else {
+      const tzm = /TZID=([^;:]+)/i.exec(params || '');
+      const tz = tzm ? tzm[1].replace(/^["']|["']$/g, '').trim() : '';
+      d = tz ? icsZonedDate(+m[1], +m[2], +m[3], +m[4], +m[5], +(m[6] || 0), tz) : new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +(m[6] || 0));
+    }
     return { d, allDay };
   }
   const p2 = (n) => String(n).padStart(2, '0');
@@ -140,8 +178,8 @@ function create({ app, clip, nativeImage, dialog, net, win32, send, sensitive })
     let ev = null, inAlarm = false;
     for (const raw of lines) {
       const line = raw.trimEnd();
-      if (line === 'BEGIN:VEVENT') { ev = {}; continue; }
-      if (line === 'END:VEVENT') { if (ev) out.push(ev); ev = null; continue; }
+      if (line === 'BEGIN:VEVENT') { ev = {}; inAlarm = false; continue; }
+      if (line === 'END:VEVENT') { if (ev) out.push(ev); ev = null; inAlarm = false; continue; }
       if (!ev) continue;
       if (line === 'BEGIN:VALARM') { inAlarm = true; continue; }
       if (line === 'END:VALARM') { inAlarm = false; continue; }
@@ -151,9 +189,9 @@ function create({ app, clip, nativeImage, dialog, net, win32, send, sensitive })
       const name = head.split(';')[0].toUpperCase(), params = head.slice(name.length);
       const unesc = (s) => s.replace(/\\n/gi, '\n').replace(/\\([,;\\])/g, '$1');
       if (inAlarm) {
-        if (name === 'TRIGGER') {
-          const m = /^-?P(?:(\d+)D)?T?(?:(\d+)H)?(?:(\d+)M)?/.exec(val);
-          if (m) ev.remind = (+(m[1] || 0)) * 1440 + (+(m[2] || 0)) * 60 + (+(m[3] || 0));
+        if (name === 'TRIGGER' && !/VALUE=DATE-TIME/i.test(params) && ev.remind == null) {
+          const m = /^-?P(?:(\d+)W)?(?:(\d+)D)?T?(?:(\d+)H)?(?:(\d+)M)?/.exec(val);
+          if (m) ev.remind = (+(m[1] || 0)) * 10080 + (+(m[2] || 0)) * 1440 + (+(m[3] || 0)) * 60 + (+(m[4] || 0));
         }
         continue;
       }
@@ -163,24 +201,27 @@ function create({ app, clip, nativeImage, dialog, net, win32, send, sensitive })
       else if (name === 'LOCATION') ev.location = unesc(val);
       else if (name === 'DESCRIPTION') ev.notes = unesc(val).slice(0, 500);
       else if (name === 'UID') ev.uid = val;
+      else if (name === 'STATUS') ev.status = val.toUpperCase();
       else if (name === 'RRULE') {
         const f = /FREQ=(\w+)/.exec(val);
         ev.repeat = f ? ({ DAILY: 'daily', WEEKLY: 'weekly', MONTHLY: 'monthly', YEARLY: 'yearly' }[f[1].toUpperCase()] || 'none') : 'none';
       }
     }
-    return out.filter((e) => e.start && e.start.d && !isNaN(e.start.d)).slice(0, 3000).map((e) => {
+    return out.filter((e) => e.start && e.start.d && !isNaN(e.start.d) && e.status !== 'CANCELLED').slice(0, 3000).map((e) => {
       const s = e.start, en = e.end;
       const id = 'ics-' + crypto.createHash('md5').update(String(e.uid || '') + (e.title || '') + s.d.toISOString()).digest('hex').slice(0, 12);
+      const ds = ymd(s.d);
       return {
-        id, src: 'ics', title: (e.title || '（无标题）').slice(0, 120), date: ymd(s.d), allDay: s.allDay,
-        start: s.allDay ? '' : hm(s.d), end: !s.allDay && en && en.d ? hm(en.d) : '',
+        id, src: 'ics', title: (e.title || '（无标题）').slice(0, 120), date: ds, allDay: s.allDay,
+        start: s.allDay ? '' : hm(s.d), end: !s.allDay && en && en.d ? (ymd(en.d) === ds ? hm(en.d) : '24:00') : '',
         remind: Number.isFinite(e.remind) ? e.remind : (s.allDay ? -1 : 10), repeat: e.repeat || 'none',
         location: e.location || '', notes: e.notes || '',
       };
     });
   }
   async function importIcs(parentWin) {
-    const r = await dialog.showOpenDialog(parentWin, { title: '导入日历（.ics）', properties: ['openFile', 'multiSelections'], filters: [{ name: '日历文件', extensions: ['ics', 'ical', 'ifb'] }] });
+    const opts = { title: '导入日历（.ics）', properties: ['openFile', 'multiSelections'], filters: [{ name: '日历文件', extensions: ['ics', 'ical', 'ifb'] }] };
+    const r = parentWin && !parentWin.isDestroyed() ? await dialog.showOpenDialog(parentWin, opts) : await dialog.showOpenDialog(opts);
     if (r.canceled || !r.filePaths.length) return { ok: false, canceled: true };
     let events = [];
     for (const f of r.filePaths.slice(0, 10)) {
@@ -234,8 +275,11 @@ function create({ app, clip, nativeImage, dialog, net, win32, send, sensitive })
   }
   function clipPush() { send('hub-clip', clipPublic()); }
   function prefs() { return data.prefs || {}; }
+  let clipBusy = false;
   async function clipTick() {
-    if (prefs().clipHistory === false) return;
+    if (clipBusy || prefs().clipHistory === false) return;
+    clipBusy = true;
+    try {
     let r = null;
     try { r = await win32.hubClipSeq(); } catch (e) { clipErr = `seq: ${e && e.message}`; }
     if (!r || typeof r.seq !== 'number') return;
@@ -265,7 +309,9 @@ function create({ app, clip, nativeImage, dialog, net, win32, send, sensitive })
           const id = crypto.randomBytes(6).toString('hex');
           const big = sz.width > 1600 ? img.resize({ width: 1600, quality: 'good' }) : img;
           const p = path.join(clipDir, `${id}.png`);
-          fs.writeFileSync(p, big.toPNG());
+          // 压 PNG 放到后台线程（主进程里压一张 1600 宽的截图要一两百毫秒，复制截图时整个界面卡一下）
+          if (!(await encodePngFile(big, p))) return;
+          if (clips.some((c) => c.kind === 'image' && c.hash === hash)) { try { fs.unlinkSync(p); } catch { } return; } // 删掉重复的孤儿图
           clips.unshift({ id, kind: 'image', img: p, w: sz.width, h: sz.height, hash, at: Date.now() });
         }
       }
@@ -273,6 +319,7 @@ function create({ app, clip, nativeImage, dialog, net, win32, send, sensitive })
       clipSave();
       clipPush();
     } catch (e) { clipErr = String((e && e.stack) || e).slice(0, 400); }
+    } finally { clipBusy = false; }
   }
   function clipStart() {
     if (clipTimer || process.platform !== 'win32') return;
@@ -282,15 +329,17 @@ function create({ app, clip, nativeImage, dialog, net, win32, send, sensitive })
     const c = clips.find((x) => x.id === id);
     if (!c) return false;
     try {
-      if (c.kind === 'text') await clip.writeText(c.text);
-      else if (c.img) await clip.writeImage(nativeImage.createFromPath(c.img));
       ignoreUntilSeq = clipSeq;
+      let ok = false;
+      if (c.kind === 'text') ok = await clip.writeText(c.text);
+      else if (c.img) ok = await clip.writeImage(nativeImage.createFromPath(c.img));
+      if (!ok) { ignoreUntilSeq = null; return false; }
       c.at = Date.now();
       clips.sort((a, b) => b.at - a.at);
       clipSave();
       clipPush();
       return true;
-    } catch { return false; }
+    } catch { ignoreUntilSeq = null; return false; }
   }
   function clipPin(id, on) {
     const c = clips.find((x) => x.id === id);

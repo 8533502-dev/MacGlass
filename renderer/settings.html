@@ -21,7 +21,9 @@
       --group-border: rgba(255, 255, 255, 0.07);
       --sep: rgba(255, 255, 255, 0.08);
       --hover: rgba(255, 255, 255, 0.07);
-      --accent: #0a84ff;
+      /* 深色：开关、滑块、按钮用的蓝比 #0a84ff 压暗一档（原来太亮）；侧栏 / 菜单选中用 macOS 深色的选中底色 #0058D0 */
+      --accent: #0a74e6;
+      --sel: #0058d0;
       --ctl-bg: rgba(255, 255, 255, 0.14);
       --ctl-bg-hover: rgba(255, 255, 255, 0.2);
       --ctl-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.18), 0 0.5px 1.5px rgba(0, 0, 0, 0.35);
@@ -58,6 +60,7 @@
       --sep: rgba(0, 0, 0, 0.075);
       --hover: rgba(0, 0, 0, 0.055);
       --accent: #007aff;
+      --sel: #0064e1;
       --ctl-bg: #ffffff;
       --ctl-bg-hover: #f7f7f7;
       --ctl-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.16), 0 0.5px 2px rgba(0, 0, 0, 0.12);
@@ -78,7 +81,7 @@
       --a-frame: rgba(0, 0, 0, 0.14);
     }
     .drag { -webkit-app-region: drag; }
-    .no-drag { -webkit-app-region: no-drag; }
+    .no-drag, .no-drag * { -webkit-app-region: no-drag; }
     button { font-family: inherit; }
 
     .st-window {
@@ -165,7 +168,8 @@
       cursor: default;
     }
     .st-nav-item:hover { background: var(--hover); }
-    .st-nav-item.active { background: var(--accent); color: #fff; }
+    .st-nav-item.active { background: var(--sel); color: #fff; }
+    .st-nav-item.upd-none { display: none !important; }
     .st-nav-item.hidden { display: none; }
     .nav-ico {
       width: 20px; height: 20px; border-radius: 5.5px; flex-shrink: 0;
@@ -180,6 +184,7 @@
     .ico-purple { --c1: #b28cff; --c2: #7b4fe0; }
     .ico-red { --c1: #ff6b6b; --c2: #e5383b; }
     .ico-orange { --c1: #ffb340; --c2: #f08c00; }
+    .ico-green { --c1: #34c759; --c2: #248a3d; }
     .ico-winblue { --c1: #3aa0ff; --c2: #0067c0; }
     .nav-ext { width: 9px; height: 9px; flex-shrink: 0; stroke: var(--label-3); stroke-width: 1.5; fill: none; stroke-linecap: round; stroke-linejoin: round; }
     .st-nav-item.active .nav-ext { stroke: rgba(255, 255, 255, 0.8); }
@@ -385,7 +390,7 @@
     .mac-menu-item .chk { width: 14px; display: flex; justify-content: center; }
     .mac-menu-item .chk svg { width: 10px; height: 10px; stroke: currentColor; stroke-width: 2; fill: none; stroke-linecap: round; stroke-linejoin: round; visibility: hidden; }
     .mac-menu-item.checked .chk svg { visibility: visible; }
-    .mac-menu-item.hl { background: var(--accent); color: #fff; }
+    .mac-menu-item.hl { background: var(--sel); color: #fff; }
 
     /* ── 缩略图选择（外观、最小化效果） ── */
     .st-row.pick-row { padding-top: 12px; padding-bottom: 10px; }
@@ -419,33 +424,40 @@
     .art .ink { fill: var(--a-ink); }
     .art .ink-s { fill: none; stroke: var(--a-ink); stroke-width: 1; stroke-linecap: round; stroke-linejoin: round; }
     .art .ghost { fill: none; stroke: var(--a-ghost); stroke-width: 0.8; stroke-dasharray: 2 1.6; }
+    /* 配图动画：鼠标停到这一行时播一遍，平时静止 */
+    .art g, .art rect, .art path { transform-box: fill-box; }
+    .st-row:hover .ah-dock { animation: ahDock 1.6s var(--smooth) both; }
+    .st-row:hover .ah-hint { animation: ahHint 1.6s ease both; }
+    @keyframes ahDock { 0% { transform: translateY(0); } 30%, 62% { transform: translateY(-5.5px); } 100% { transform: translateY(0); } }
+    @keyframes ahHint { 0% { opacity: 1; } 18%, 70% { opacity: 0; } 100% { opacity: 1; } }
+    .sm-card { transform-origin: 0 50%; }
+    .st-row:hover .sm-card { animation: smCard 0.7s var(--smooth) both; }
+    .st-row:hover .sm-card.c2 { animation-delay: 0.07s; }
+    .st-row:hover .sm-card.c3 { animation-delay: 0.14s; }
+    .st-row:hover .sm-main { animation: smMain 0.7s var(--smooth) both; }
+    @keyframes smCard { from { transform: translateX(-6px) scale(0.9); opacity: 0; } to { transform: none; opacity: 0.88; } }
+    @keyframes smMain { from { transform: scale(0.94); } to { transform: none; } }
+    .mi-win { transform-origin: 50% 100%; }
+    .st-row:hover .mi-win { animation: miWin 1.8s cubic-bezier(0.5, 0, 0.3, 1) both; }
+    .st-row:hover .mi-target { animation: miTarget 1.8s ease both; }
+    @keyframes miWin {
+      0% { transform: none; opacity: 1; }
+      38% { transform: translateY(14px) scale(0.09, 0.14); opacity: 0.9; }
+      44%, 62% { transform: translateY(14px) scale(0.09, 0.14); opacity: 0; }
+      100% { transform: none; opacity: 1; }
+    }
+    @keyframes miTarget { 0%, 30% { transform: none; } 40% { transform: scale(1.35); } 52%, 100% { transform: none; } }
+    .hp-card { transform-origin: 50% 100%; }
+    .st-row:hover .hp-card { animation: hpCard 0.5s var(--smooth) both; }
+    @keyframes hpCard { from { opacity: 0; transform: translateY(3px) scale(0.9); } to { opacity: 1; transform: none; } }
+    .st-row:hover .hp-ico { animation: miTarget 0.5s ease both; }
+    @media (prefers-reduced-motion: reduce) { .art * { animation: none !important; transition: none !important; } }
     /* 行左边的小图 */
     .st-row.art-row { min-height: 58px; padding-top: 9px; padding-bottom: 9px; }
     .row-art {
       width: 64px; height: 40px; border-radius: 6px; flex-shrink: 0; display: block;
       box-shadow: 0 0 0 0.5px var(--a-frame), 0 1px 2px rgba(0, 0, 0, 0.14);
     }
-
-    /* 触发角：屏幕示意 + 四个角的功能 */
-    .hc-art {
-      display: grid; grid-template-columns: 1fr auto 1fr; grid-template-rows: 1fr 1fr;
-      column-gap: 12px; padding: 16px 14px 14px;
-      transition: opacity 0.2s ease;
-    }
-    .hc-art.off { opacity: 0.45; }
-    .hc-art + .st-row::before { content: ""; position: absolute; top: 0; left: 12px; right: 12px; height: 1px; background: var(--sep); }
-    .hc-screen {
-      grid-column: 2; grid-row: 1 / span 2;
-      width: 176px; height: 110px; border-radius: 8px; display: block;
-      box-shadow: 0 0 0 0.5px var(--a-frame), 0 2px 6px rgba(0, 0, 0, 0.18);
-    }
-    /* 每个角一个 macOS 弹出按钮（和「触发角…」面板一样） */
-    .hc-tag { min-width: 104px; justify-content: space-between; }
-    .hc-tag.none .pop-text { color: var(--label-2); }
-    .hc-tag.c-tl { grid-column: 1; grid-row: 1; justify-self: end; align-self: start; }
-    .hc-tag.c-tr { grid-column: 3; grid-row: 1; justify-self: start; align-self: start; }
-    .hc-tag.c-bl { grid-column: 1; grid-row: 2; justify-self: end; align-self: end; }
-    .hc-tag.c-br { grid-column: 3; grid-row: 2; justify-self: start; align-self: end; }
 
     /* 软件更新 */
     .upd-hero { display: flex; align-items: center; gap: 14px; padding: 16px 14px; }
@@ -465,13 +477,31 @@
     .upd-notes-head { font-size: 12px; font-weight: 600; color: var(--label); }
     .upd-notes-text { font-size: 12px; line-height: 1.55; color: var(--label-2); white-space: pre-wrap; user-select: text; max-height: 140px; overflow-y: auto; }
 
-    /* 快捷键键帽 */
+    /* 快捷键键帽与两列总览卡片 */
     .keys { display: flex; gap: 3px; align-items: center; flex-shrink: 0; }
     .keys kbd {
       min-width: 20px; height: 20px; padding: 0 6px; border-radius: 5px;
       font: inherit; font-size: 11.5px; line-height: 20px; text-align: center;
       color: var(--label); background: var(--ctl-bg); box-shadow: var(--ctl-shadow);
     }
+    .sc-grid {
+      display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+      column-gap: 24px; padding: 6px 14px;
+    }
+    .sc-cell {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      min-height: 40px; border-bottom: 1px solid var(--sep);
+    }
+    .sc-cell:nth-last-child(-n+2) { border-bottom: none; }
+    .sc-hint { font-size: 11.5px; color: var(--label-2); font-weight: 500; white-space: nowrap; }
+    .tm-snap-list { display: flex; flex-direction: column; }
+    .tm-snap-empty { padding: 12px 14px; font-size: 12px; color: var(--label-2); }
+    .tm-snap-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      padding: 9px 14px; border-top: 1px solid var(--sep);
+    }
+    .tm-snap-title { font-size: 12.5px; font-weight: 600; color: var(--label); }
+    .tm-snap-meta { font-size: 11px; color: var(--label-2); margin-top: 2px; }
     .keys i { font-style: normal; font-size: 11px; color: var(--label-3); padding: 0 2px; }
 
     /* 关于本机 */
@@ -503,8 +533,10 @@
       <symbol id="i-bell" viewBox="0 0 20 20"><path d="M10 3.2a4.6 4.6 0 0 0-4.6 4.6v2.9L4 13.3h12l-1.4-2.6V7.8A4.6 4.6 0 0 0 10 3.2z" fill="#fff"/><path d="M8.2 14.7a1.9 1.9 0 0 0 3.6 0z" fill="#fff"/></symbol>
       <symbol id="i-warn" viewBox="0 0 20 20"><path d="M10 3.4l7 12.4H3z" fill="#fff"/><path d="M10 8.2v3.6" stroke="#f08c00" stroke-width="1.7" stroke-linecap="round"/><circle cx="10" cy="13.9" r="0.95" fill="#f08c00"/></symbol>
       <symbol id="i-power" viewBox="0 0 20 20"><g fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round"><path d="M10 3.6v6"/><path d="M6.4 6.1a5.4 5.4 0 1 0 7.2 0"/></g></symbol>
+      <symbol id="i-bolt" viewBox="0 0 20 20"><path d="M11 2.4 4.8 10.8h4.6l-.8 6.8L15.2 9.2h-4.6z" fill="#fff"/></symbol>
       <symbol id="i-ext" viewBox="0 0 10 10"><path d="M3.5 2h4.5v4.5M8 2L2.5 7.5"/></symbol>
       <symbol id="i-chev" viewBox="0 0 7 11"><path d="M1.5 1.5l4 4-4 4"/></symbol>
+      <symbol id="i-okbig" viewBox="0 0 20 20"><path d="M5 10.4l3.3 3.3L15.2 6.6" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
       <symbol id="i-check" viewBox="0 0 10 10"><path d="M1.5 5.4l2.4 2.4L8.6 2.4"/></symbol>
       <symbol id="i-updown" viewBox="0 0 8 13"><path d="M1.5 4.8L4 2.3l2.5 2.5M1.5 8.2L4 10.7l2.5-2.5"/></symbol>
       <symbol id="i-spinner" viewBox="0 0 24 24"><g stroke-width="2.6" stroke-linecap="round" stroke="currentColor"><line x1="12" y1="2.5" x2="12" y2="7" opacity="1"/><line x1="12" y1="2.5" x2="12" y2="7" opacity=".92" transform="rotate(30 12 12)"/><line x1="12" y1="2.5" x2="12" y2="7" opacity=".84" transform="rotate(60 12 12)"/><line x1="12" y1="2.5" x2="12" y2="7" opacity=".76" transform="rotate(90 12 12)"/><line x1="12" y1="2.5" x2="12" y2="7" opacity=".68" transform="rotate(120 12 12)"/><line x1="12" y1="2.5" x2="12" y2="7" opacity=".6" transform="rotate(150 12 12)"/><line x1="12" y1="2.5" x2="12" y2="7" opacity=".52" transform="rotate(180 12 12)"/><line x1="12" y1="2.5" x2="12" y2="7" opacity=".44" transform="rotate(210 12 12)"/><line x1="12" y1="2.5" x2="12" y2="7" opacity=".36" transform="rotate(240 12 12)"/><line x1="12" y1="2.5" x2="12" y2="7" opacity=".28" transform="rotate(270 12 12)"/><line x1="12" y1="2.5" x2="12" y2="7" opacity=".2" transform="rotate(300 12 12)"/><line x1="12" y1="2.5" x2="12" y2="7" opacity=".12" transform="rotate(330 12 12)"/></g></symbol>
@@ -536,9 +568,9 @@
           </div>
         </div>
         <div class="sb-sec">
-          <div class="st-nav-item" data-pane="update">
+          <div class="st-nav-item upd-none" id="nav-upd" data-pane="update">
             <span class="nav-ico ico-gray"><svg><use href="#i-update"/></svg></span>
-            <span class="nav-lbl">软件更新</span>
+            <span class="nav-lbl">软件更新可用</span>
             <span id="nav-upd-badge" class="st-nav-badge">1</span>
           </div>
         </div>
@@ -563,20 +595,20 @@
             <span class="nav-ico ico-red"><svg><use href="#i-bell"/></svg></span>
             <span class="nav-lbl">通知</span>
           </div>
+        </div>
+        <div class="sb-sec">
+          <div class="st-nav-item" data-pane="perf" data-search="性能 加速 游戏 模式 电源 高性能 内存 整理 释放 流畅 卡顿 帧率">
+            <span class="nav-ico ico-green"><svg><use href="#i-bolt"/></svg></span>
+            <span class="nav-lbl">性能加速</span>
+          </div>
           <div class="st-nav-item" data-pane="conflicts" data-search="冲突 兼容 打架 插件 软件冲突 TranslucentTB StartAllBack Fences 高对比度 桌面整理">
             <span class="nav-ico ico-orange"><svg><use href="#i-warn"/></svg></span>
             <span class="nav-lbl">冲突与兼容</span>
             <span id="nav-conflict-badge" class="st-nav-badge">0</span>
           </div>
-        </div>
-        <div class="sb-sec">
           <div class="st-nav-item" data-pane="shortcuts">
             <span class="nav-ico ico-gray"><svg><use href="#i-kbd"/></svg></span>
             <span class="nav-lbl">键盘快捷键</span>
-          </div>
-          <div class="st-nav-item" data-pane="about">
-            <span class="nav-ico ico-blue"><svg><use href="#i-pc"/></svg></span>
-            <span class="nav-lbl">关于本机</span>
           </div>
         </div>
         <div class="sb-sec">
@@ -641,14 +673,14 @@
             <div class="st-row" data-search="自动更新 自动安装 空闲时 重启">
               <div>
                 <div class="st-row-label">自动安装更新</div>
-                <div class="st-row-desc">有新版本时自动下载，在你一分半钟没动电脑时装好并重启 MacGlass</div>
+                <div class="st-row-desc">空闲时自动装好并重启</div>
               </div>
               <div id="sw-auto-install" class="mac-switch"></div>
             </div>
             <div class="st-row" data-search="测试版 beta 抢先 新功能 内测">
               <div>
                 <div class="st-row-label">接收测试版</div>
-                <div class="st-row-desc">先收到还在试的新版本（可能有小问题）；关掉后只收正式版</div>
+                <div class="st-row-desc">更早收到新功能，可能有小问题</div>
               </div>
               <div id="sw-beta" class="mac-switch"></div>
             </div>
@@ -705,6 +737,18 @@
             </div>
           </div>
           <div class="st-section">
+            <div class="st-section-title" data-i18n="settings.general.lang">语言与地区</div>
+            <div class="st-group">
+              <div class="st-row" data-search="语言 language 中文 英文 繁體 English i18n">
+                <div>
+                  <div class="st-row-label" data-i18n="settings.general.language">界面语言</div>
+                  <div class="st-row-desc" data-i18n="settings.general.languageDesc">切换 MacGlass 界面显示语言（即时生效）</div>
+                </div>
+                <button id="pop-lang" class="mac-popup"><span class="pop-text">简体中文</span><svg><use href="#i-updown"/></svg></button>
+              </div>
+            </div>
+          </div>
+          <div class="st-section">
             <div class="st-section-title">常用功能</div>
             <div class="st-group">
               <div class="st-row" data-search="快速查看 QuickLook 预览 图片 视频 文档 空格 关掉后最小化不播放动画">
@@ -733,6 +777,13 @@
                 </div>
                 <button id="btn-quit" class="mac-btn">退出 MacGlass…</button>
               </div>
+              <div class="st-row" data-search="一键恢复 任务栏 急救 消失 桌面 工作区 Windows">
+                <div>
+                  <div class="st-row-label">一键恢复 Windows 任务栏</div>
+                  <div class="st-row-desc">任务栏不见了时用</div>
+                </div>
+                <button id="btn-recover-taskbar" class="mac-btn">立即恢复</button>
+              </div>
               <div class="st-row" data-search="反馈 问题 建议 意见 bug 截图 视频 开发者">
                 <div>
                   <div class="st-row-label">反馈问题或建议</div>
@@ -747,6 +798,24 @@
                 </div>
                 <button id="btn-diag" class="mac-btn">发送诊断信息</button>
               </div>
+            </div>
+          </div>
+
+          <div class="st-section">
+            <div class="st-section-title">时光机快照与迁移</div>
+            <div class="st-group">
+              <div class="st-row" data-search="时光机 快照 备份 恢复 迁移 导出 导入 配置 重装 换机">
+                <div>
+                  <div class="st-row-label">布局快照与全量配置迁移</div>
+                  <div id="tm-status-desc" class="st-row-desc">改布局前自动留存，可回滚或导出到新电脑</div>
+                </div>
+                <div style="display:flex;gap:6px;flex-shrink:0;">
+                  <button id="btn-tm-snap" class="mac-btn primary">立即快照</button>
+                  <button id="btn-tm-export" class="mac-btn">导出…</button>
+                  <button id="btn-tm-import" class="mac-btn">导入…</button>
+                </div>
+              </div>
+              <div id="tm-snap-list" class="tm-snap-list"></div>
             </div>
           </div>
         </div>
@@ -792,6 +861,44 @@
           </div>
 
           <div class="st-section">
+            <div class="st-section-title" data-i18n="settings.appear.craft">图标包、指针与玻璃质感</div>
+            <div class="st-group">
+              <div class="st-row" data-search="图标包 圆角 磁贴 squircle 替换 pack.json 自定义 图标">
+                <div>
+                  <div class="st-row-label" data-i18n="settings.appear.iconPack">圆角磁贴图标包</div>
+                  <div id="iconpack-desc" class="st-row-desc">程序坞和启动台的图标风格</div>
+                </div>
+                <div style="display:flex;align-items:center;gap:6px;flex-shrink:0">
+                  <button id="pop-iconpack" class="mac-popup"><span class="pop-text">系统原版图标</span><svg><use href="#i-updown"/></svg></button>
+                  <button id="btn-iconpack-import" class="mac-btn">导入…</button>
+                  <button id="btn-iconpack-dir" class="mac-btn" title="打开图标包目录">目录</button>
+                </div>
+              </div>
+              <div class="st-row" data-search="鼠标 指针 光标 cursor macOS 黑色 箭头 恢复">
+                <div>
+                  <div class="st-row-label" data-i18n="settings.appear.macCursor">黑底白边高分鼠标指针</div>
+                  <div class="st-row-desc">关掉或退出后换回 Windows 指针</div>
+                </div>
+                <div id="sw-mac-cursor" class="mac-switch"></div>
+              </div>
+              <div class="st-row" id="row-cursor-size" data-search="鼠标 指针 光标 大小 尺寸 小 标准 大">
+                <div>
+                  <div class="st-row-label" data-i18n="settings.appear.cursorSize">指针大小</div>
+                  <div class="st-row-desc">高分屏也清晰</div>
+                </div>
+                <button id="pop-cursorsize" class="mac-popup"><span class="pop-text">标准（推荐）</span><svg><use href="#i-updown"/></svg></button>
+              </div>
+              <div class="st-row" data-search="液态玻璃 Tahoe 经典 毛玻璃 质感 折射 环境色 壁纸">
+                <div>
+                  <div class="st-row-label" data-i18n="settings.appear.glassStyle">玻璃视觉质感</div>
+                  <div class="st-row-desc">玻璃随壁纸取色</div>
+                </div>
+                <button id="pop-glassstyle" class="mac-popup"><span class="pop-text">Tahoe 液态玻璃</span><svg><use href="#i-updown"/></svg></button>
+              </div>
+            </div>
+          </div>
+
+          <div class="st-section">
             <div class="st-section-title">动画</div>
             <div class="st-group">
               <div class="st-row pick-row" data-search="最小化 动画 神奇效果 缩放效果 不用动画 吸进程序坞 genie">
@@ -830,7 +937,7 @@
                     </svg>
                     <div class="thumb-lbl">缩放效果</div>
                   </div>
-                  <div class="thumb-opt minfx-opt" data-fx="none">
+                  <div class="thumb-opt minfx-opt" data-fx="none" title="由 Windows DWM 显卡合成器直接执行原生 240Hz 动画，所有软件零闪烁、最跟手">
                     <svg class="thumb-img art" viewBox="0 0 68 46">
                       <rect class="wp" width="68" height="46"/>
                       <rect class="bar" width="68" height="3.5"/>
@@ -842,7 +949,7 @@
                       <rect class="ico" x="33.2" y="39.6" width=".6" height="4"/>
                       <rect class="win" x="36.4" y="39.8" width="5.6" height="3.6" rx=".7"/>
                     </svg>
-                    <div class="thumb-lbl">不用动画</div>
+                    <div class="thumb-lbl">系统原生</div>
                   </div>
                 </div>
               </div>
@@ -938,7 +1045,7 @@
               <div class="st-row" data-search="专注 番茄钟 时长 分钟 计时">
                 <div>
                   <div class="st-row-label">专注时长</div>
-                  <div class="st-row-desc">灵动岛「专注」页的番茄钟，一次专注多久</div>
+                  <div class="st-row-desc">一个番茄钟多长</div>
                 </div>
                 <button id="pop-focusmin" class="mac-popup"><span class="pop-text">25 分钟</span><svg><use href="#i-updown"/></svg></button>
               </div>
@@ -959,7 +1066,7 @@
               <div class="st-row" data-search="自动 休息 番茄钟 专注结束">
                 <div>
                   <div class="st-row-label">专注结束后自动开始休息</div>
-                  <div class="st-row-desc">关掉的话，专注结束后等你点开始</div>
+                  <div class="st-row-desc">关掉后要手动开始下一轮</div>
                 </div>
                 <div id="sw-autobreak" class="mac-switch"></div>
               </div>
@@ -972,7 +1079,7 @@
               <div class="st-row" data-search="喝水 提醒 健康">
                 <div>
                   <div class="st-row-label">提醒喝水</div>
-                  <div class="st-row-desc">在下面的时段里，隔一段时间灵动岛提醒你喝一杯</div>
+                  <div class="st-row-desc">灵动岛定时提醒</div>
                 </div>
                 <div id="sw-water" class="mac-switch"></div>
               </div>
@@ -994,7 +1101,7 @@
               <div class="st-row" data-search="喝水 每杯 一杯 毫升">
                 <div>
                   <div class="st-row-label">一杯</div>
-                  <div class="st-row-desc">在灵动岛点「一杯」时记多少</div>
+                  <div class="st-row-desc">点一次记多少</div>
                 </div>
                 <button id="pop-watercup" class="mac-popup"><span class="pop-text">250 ml</span><svg><use href="#i-updown"/></svg></button>
               </div>
@@ -1035,7 +1142,7 @@
               <div class="st-row" data-search="AI 服务商 MiniMax DeepSeek 通义千问 Kimi 智谱 豆包 硅基流动 OpenAI 自定义 大模型">
                 <div>
                   <div class="st-row-label">服务商</div>
-                  <div class="st-row-desc">都用你自己的 Key；不在列表里的选「自定义」，填 OpenAI 兼容的接口地址</div>
+                  <div class="st-row-desc">用你自己的 Key；其他服务选「自定义」</div>
                 </div>
                 <button id="pop-aiprov" class="mac-popup"><span class="pop-text">MiniMax</span><svg><use href="#i-updown"/></svg></button>
               </div>
@@ -1079,14 +1186,14 @@
               <div class="st-row" data-search="AI 每日简报 早上 天气 日程 待办">
                 <div>
                   <div class="st-row-label">每日简报</div>
-                  <div class="st-row-desc">每天第一次用电脑时，灵动岛用一两句话说今天的天气、日程和待办</div>
+                  <div class="st-row-desc">每天第一次开机，说说天气和日程</div>
                 </div>
                 <div id="sw-aibrief" class="mac-switch"></div>
               </div>
               <div class="st-row" data-search="AI 休息 解乏 番茄钟 拉伸 放松">
                 <div>
                   <div class="st-row-label">休息时解乏</div>
-                  <div class="st-row-desc">番茄钟专注结束开始休息时，灵动岛给你一句轻松的话或一个小拉伸动作</div>
+                  <div class="st-row-desc">休息时给一句话或一个拉伸动作</div>
                 </div>
                 <div id="sw-airelief" class="mac-switch"></div>
               </div>
@@ -1119,13 +1226,15 @@
                     <rect class="bar" width="64" height="3"/>
                     <rect class="win" x="11" y="7" width="34" height="20" rx="2.5"/>
                     <rect class="acc" x="14" y="10" width="9" height="1.8" rx=".9"/>
-                    <path class="ink-s" d="M29 33.4l3-2.2 3 2.2"/>
+                    <path class="ink-s ah-hint" d="M29 33.4l3-2.2 3 2.2"/>
+                    <g class="ah-dock">
                     <rect class="dock" x="18" y="37" width="28" height="6" rx="2"/>
                     <rect class="ico" x="21" y="38.4" width="3" height="3" rx=".8"/>
                     <rect class="ico" x="25.5" y="38.4" width="3" height="3" rx=".8"/>
                     <rect class="ico" x="30" y="38.4" width="3" height="3" rx=".8"/>
                     <rect class="ico" x="34.5" y="38.4" width="3" height="3" rx=".8"/>
                     <rect class="ico" x="39" y="38.4" width="3" height="3" rx=".8"/>
+                    </g>
                   </svg>
                   <div>
                     <div class="st-row-label">自动隐藏和显示程序坞</div>
@@ -1139,6 +1248,87 @@
                   <div class="st-row-label">收起前等待</div>
                 </div>
                 <button id="pop-hidedelay" class="mac-popup"><span class="pop-text">1 秒</span><svg><use href="#i-updown"/></svg></button>
+              </div>
+              <div class="st-row art-row" data-search="最小化 应用程序 图标 缩略图 右侧 精简 Windows">
+                <div class="st-row-main">
+                  <svg class="row-art art" viewBox="0 0 64 40">
+                    <rect class="wp" width="64" height="40"/>
+                    <rect class="bar" width="64" height="3"/>
+                    <g class="mi-win">
+                    <rect class="win" x="14" y="7" width="36" height="22" rx="2.5"/>
+                    <rect class="acc" x="17" y="10" width="9" height="1.8" rx=".9"/>
+                    <rect class="win-hi" x="17" y="13.5" width="30" height="12" rx="1.2"/>
+                    </g>
+                    <rect class="dock" x="16" y="32.5" width="32" height="6" rx="2"/>
+                    <rect class="ico" x="19.5" y="34" width="3" height="3" rx=".8"/>
+                    <rect class="ico" x="24" y="34" width="3" height="3" rx=".8"/>
+                    <rect class="acc mi-target" x="28.5" y="34" width="3" height="3" rx=".8"/>
+                    <rect class="ico" x="33" y="34" width="3" height="3" rx=".8"/>
+                    <rect class="ico" x="37.5" y="34" width="3" height="3" rx=".8"/>
+                    <rect class="ico" x="42" y="34" width="3" height="3" rx=".8"/>
+                  </svg>
+                  <div>
+                    <div class="st-row-label">将窗口最小化到应用程序图标</div>
+                    <div class="st-row-desc">不在右侧另放一张缩略图</div>
+                  </div>
+                </div>
+                <div id="sw-dock-minapp" class="mac-switch"></div>
+              </div>
+              <div class="st-row art-row" data-search="悬停 预览 弹窗 窗口 任务栏 卡片">
+                <div class="st-row-main">
+                  <svg class="row-art art" viewBox="0 0 64 40">
+                    <rect class="wp" width="64" height="40"/>
+                    <rect class="bar" width="64" height="3"/>
+                    <g class="hp-card">
+                    <rect class="win" x="19" y="11" width="26" height="17" rx="2.2"/>
+                    <rect class="acc" x="21.5" y="13.5" width="7" height="1.6" rx=".8"/>
+                    <rect class="win-hi" x="21.5" y="16.5" width="21" height="9" rx="1"/>
+                    </g>
+                    <rect class="dock" x="16" y="32.5" width="32" height="6" rx="2"/>
+                    <rect class="ico" x="19.5" y="34" width="3" height="3" rx=".8"/>
+                    <rect class="ico" x="24" y="34" width="3" height="3" rx=".8"/>
+                    <rect class="ico hp-ico" x="28.5" y="34" width="3" height="3" rx=".8"/>
+                    <rect class="ico" x="33" y="34" width="3" height="3" rx=".8"/>
+                    <rect class="ico" x="37.5" y="34" width="3" height="3" rx=".8"/>
+                    <rect class="ico" x="42" y="34" width="3" height="3" rx=".8"/>
+                  </svg>
+                  <div>
+                    <div class="st-row-label">悬停图标时预览已打开的窗口</div>
+                    <div class="st-row-desc">鼠标停在图标上，显示它的窗口</div>
+                  </div>
+                </div>
+                <div id="sw-dock-hoverprev" class="mac-switch"></div>
+              </div>
+              <div class="st-row" data-search="精简 两区 分隔线 中间区 合并 混乱">
+                <div>
+                  <div class="st-row-label">精简两区布局（应用区 | 下载与回收站）</div>
+                  <div class="st-row-desc">去掉中间的分隔线</div>
+                </div>
+                <div id="sw-dock-flat" class="mac-switch"></div>
+              </div>
+              <div class="st-row" data-search="最近 使用 关闭 退出 应用 保留">
+                <div>
+                  <div class="st-row-label">在程序坞中显示最近关闭的应用</div>
+                  <div class="st-row-desc">保留最近用过的 3 个</div>
+                </div>
+                <div id="sw-dock-recent" class="mac-switch"></div>
+              </div>
+              <div class="st-row" data-search="场景 预设 日常 工作 游戏 程序坞 切换 布局">
+                <div>
+                  <div class="st-row-label" data-i18n="settings.dock.scene">多场景程序坞预设</div>
+                  <div class="st-row-desc">日常、工作、游戏各存一套图标</div>
+                </div>
+                <div style="display:flex;align-items:center;gap:6px;flex-shrink:0">
+                  <button id="pop-dockscene" class="mac-popup"><span class="pop-text">日常</span><svg><use href="#i-updown"/></svg></button>
+                  <button id="btn-dockscene-save" class="mac-btn">保存当前布局</button>
+                </div>
+              </div>
+              <div class="st-row" data-search="全屏 游戏 自动 切换 场景 联动 性能加速">
+                <div>
+                  <div class="st-row-label" data-i18n="settings.dock.autoGameScene">进入全屏游戏时自动切至「游戏」场景</div>
+                  <div class="st-row-desc">退出游戏后切回原来的</div>
+                </div>
+                <div id="sw-auto-game-scene" class="mac-switch"></div>
               </div>
               <div class="st-row art-row" data-search="全屏 视频 游戏 让出屏幕 屏幕上沿 下沿">
                 <div class="st-row-main">
@@ -1158,7 +1348,7 @@
               <div class="st-row" data-search="全屏 游戏 无边框 碰到边缘 滑出 程序坞 菜单栏">
                 <div>
                   <div class="st-row-label">全屏时碰到屏幕边缘也显示</div>
-                  <div class="st-row-desc">关着时，游戏、无边框全屏、F11 全屏里鼠标碰到上下边缘，菜单栏和程序坞都不出来</div>
+                  <div class="st-row-desc">关掉后全屏时碰边缘不弹出</div>
                 </div>
                 <div id="sw-fsedge" class="mac-switch"></div>
               </div>
@@ -1174,17 +1364,24 @@
                 </div>
                 <button id="pop-deskicons" class="mac-popup"><span class="pop-text">右上角</span><svg><use href="#i-updown"/></svg></button>
               </div>
+              <div class="st-row" data-search="新保存 文件 图标 默认 位置 右上角 左侧 小组件 避开">
+                <div>
+                  <div class="st-row-label">新保存文件的默认位置</div>
+                  <div class="st-row-desc">不盖住左侧小组件</div>
+                </div>
+                <button id="pop-desknewspot" class="mac-popup"><span class="pop-text">右上角空位（避开小组件）</span><svg><use href="#i-updown"/></svg></button>
+              </div>
               <div class="st-row" data-search="墙纸 壁纸 显示桌面 窗口滑开">
                 <div>
-                  <div class="st-row-label">单击墙纸以显示桌面</div>
+                  <div class="st-row-label">单击壁纸以显示桌面</div>
                   <div class="st-row-desc">再点一次，窗口回来</div>
                 </div>
                 <div id="sw-wallreveal" class="mac-switch"></div>
               </div>
               <div class="st-row" data-search="右键菜单 新建文件夹 整理图标 更多选项">
                 <div>
-                  <div class="st-row-label">桌面右键用 Mac 样式菜单</div>
-                  <div class="st-row-desc">按住 Shift 右键用原菜单</div>
+                  <div class="st-row-label">桌面右键使用美化菜单</div>
+                  <div class="st-row-desc">按住 Shift 右键用 Windows 原菜单</div>
                 </div>
                 <div id="sw-deskmenu" class="mac-switch"></div>
               </div>
@@ -1235,63 +1432,49 @@
                   <svg class="row-art art" viewBox="0 0 64 40">
                     <rect class="wp" width="64" height="40"/>
                     <rect class="bar" width="64" height="3"/>
-                    <rect class="win" x="3.5" y="8" width="11" height="7" rx="1.3" opacity=".88"/>
-                    <rect class="win" x="3.5" y="17" width="11" height="7" rx="1.3" opacity=".88"/>
-                    <rect class="win" x="3.5" y="26" width="11" height="7" rx="1.3" opacity=".88"/>
+                    <rect class="win sm-card c1" x="3.5" y="8" width="11" height="7" rx="1.3" opacity=".88"/>
+                    <rect class="win sm-card c2" x="3.5" y="17" width="11" height="7" rx="1.3" opacity=".88"/>
+                    <rect class="win sm-card c3" x="3.5" y="26" width="11" height="7" rx="1.3" opacity=".88"/>
+                    <g class="sm-main">
                     <rect class="win" x="19" y="7" width="40" height="27" rx="2.6"/>
                     <rect class="acc" x="22" y="10" width="10" height="2" rx="1"/>
                     <rect class="win-hi" x="22" y="14.5" width="34" height="16" rx="1.4"/>
+                    </g>
                   </svg>
                   <div>
                     <div class="st-row-label">台前调度</div>
-                    <div class="st-row-desc">其他窗口排在左边</div>
+                    <div class="st-row-desc">其他窗口收到屏幕侧边（Ctrl+Alt+S）</div>
                   </div>
                 </div>
                 <div id="sw-stage" class="mac-switch"></div>
               </div>
-              <div class="st-row" data-search="红绿灯 红黄绿 三个圆点 关闭 最小化 缩放 放大 分屏 绿色按钮">
+              <div class="st-row" id="row-stage-side" data-search="台前调度 停靠 位置 左侧 右侧 小组件">
                 <div>
-                  <div class="st-row-label">为窗口添加红绿灯按钮</div>
-                  <div class="st-row-desc">在每个窗口左上角放 macOS 的红、黄、绿三个圆点：红 = 关闭，黄 = 最小化，绿 = 放大；鼠标停在绿色上可以选左右分屏</div>
+                  <div class="st-row-label">台前调度停靠位置</div>
+                  <div class="st-row-desc">左边放了小组件可以换到右边</div>
                 </div>
-                <div id="sw-tl" class="mac-switch"></div>
+                <button id="pop-stageside" class="mac-popup"><span class="pop-text">屏幕左侧</span><svg><use href="#i-updown"/></svg></button>
+              </div>
+              <div class="st-row" id="row-stage-hide" data-search="台前调度 自动隐藏 始终显示 边缘 呼出">
+                <div>
+                  <div class="st-row-label">台前调度列表显示方式</div>
+                  <div class="st-row-desc">收起后鼠标碰屏幕边缘滑出</div>
+                </div>
+                <button id="pop-stagehide" class="mac-popup"><span class="pop-text">窗口遮挡时自动隐藏</span><svg><use href="#i-updown"/></svg></button>
+              </div>
+              <div class="st-row" id="row-stage-anim" data-search="台前调度 动画 缩放 神奇效果 漏斗">
+                <div>
+                  <div class="st-row-label">台前调度切换动画</div>
+                  <div class="st-row-desc">缩放或神奇效果</div>
+                </div>
+                <button id="pop-stageanim" class="mac-popup"><span class="pop-text">流畅缩放（推荐）</span><svg><use href="#i-updown"/></svg></button>
               </div>
               <div class="st-row" data-search="妙控鼠标 触控板 两指 一指 轻扫 全屏窗口 切换 左右">
                 <div>
                   <div class="st-row-label">轻扫切换全屏窗口</div>
-                  <div class="st-row-desc">触控板两指或妙控鼠标一指</div>
+                  <div class="st-row-desc">触控板两指或横向滚轮左右轻扫</div>
                 </div>
                 <div id="sw-swipe" class="mac-switch"></div>
-              </div>
-            </div>
-          </div>
-
-          <div class="st-section">
-            <div class="st-section-title">触发角</div>
-            <div class="st-group">
-              <div id="hc-art" class="hc-art" aria-hidden="true">
-                <button id="pop-hc-tl" class="mac-popup hc-tag c-tl" data-corner="tl"><span class="pop-text">调度中心</span><svg><use href="#i-updown"/></svg></button>
-                <button id="pop-hc-tr" class="mac-popup hc-tag c-tr" data-corner="tr"><span class="pop-text">通知中心</span><svg><use href="#i-updown"/></svg></button>
-                <button id="pop-hc-bl" class="mac-popup hc-tag c-bl" data-corner="bl"><span class="pop-text">启动台</span><svg><use href="#i-updown"/></svg></button>
-                <button id="pop-hc-br" class="mac-popup hc-tag c-br" data-corner="br"><span class="pop-text">桌面</span><svg><use href="#i-updown"/></svg></button>
-                <svg class="hc-screen art" viewBox="0 0 176 110">
-                  <rect class="wp" width="176" height="110"/>
-                  <rect class="bar" width="176" height="6"/>
-                  <rect class="win" x="40" y="22" width="80" height="50" rx="4" opacity=".92"/>
-                  <rect class="acc" x="46" y="28" width="18" height="3" rx="1.5"/>
-                  <rect class="dock" x="54" y="96" width="68" height="10" rx="3.5"/>
-                  <path class="acc" d="M0 0H20A20 20 0 0 1 0 20Z" opacity=".75"/>
-                  <path class="acc" d="M176 0H156A20 20 0 0 0 176 20Z" opacity=".75"/>
-                  <path class="acc" d="M0 110H20A20 20 0 0 0 0 90Z" opacity=".75"/>
-                  <path class="acc" d="M176 110H156A20 20 0 0 1 176 90Z" opacity=".75"/>
-                </svg>
-              </div>
-              <div class="st-row" data-search="触发角 屏幕角 左上角 右上角 左下角 右下角 调度中心 通知中心 启动台 显示桌面">
-                <div>
-                  <div class="st-row-label">启用触发角</div>
-                  <div class="st-row-desc">鼠标顶到屏幕角上就触发；两块屏相接的角不算（鼠标会穿过去）。每个角的功能点上面的按钮选，「—」是不用</div>
-                </div>
-                <div id="sw-hc" class="mac-switch"></div>
               </div>
             </div>
           </div>
@@ -1312,8 +1495,8 @@
                   <rect class="win" x="30" y="19.5" width="30" height="11" rx="3.2" opacity=".55"/>
                 </svg>
                 <div>
-                  <div class="st-row-label">用 Mac 样式显示通知</div>
-                  <div class="st-row-desc">隐藏 Windows 自带的弹窗</div>
+                  <div class="st-row-label">顶部横幅显示应用通知</div>
+                  <div class="st-row-desc">隐藏 Windows 右下角自带的弹窗（退出后自动恢复）</div>
                 </div>
               </div>
               <div id="sw-macnotif" class="mac-switch"></div>
@@ -1344,7 +1527,7 @@
               <div class="st-row" data-search="全部显示 全部收起 菜单栏 图标">
                 <div>
                   <div class="st-row-label">在菜单栏中显示</div>
-                  <div class="st-row-desc">打开的显示在菜单栏右上角，关掉的收进「›」小箭头里</div>
+                  <div class="st-row-desc">关掉的收进「›」里</div>
                 </div>
                 <div class="mb-bulk">
                   <button id="btn-tray-showall" class="mac-btn">全部显示</button>
@@ -1354,30 +1537,95 @@
               <div class="st-row" data-search="新图标 默认 收起 隐藏 菜单栏 图标 托盘">
                 <div>
                   <div class="st-row-label">新出现的图标先收进「›」</div>
-                  <div class="st-row-desc">新装的软件放进托盘时不挤到菜单栏上，要显示的再打开</div>
+                  <div class="st-row-desc">新软件先收进「›」</div>
                 </div>
                 <div id="sw-tray-newhidden" class="mac-switch"></div>
               </div>
               <div class="st-row" data-search="拖动 排列 菜单栏 图标 编辑">
-                <div class="st-row-desc" style="margin:0">也可以点右上角的「›」→「编辑」，把图标拖进拖出、左右换位置；右键图标也能直接收起</div>
+                <div class="st-row-desc" style="margin:0">也可以在右上角「›」→「编辑」里拖动调整</div>
               </div>
             </div>
             <div id="tray-vis-list" class="st-group tray-vis-list"></div>
-            <div id="tray-vis-empty" class="st-row-desc tray-vis-empty" style="display:none;">现在右上角没有应用图标（打开的软件放进系统托盘后会出现在这里）</div>
+            <div id="tray-vis-empty" class="st-row-desc tray-vis-empty" style="display:none;">右上角现在没有应用图标</div>
           </div>
         </div>
 
         <div id="pane-conflicts" class="st-pane">
           <div class="st-section">
-            <div class="st-section-title">和 MacGlass 冲突的软件和设置</div>
+            <div class="st-group">
+              <div class="pane-hero">
+                <span id="conflict-hero-ico" class="nav-ico hero-ico ico-green"><svg><use href="#i-okbig"/></svg></span>
+                <div id="conflict-hero-title" class="pane-hero-title">没有发现冲突</div>
+                <div class="pane-hero-desc">别的美化软件和 MacGlass 抢同一个地方时，会列在这里</div>
+              </div>
+            </div>
             <div id="conflict-list" class="conflict-list"></div>
             <div id="conflict-empty" class="st-group" style="display:none;">
               <div class="st-row">
-                <div class="conflict-ok"><span class="conflict-ok-dot">✓</span>没有发现冲突</div>
+                <div class="st-row-label">检查冲突</div>
                 <button id="btn-conflict-recheck" class="mac-btn">重新检查</button>
               </div>
             </div>
-            <div class="st-footnote">MacGlass 打开后 15 秒检查一次，之后每 5 分钟检查一次：别的程序坞 / 菜单栏软件、改任务栏的软件（TranslucentTB、StartAllBack…）、桌面整理软件、平铺窗口管理器、高对比度模式，以及桌面图标被别的程序反复重排。冲突解决后会自动从这里消失。</div>
+            <div class="st-footnote">每 5 分钟自动检查一次，解决后会自动消失。</div>
+          </div>
+        </div>
+
+        <!-- 性能加速 -->
+        <div id="pane-perf" class="st-pane">
+          <div class="st-group">
+            <div class="pane-hero">
+              <span class="nav-ico hero-ico ico-green"><svg><use href="#i-bolt"/></svg></span>
+              <div id="perf-hero-title" class="pane-hero-title">性能加速就绪</div>
+              <div id="perf-hero-desc" class="pane-hero-desc">正在读取当前电源计划与内存状态…</div>
+            </div>
+          </div>
+
+          <div class="st-section">
+            <div class="st-section-title">智能加速</div>
+            <div class="st-group">
+              <div class="st-row" data-search="立即 开启 性能加速 开关 手动">
+                <div>
+                  <div class="st-row-label">立即开启性能加速</div>
+                  <div class="st-row-desc">和控制中心的开关同步</div>
+                </div>
+                <div id="sw-perf-manual" class="mac-switch"></div>
+              </div>
+              <div class="st-row" data-search="全屏 游戏 自动加速 英雄联盟 帧率 FPS 离场 恢复">
+                <div>
+                  <div class="st-row-label">进入全屏游戏时自动加速</div>
+                  <div class="st-row-desc">退出游戏 3 秒后恢复</div>
+                </div>
+                <div id="sw-perf-auto" class="mac-switch"></div>
+              </div>
+              <div class="st-row" data-search="电源计划 高性能 卓越性能 电池 还原">
+                <div>
+                  <div class="st-row-label">插电时自动切换至高性能电源计划</div>
+                  <div class="st-row-desc">用电池时不切，退出后还原</div>
+                </div>
+                <div id="sw-perf-power" class="mac-switch"></div>
+              </div>
+              <div class="st-row" data-search="效率模式 EcoQoS 后台 降噪 静默 CPU 省电 流畅">
+                <div>
+                  <div class="st-row-label">加速时后台降噪静默</div>
+                  <div class="st-row-desc">加速时 MacGlass 自己少占资源</div>
+                </div>
+                <div id="sw-perf-quiet" class="mac-switch"></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="st-section">
+            <div class="st-section-title">内存整理</div>
+            <div class="st-group">
+              <div class="st-row" data-search="释放 内存 整理 清理 缓存 卡顿 RAM">
+                <div>
+                  <div class="st-row-label">安全释放闲置内存</div>
+                  <div id="perf-trim-desc" class="st-row-desc">释放后台程序占着不用的内存</div>
+                </div>
+                <button id="btn-st-perf-trim" class="mac-btn primary">立即整理</button>
+              </div>
+            </div>
+            <div class="st-footnote">不会关闭任何正在用的软件。</div>
           </div>
         </div>
 
@@ -1386,35 +1634,37 @@
             <div class="st-row" data-search="Alt 当 Command ⌘ Alt+C 复制 Alt+V 粘贴 Alt+X 剪切 Alt+Z 撤销 Alt+A 全选 Alt+S 保存 Alt+F 查找 Alt+T 新标签页 Alt+W 关闭标签页 Alt+N 新建 Alt+Q 退出 Alt+H 隐藏 Alt+M 最小化 微信截图">
               <div>
                 <div class="st-row-label">Mac 键位（Alt 当 ⌘ 用）</div>
-                <div class="st-row-desc">Alt+C 复制、Alt+V 粘贴…</div>
+                <div class="st-row-desc">Alt+C 复制、Alt+V 粘贴…（游戏里不生效）</div>
               </div>
               <div id="sw-mackbd" class="mac-switch"></div>
             </div>
           </div>
           <div class="st-section">
-            <div class="st-section-title">打开功能</div>
+            <div class="st-section-title">常用操作与快捷键</div>
             <div class="st-group">
-              <div class="st-row" data-search="Spotlight 拼音首字母"><span class="st-row-label">聚焦搜索</span><span class="keys"><kbd>Alt</kbd><kbd>Space</kbd></span></div>
-              <div class="st-row"><span class="st-row-label">启动台</span><span class="keys"><kbd>F4</kbd><i>或</i><kbd>Alt</kbd><kbd>L</kbd></span></div>
-              <div class="st-row"><span class="st-row-label">调度中心</span><span class="keys"><kbd>F3</kbd><i>或</i><kbd>Ctrl</kbd><kbd>Alt</kbd><kbd>↑</kbd></span></div>
+              <div class="sc-grid">
+                <div class="sc-cell" data-search="全局呼出 收起 聚焦搜索 Spotlight"><span class="st-row-label">全局呼出 / 聚焦搜索</span><span class="keys"><kbd>Alt</kbd><i>+</i><kbd>Space</kbd></span></div>
+                <div class="sc-cell" data-search="网格翻页 浏览 启动台"><span class="st-row-label">启动台网格翻页浏览</span><span class="keys"><kbd>←</kbd><kbd>→</kbd></span></div>
+                <div class="sc-cell" data-search="启动台 Launchpad"><span class="st-row-label">全局呼出 / 收起启动台</span><span class="keys"><kbd>F4</kbd><i>/</i><kbd>Alt</kbd><kbd>L</kbd></span></div>
+                <div class="sc-cell" data-search="Dock 3D 窗口预览 切换 滚轮 Cover Flow"><span class="st-row-label">Dock 3D 窗口预览切换</span><span class="sc-hint">鼠标滚轮</span></div>
+                <div class="sc-cell" data-search="拼音 首字母 过滤 搜索"><span class="st-row-label">直接拼音首字母过滤</span><span class="keys"><kbd>A - Z</kbd></span></div>
+                <div class="sc-cell" data-search="台前调度 Stage Manager"><span class="st-row-label">开启 / 关闭台前调度</span><span class="keys"><kbd>Ctrl</kbd><kbd>Alt</kbd><kbd>S</kbd></span></div>
+                <div class="sc-cell" data-search="启动首个 匹配应用 Enter"><span class="st-row-label">启动首个匹配应用</span><span class="keys"><kbd>Enter</kbd></span></div>
+                <div class="sc-cell" data-search="应用 分组 管理 菜单 右键"><span class="st-row-label">应用与分组管理菜单</span><span class="sc-hint">鼠标右键</span></div>
+                <div class="sc-cell" data-search="清空输入 关闭界面 Esc"><span class="st-row-label">清空输入 / 关闭界面</span><span class="keys"><kbd>Esc</kbd></span></div>
+                <div class="sc-cell" data-search="空格 预览 QuickLook"><span class="st-row-label">空格键快速查看文件</span><span class="keys"><kbd>Space</kbd></span></div>
+              </div>
+            </div>
+          </div>
+          <div class="st-section">
+            <div class="st-section-title">窗口与系统面板</div>
+            <div class="st-group">
+              <div class="st-row"><span class="st-row-label">调度中心（全部窗口概览）</span><span class="keys"><kbd>F3</kbd><i>或</i><kbd>Ctrl</kbd><kbd>Alt</kbd><kbd>↑</kbd></span></div>
               <div class="st-row" data-search="Q 退出 H 隐藏 Alt Tab 切换"><span class="st-row-label">应用切换器</span><span class="keys"><kbd>Alt</kbd><kbd>Tab</kbd></span></div>
-              <div class="st-row"><span class="st-row-label">强制退出应用程序</span><span class="keys"><kbd>Ctrl</kbd><kbd>Alt</kbd><kbd>Esc</kbd></span></div>
-            </div>
-          </div>
-          <div class="st-section">
-            <div class="st-section-title">窗口</div>
-            <div class="st-group">
-              <div class="st-row"><span class="st-row-label">移到左半边 / 右半边</span><span class="keys"><kbd>Ctrl</kbd><kbd>Alt</kbd><kbd>←</kbd><i>/</i><kbd>→</kbd></span></div>
-              <div class="st-row"><span class="st-row-label">窗口居中</span><span class="keys"><kbd>Ctrl</kbd><kbd>Alt</kbd><kbd>↵</kbd></span></div>
-            </div>
-          </div>
-          <div class="st-section">
-            <div class="st-section-title">面板和其他</div>
-            <div class="st-group">
+              <div class="st-row"><span class="st-row-label">左半屏 / 右半屏 / 居中</span><span class="keys"><kbd>Ctrl</kbd><kbd>Alt</kbd><kbd>←</kbd><i>/</i><kbd>→</kbd><i>/</i><kbd>↵</kbd></span></div>
               <div class="st-row"><span class="st-row-label">展开 / 收起灵动岛</span><span class="keys"><kbd>Alt</kbd><kbd>I</kbd></span></div>
-              <div class="st-row"><span class="st-row-label">控制中心</span><span class="keys"><kbd>Ctrl</kbd><kbd>Alt</kbd><kbd>C</kbd></span></div>
-              <div class="st-row"><span class="st-row-label">通知中心</span><span class="keys"><kbd>Ctrl</kbd><kbd>Alt</kbd><kbd>N</kbd></span></div>
-              <div class="st-row"><span class="st-row-label">快速查看选中的文件</span><span class="keys"><kbd>Space</kbd></span></div>
+              <div class="st-row"><span class="st-row-label">控制中心 / 通知中心</span><span class="keys"><kbd>Ctrl</kbd><kbd>Alt</kbd><kbd>C</kbd><i>/</i><kbd>N</kbd></span></div>
+              <div class="st-row"><span class="st-row-label">强制退出应用程序</span><span class="keys"><kbd>Ctrl</kbd><kbd>Alt</kbd><kbd>Esc</kbd></span></div>
             </div>
           </div>
         </div>
@@ -1457,6 +1707,7 @@
       </div>
     </main>
   </div>
+  <script src="./i18n.js"></script>
   <script src="./settings.js"></script>
 </body>
 </html>

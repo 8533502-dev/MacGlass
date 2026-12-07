@@ -25,14 +25,28 @@ function currentVersion() {
   try { return JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version || ''; } catch { return ''; }
 }
 
-// 盖一个文件：被占用就把旧的改名挪开（下次启动 cleanupOldFiles 删）
+// 盖一个文件：Windows 杀毒软件常短时锁住 .mg-new / 目标文件，带重试并在全部失败时还原旧文件避免半残
 function putFile(target, data) {
   fs.mkdirSync(path.dirname(target), { recursive: true });
   const tmp = `${target}.mg-new`;
   fs.writeFileSync(tmp, data);
-  try { fs.renameSync(tmp, target); return; } catch { }
-  try { if (fs.existsSync(target)) fs.renameSync(target, `${target}${OLD_SUFFIX}${Date.now()}`); } catch { }
-  fs.renameSync(tmp, target);
+  const pause = new Int32Array(new SharedArrayBuffer(4));
+  let movedOld = '';
+  for (let i = 0; i < 8; i++) {
+    try { fs.renameSync(tmp, target); return; } catch { }
+    if (!movedOld && fs.existsSync(target)) {
+      const bak = `${target}${OLD_SUFFIX}${Date.now()}`;
+      try { fs.renameSync(target, bak); movedOld = bak; } catch { }
+    }
+    try { fs.renameSync(tmp, target); return; } catch (e) {
+      if (i === 7) {
+        if (movedOld && !fs.existsSync(target)) { try { fs.renameSync(movedOld, target); } catch { } }
+        try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch { }
+        throw e;
+      }
+      Atomics.wait(pause, 0, 0, 120 + i * 60);
+    }
+  }
 }
 
 // 把备份的旧版本放回去。成功返回旧版本号
@@ -65,23 +79,43 @@ function rollback(reason) {
 }
 
 function restartAfterRollback() {
-  try { app.relaunch(); } catch { }
+  try {
+    const args = process.argv.slice(1).filter((a) => a !== '--mg-after-update');
+    args.push('--mg-after-update');
+    app.relaunch({ args });
+  } catch { }
   app.exit(0);
 }
 
 // 调试启动（--inspect / 远程调试端口：开发、自动测试会强制结束进程）不计数，免得测试把版本退回去
 const debugging = process.argv.some((a) => /^--(inspect|remote-debugging-port)/.test(a)) || process.defaultApp;
 
+// 已经有实例在跑时，重复双击快捷方式绝不能修改 boot-guard.json 或误触发回滚（main.js 也会在拿不到锁时兜底还原）
+const hasRunningInstance = !debugging && !process.argv.includes('--mg-after-update') && !app.hasSingleInstanceLock() && (() => {
+  try {
+    const lock = app.requestSingleInstanceLock();
+    if (!lock) return true;
+    // 拿到锁继续运行：不释放，main.js 的 requestSingleInstanceLock 会返回 true（同进程可重入）
+    return false;
+  } catch { return false; }
+})();
+
 let state = null;
+let prevState = null;
 let rolledBack = false;
-if (userData && !debugging) {
+if (userData && !debugging && !hasRunningInstance) {
   const ver = currentVersion();
-  state = readJson(STATE()) || {};
+  prevState = readJson(STATE());
+  state = prevState ? { ...prevState } : {};
   if (state.version !== ver) state = { version: ver, fails: 0 };
   if (state.pending) state.fails = (state.fails || 0) + 1; // 上次启动没跑到 60 秒就没了，也没正常退出
   state.pending = true;
   state.startedAt = Date.now();
   writeJson(STATE(), state);
+  global.__mgBootGuardCancel = () => {
+    if (prevState) writeJson(STATE(), prevState);
+    else writeJson(STATE(), { version: ver, fails: 0, pending: false });
+  };
   if (state.fails >= MAX_FAILS) {
     try { rolledBack = Boolean(rollback(`连续 ${state.fails} 次启动后没能正常运行`)); } catch (e) { log('rollback failed: ' + (e && e.message)); }
     if (rolledBack) restartAfterRollback();

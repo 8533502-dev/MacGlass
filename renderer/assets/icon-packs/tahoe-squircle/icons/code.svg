@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <defs>
+    <clipPath id="sq"><rect width="256" height="256" rx="58" ry="58"/></clipPath>
+    <radialGradient id="macBloom" cx="50%" cy="6%" r="72%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.26"/>
+      <stop offset="48%" stop-color="#FFFFFF" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="macRim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="rgba(255,255,255,0.46)"/>
+      <stop offset="35%" stop-color="rgba(255,255,255,0.08)"/>
+      <stop offset="75%" stop-color="rgba(0,0,0,0.04)"/>
+      <stop offset="100%" stop-color="rgba(255,255,255,0.14)"/>
+    </linearGradient>
+    <filter id="ds" x="-20%" y="-20%" width="140%" height="145%">
+      <feDropShadow dx="0" dy="8" stdDeviation="7" flood-color="#000000" flood-opacity="0.28"/>
+    </filter>
+    <filter id="dsSm" x="-20%" y="-20%" width="140%" height="145%">
+      <feDropShadow dx="0" dy="4" stdDeviation="4" flood-color="#000000" flood-opacity="0.24"/>
+    </filter>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#1F293B"/><stop offset="52%" stop-color="#141A27"/><stop offset="100%" stop-color="#0C1018"/></linearGradient>
+          <linearGradient id="vs1" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#4CC9FF"/><stop offset="100%" stop-color="#007ACC"/></linearGradient>
+          <linearGradient id="vs2" x1="0" y1="1" x2="1" y2="0"><stop offset="0%" stop-color="#0065A9"/><stop offset="100%" stop-color="#1F9CF0"/></linearGradient>
+  </defs>
+  <g clip-path="url(#sq)">
+    <rect width="256" height="256" fill="url(#bg)"/>
+    <rect width="256" height="256" fill="url(#macBloom)"/>
+    
+          <g filter="url(#ds)">
+            <path d="M168 50 L204 68 V188 L168 206 V50 Z" fill="#29B6F6"/>
+            <path d="M56 154 L168 50 V94 L82 174 L56 154 Z" fill="url(#vs1)"/>
+            <path d="M56 102 L168 206 V162 L82 82 L56 102 Z" fill="url(#vs2)"/>
+            <path d="M56 102 L82 128 L56 154 L46 138 V118 Z" fill="#0A84FF"/>
+          </g>
+    <rect x="1.5" y="1.5" width="253" height="253" rx="56.5" ry="56.5" fill="none" stroke="url(#macRim)" stroke-width="3"/>
+  </g>
+</svg>

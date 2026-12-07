@@ -84,10 +84,12 @@ async function refreshList() {
   let wins = [];
   let trays = [];
   try {
-    [wins, trays] = await Promise.all([
+    const [rw, rt] = await Promise.allSettled([
       window.macShell.listWindows(),
       window.macShell.listTrayApps(),
     ]);
+    wins = rw.status === 'fulfilled' && Array.isArray(rw.value) ? rw.value : [];
+    trays = rt.status === 'fulfilled' && Array.isArray(rt.value) ? rt.value : [];
   } catch { }
   const prevKey = keyOf(apps[selectedIdx]);
   const map = new Map();
@@ -136,12 +138,15 @@ async function killSelected() {
   const target = apps[selectedIdx];
   closeSheet();
   if (!target) return;
-  if (target.pid) {
-    await window.macShell.killPid(target.pid);
-  } else if (target.hwnd) {
-    await window.macShell.closeWindow(target.hwnd);
-  }
-  apps.splice(selectedIdx, 1);
+  try {
+    if (target.pid) {
+      await window.macShell.killPid(target.pid);
+    } else if (target.hwnd) {
+      await window.macShell.closeWindow(target.hwnd);
+    }
+  } catch { }
+  const idx = apps.indexOf(target);
+  if (idx >= 0) apps.splice(idx, 1);
   if (selectedIdx >= apps.length) selectedIdx = Math.max(0, apps.length - 1);
   render();
   setTimeout(refreshList, 900);
@@ -201,6 +206,7 @@ window.macShell.onForceQuitOpen(() => {
   selectedIdx = 0;
   apps = [];
   closeSheet();
+  render();
   refreshList();
   startAutoRefresh();
 });

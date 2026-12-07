@@ -92,8 +92,9 @@ function playOpen() {
 winEl.addEventListener('animationend', () => winEl.classList.remove('opening'));
 
 function docIconSvg(ext) {
-  const label = (ext || '').replace('.', '').toUpperCase().slice(0, 5);
-  return `<svg class="ql-big-ico" viewBox="0 0 128 128"><use href="#i-doc"/>${label ? `<text x="63" y="96" text-anchor="middle" font-size="${label.length > 3 ? 15 : 18}" font-weight="700" fill="#8e8e93" font-family="Inter MG, Segoe UI, sans-serif">${label}</text>` : ''}</svg>`;
+  const raw = (ext || '').replace('.', '').toUpperCase().slice(0, 5);
+  const label = raw.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  return `<svg class="ql-big-ico" viewBox="0 0 128 128"><use href="#i-doc"/>${label ? `<text x="63" y="96" text-anchor="middle" font-size="${raw.length > 3 ? 15 : 18}" font-weight="700" fill="#8e8e93" font-family="Inter MG, Segoe UI, sans-serif">${label}</text>` : ''}</svg>`;
 }
 
 function setZoomEnabled(on) {
@@ -125,7 +126,7 @@ function renderPreview(data) {
       if (/\.(png|gif|webp|svg|ico)$/i.test(data.name || '')) img.classList.add('checker');
       titleEl.title = `${data.name} — ${img.naturalWidth} × ${img.naturalHeight} · ${formatBytes(data.size)}`;
     };
-    img.onerror = () => renderInfo(data, dateStr);
+    img.onerror = () => { setZoomEnabled(false); zoomBtn.onclick = null; renderInfo(data, dateStr); };
     // 点一下按实际像素查看（再点回到合适大小），和 macOS 预览窗口一样
     const toggleZoom = (ev) => {
       const zoomed = !wrap.classList.contains('zoomed');
@@ -148,6 +149,7 @@ function renderPreview(data) {
     vid.src = data.fileUrl;
     vid.controls = true;
     vid.autoplay = true;
+    vid.onerror = () => renderInfo(data, dateStr);
     bodyEl.appendChild(vid);
   } else if (data.kind === 'audio') {
     bodyEl.classList.add('pad');
@@ -160,6 +162,7 @@ function renderPreview(data) {
     aud.src = data.fileUrl;
     aud.controls = true;
     aud.autoplay = true;
+    aud.onerror = () => renderInfo(data, dateStr);
     box.appendChild(aud);
     bodyEl.appendChild(box);
   } else if (data.kind === 'pdf') {

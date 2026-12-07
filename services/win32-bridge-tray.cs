@@ -86,7 +86,7 @@ namespace MacGlassBridge
 
             const uint WM_DESTROY = 0x0002, WM_CLOSE = 0x0010, WM_WINDOWPOSCHANGING = 0x0046, WM_COPYDATA = 0x004A;
             const uint WM_COMMAND = 0x0111, WM_TIMER = 0x0113, WM_CONTEXTMENU = 0x007B, WM_APP_INBOX = 0x8000 + 41, WM_APP_MENU = 0x8000 + 42;
-            const uint WM_LBUTTONDOWN = 0x0201, WM_LBUTTONUP = 0x0202, WM_LBUTTONDBLCLK = 0x0203, WM_RBUTTONDOWN = 0x0204, WM_RBUTTONUP = 0x0205;
+            const uint WM_MOUSEMOVE = 0x0200, WM_LBUTTONDOWN = 0x0201, WM_LBUTTONUP = 0x0202, WM_LBUTTONDBLCLK = 0x0203, WM_RBUTTONDOWN = 0x0204, WM_RBUTTONUP = 0x0205;
             const uint NIN_SELECT = 0x0400;
             const uint NIM_ADD = 0, NIM_MODIFY = 1, NIM_DELETE = 2, NIM_SETFOCUS = 3, NIM_SETVERSION = 4;
             const uint NIF_MESSAGE = 0x1, NIF_ICON = 0x2, NIF_TIP = 0x4, NIF_STATE = 0x8, NIF_GUID = 0x20;
@@ -96,6 +96,7 @@ namespace MacGlassBridge
             const uint WS_POPUP = 0x80000000;
             const uint WS_EX_TOPMOST = 0x8, WS_EX_TRANSPARENT = 0x20, WS_EX_TOOLWINDOW = 0x80, WS_EX_LAYERED = 0x80000, WS_EX_NOACTIVATE = 0x08000000;
             static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+            static readonly IntPtr HWND_MESSAGE = new IntPtr(-3);
             static readonly IntPtr HWND_BROADCAST = new IntPtr(0xffff);
             const int TIMER_TOPMOST = 1, TIMER_FLUSH = 2, TIMER_HOUSEKEEP = 3, TIMER_REBROADCAST = 4, TIMER_SESSION = 5, TIMER_PARKED = 6, TIMER_NATIVEWATCH = 7;
 
@@ -118,6 +119,7 @@ namespace MacGlassBridge
             static long seqCounter;
             static readonly Dictionary<string, TIcon> icons = new Dictionary<string, TIcon>();
             static readonly Dictionary<string, int[]> rects = new Dictionary<string, int[]>();
+            static readonly HashSet<string> modifyNudged = new HashSet<string>();
             static readonly System.Collections.Concurrent.ConcurrentQueue<string> inbox = new System.Collections.Concurrent.ConcurrentQueue<string>();
             static bool flushPending;
             static string lastOutput = "";
@@ -176,8 +178,9 @@ namespace MacGlassBridge
                 StartWatchers(parentPid);
                 RecoverMenuAnim();
                 Emit("{\"event\":\"ready\"}");
-                // 让已经在运行的应用把图标重新加一遍（这次会加到我们这里）
+                // 让已经在运行的应用把图标重新加一遍（这次会加到我们这里）；2 秒后再补扫一次，防止启动瞬间 Z 序竞争或慢启应用漏报
                 BroadcastTaskbarCreated();
+                SetTimer(hwnd, new IntPtr(TIMER_REBROADCAST), 2000, IntPtr.Zero);
                 ScheduleFlush();
 
                 MSG m;
@@ -286,6 +289,21 @@ namespace MacGlassBridge
             {
                 lastBroadcast = DateTime.UtcNow;
                 PostMessageW(HWND_BROADCAST, msgTaskbarCreated, IntPtr.Zero, IntPtr.Zero);
+                // Win32 的 HWND_BROADCAST 只投递给顶层窗口，不会投递给 HWND_MESSAGE（消息专用窗口）；
+                // Electron / Chromium / Tauri（Clash Verge）/ Qt6（微信 4.x）/ 抖音托盘等常把托盘回调挂在 HWND_MESSAGE 窗口上，必须逐个补发
+                try
+                {
+                    IntPtr cur = IntPtr.Zero;
+                    int guard = 0;
+                    while ((cur = FindWindowExW(HWND_MESSAGE, cur, null, null)) != IntPtr.Zero && guard++ < 8192)
+                    {
+                        uint pid;
+                        GetWindowThreadProcessId(cur, out pid);
+                        if (pid == 0 || pid == (uint)selfPid || (macGlassPid > 0 && pid == (uint)macGlassPid)) continue;
+                        PostMessageW(cur, msgTaskbarCreated, IntPtr.Zero, IntPtr.Zero);
+                    }
+                }
+                catch { }
             }
 
             static void ScheduleFlush()
@@ -412,7 +430,7 @@ namespace MacGlassBridge
                     {
                         var withIcon = new HashSet<uint>();
                         foreach (var kv in icons) withIcon.Add(kv.Value.Pid);
-                        NewProcNudge.Tick(withIcon, msgTaskbarCreated);
+                        NewProcNudge.Tick(withIcon, msgTaskbarCreated, (uint)Math.Max(0, macGlassPid));
                     }
                     catch { }
                     try { ChildKeeper.Check(); } catch { }
@@ -500,6 +518,7 @@ namespace MacGlassBridge
                     if (ic == null) return false;
                     icons.Remove(id);
                     rects.Remove(id);
+                    modifyNudged.Remove(id);
                     ScheduleFlush();
                     return true;
                 }
@@ -514,16 +533,20 @@ namespace MacGlassBridge
                 if (nim != NIM_ADD && nim != NIM_MODIFY) return false;
                 if (ic == null)
                 {
-                    // 修改一个我们没见过的图标（我们启动前加的、又不响应 TaskbarCreated）：带了图标就当新加
-                    if (nim == NIM_MODIFY && ((flags & NIF_ICON) == 0 || hIcon == 0)) return false;
+                    // 修改一个我们没见过的图标（我们启动前加的、或漏收了初始 NIM_ADD）：只要窗口有效就立刻纳管，
+                    // 并主动向该窗口补发一次 TaskbarCreated 让它把完整图标和回调重报上来（即使不响应也会用主程序图标兜底显示）
+                    if (nim == NIM_MODIFY && (wnd == 0 || !IsWindow(new IntPtr(unchecked((int)wnd))))) return false;
                     ic = new TIcon { Id = id, Guid = guid, Seq = ++seqCounter };
                     icons[id] = ic;
+                    if (nim == NIM_MODIFY && wnd != 0 && msgTaskbarCreated != 0 && modifyNudged.Add(id))
+                        PostMessageW(new IntPtr(unchecked((int)wnd)), msgTaskbarCreated, IntPtr.Zero, IntPtr.Zero);
                 }
-                // 重复 NIM_ADD（资源管理器重启后应用重新加）：按新数据更新
+                // 重复 NIM_ADD（资源管理器重启或应用重新注册）：按 Win32 语义默认恢复可见，再以本条 NIF_STATE 为准
+                if (nim == NIM_ADD) ic.Hidden = false;
                 if (wnd != 0) ic.HWnd = wnd;
                 ic.Uid = uid;
                 uint pid;
-                GetWindowThreadProcessId(new IntPtr((int)ic.HWnd), out pid);
+                GetWindowThreadProcessId(new IntPtr(unchecked((int)ic.HWnd)), out pid);
                 ic.Pid = pid;
                 if ((flags & NIF_MESSAGE) != 0) ic.Callback = callback;
                 if ((flags & NIF_TIP) != 0) ic.Tip = ReadStr(p, B + 24, 128, cb);
@@ -537,6 +560,11 @@ namespace MacGlassBridge
                     // 应用发完常常马上 DestroyIcon，必须现在就画成 PNG
                     string png = IconToPng(new IntPtr(hIcon), pid);
                     if (png.Length > 0) ic.Png = png;
+                }
+                if (string.IsNullOrEmpty(ic.Png) && pid != 0)
+                {
+                    string exePng = HiResIcon.FromExePng(pid);
+                    if (exePng.Length > 0) ic.Png = exePng;
                 }
                 ScheduleFlush();
                 return true;
@@ -637,6 +665,7 @@ namespace MacGlassBridge
                         { "png", ic.Png ?? "" },
                         { "version", ic.Version },
                         { "hidden", ic.Hidden },
+                        { "hasCallback", ic.Callback != 0 },
                         { "guid", ic.Guid == Guid.Empty ? "" : ic.Guid.ToString() },
                     });
                 }
@@ -665,8 +694,9 @@ namespace MacGlassBridge
                     int x = cmd.ContainsKey("x") ? ToInt(cmd["x"]) : 0;
                     int y = cmd.ContainsKey("y") ? ToInt(cmd["y"]) : 0;
                     int ax = cmd.ContainsKey("ax") ? ToInt(cmd["ax"]) : x;
+                    bool wake = cmd.ContainsKey("wake") && Convert.ToBoolean(cmd["wake"]);
                     TIcon ic;
-                    if (icons.TryGetValue(id, out ic)) Click(ic, button, x, y, ax);
+                    if (icons.TryGetValue(id, out ic)) Click(ic, button, x, y, ax, wake);
                 }
                 else if (c == "prune")
                 {
@@ -748,26 +778,49 @@ namespace MacGlassBridge
                 ClickNow(pc.Ic, pc.Button, pc.X, pc.Y, pc.AnchorLeft);
             }
 
-            static void Click(TIcon ic, string button, int x, int y, int anchorLeft)
+            static void Click(TIcon ic, string button, int x, int y, int anchorLeft, bool wake = false)
             {
                 if (pendingClick != null) FlushPendingClick(true);
-                if (menuSkinEnabled && button == "right" && OldMenuStillOpen())
+                if (!wake && menuSkinEnabled && button == "right" && OldMenuStillOpen())
                 {
                     pendingClick = new PendingClick { Ic = ic, Button = button, X = x, Y = y, AnchorLeft = anchorLeft, At = DateTime.UtcNow };
                     SetTimer(hwnd, new IntPtr(TIMER_PARKED), 10, IntPtr.Zero);
                     return;
                 }
-                ClickNow(ic, button, x, y, anchorLeft);
+                ClickNow(ic, button, x, y, anchorLeft, wake);
             }
 
             static long clickTick;
-            static void ClickNow(TIcon ic, string button, int x, int y, int anchorLeft)
+            static void ClickNow(TIcon ic, string button, int x, int y, int anchorLeft, bool wake = false)
             {
                 clickTick = hideClock.ElapsedTicks;
-                IntPtr target = new IntPtr((int)ic.HWnd);
+                IntPtr target = new IntPtr(unchecked((int)ic.HWnd));
                 if (!IsWindow(target) || ic.Callback == 0)
                 {
-                    Emit(Json.Serialize(new Dictionary<string, object> { { "event", "menu-none" }, { "id", ic.Id }, { "button", button } }));
+                    if (!wake) Emit(Json.Serialize(new Dictionary<string, object> { { "event", "menu-none" }, { "id", ic.Id }, { "button", button } }));
+                    return;
+                }
+                // Dock / 唤醒路径（wake=true）：纯净触发应用自己显示主窗口，不启动 700ms 菜单换皮钩子、不抢回前台焦点；
+                // 使用与 Windows 资源管理器一致的 PostMessageW 投递到目标消息队列（WeGame / GameViewer / DirectUI / Qt 等在 GetMessage 循环里处理）
+                if (wake)
+                {
+                    GrantForeground(ic, target);
+                    x = anchorLeft;
+                    SendPost(ic, WM_MOUSEMOVE, x, y);
+                    if (button == "double")
+                    {
+                        SendPost(ic, WM_LBUTTONDOWN, x, y);
+                        SendPost(ic, WM_LBUTTONUP, x, y);
+                        Thread.Sleep(40);
+                        SendPost(ic, WM_LBUTTONDBLCLK, x, y);
+                        SendPost(ic, WM_LBUTTONUP, x, y);
+                    }
+                    else
+                    {
+                        SendPost(ic, WM_LBUTTONDOWN, x, y);
+                        SendPost(ic, WM_LBUTTONUP, x, y);
+                        if (ic.Version >= 3) SendPost(ic, NIN_SELECT, x, y);
+                    }
                     return;
                 }
                 if (menuSkinEnabled && AdoptOpenNativeMenu(ic, button, anchorLeft, y)) return;
@@ -808,9 +861,9 @@ namespace MacGlassBridge
                 }
                 else if (button == "double")
                 {
-                    Send(ic, WM_LBUTTONDBLCLK, x, y);
-                    Send(ic, WM_LBUTTONUP, x, y);
-                    if (ic.Version >= 3) Send(ic, NIN_SELECT, x, y);
+                    SendPost(ic, WM_MOUSEMOVE, x, y);
+                    SendPost(ic, WM_LBUTTONDBLCLK, x, y);
+                    SendPost(ic, WM_LBUTTONUP, x, y);
                 }
                 else
                 {
@@ -873,9 +926,18 @@ namespace MacGlassBridge
                 }
             }
 
+            static void SendPost(TIcon ic, uint mouseMsg, int x, int y)
+            {
+                IntPtr target = new IntPtr(ic.HWnd);
+                if (ic.Version >= 4)
+                    PostMessageW(target, ic.Callback, MakeLParam(x, y), MakeLParam((int)mouseMsg, (int)ic.Uid));
+                else
+                    PostMessageW(target, ic.Callback, new IntPtr((int)ic.Uid), new IntPtr((int)mouseMsg));
+            }
+
             static void Send(TIcon ic, uint mouseMsg, int x, int y)
             {
-                IntPtr target = new IntPtr((int)ic.HWnd);
+                IntPtr target = new IntPtr(ic.HWnd);
                 if (ic.Version >= 4)
                     SendNotifyMessageW(target, ic.Callback, MakeLParam(x, y), MakeLParam((int)mouseMsg, (int)ic.Uid));
                 else

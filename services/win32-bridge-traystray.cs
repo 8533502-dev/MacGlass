@@ -50,34 +50,41 @@ namespace MacGlassBridge
                 }
             }
 
-            // 新启动的程序：启动后 3 秒、10 秒各提醒一次「任务栏重建了」（只发给它自己的窗口），它就会把托盘图标重新登记到我们这里。
-            // 抖音、Wallpaper Engine 这类程序启动时登记图标的那一下有时落到了资源管理器的任务栏上，之后再也不会自己来登记，右上角就一直没有它
+            // 新启动或启动前已在运行但漏报图标的程序：按 3s / 10s / 20s 温和补发「任务栏重建了」（覆盖顶层窗口 + HWND_MESSAGE 消息窗口），
+            // 只要该进程已经登记了托盘图标就立刻跳过。根治微信 4.x / Clash Verge / WeGame / 抖音 / Electron / Steam 等启动或重连后右上角不显示的问题
             static class NewProcNudge
             {
+                static readonly IntPtr HWND_MESSAGE = new IntPtr(-3);
                 delegate bool EnumProc(IntPtr h, IntPtr l);
                 [DllImport("user32.dll", EntryPoint = "EnumWindows")] static extern bool NpEnum(EnumProc cb, IntPtr l);
+                [DllImport("user32.dll", EntryPoint = "FindWindowExW", CharSet = CharSet.Unicode)] static extern IntPtr NpFindEx(IntPtr parent, IntPtr after, string cls, string name);
                 [DllImport("user32.dll", EntryPoint = "GetWindowThreadProcessId")] static extern uint NpPid(IntPtr h, out uint pid);
                 [DllImport("user32.dll", EntryPoint = "PostMessageW")] static extern bool NpPost(IntPtr h, uint m, IntPtr w, IntPtr l);
 
                 static readonly Dictionary<uint, DateTime> firstSeen = new Dictionary<uint, DateTime>();
                 static readonly Dictionary<uint, int> nudged = new Dictionary<uint, int>();
-                static bool primed;
                 static readonly uint selfPid = (uint)System.Diagnostics.Process.GetCurrentProcess().Id;
 
-                public static void Tick(HashSet<uint> withIcon, uint msg)
+                static void Collect(Dictionary<uint, List<IntPtr>> wins, IntPtr h, uint macPid)
+                {
+                    uint p;
+                    NpPid(h, out p);
+                    if (p == 0 || p == selfPid || (macPid != 0 && p == macPid)) return;
+                    List<IntPtr> list;
+                    if (!wins.TryGetValue(p, out list)) { list = new List<IntPtr>(); wins[p] = list; }
+                    if (list.Count < 96) list.Add(h);
+                }
+
+                public static void Tick(HashSet<uint> withIcon, uint msg, uint macPid = 0)
                 {
                     if (msg == 0) return;
                     var wins = new Dictionary<uint, List<IntPtr>>();
-                    NpEnum((h, l) =>
-                    {
-                        uint p;
-                        NpPid(h, out p);
-                        if (p == 0 || p == selfPid) return true;
-                        List<IntPtr> list;
-                        if (!wins.TryGetValue(p, out list)) { list = new List<IntPtr>(); wins[p] = list; }
-                        if (list.Count < 64) list.Add(h);
-                        return true;
-                    }, IntPtr.Zero);
+                    // 先收 HWND_MESSAGE（大量现代托盘软件的回调窗在这里，避免被同一进程几十个顶层窗挤出上限）
+                    IntPtr cur = IntPtr.Zero;
+                    int guard = 0;
+                    while ((cur = NpFindEx(HWND_MESSAGE, cur, null, null)) != IntPtr.Zero && guard++ < 8192)
+                        Collect(wins, cur, macPid);
+                    NpEnum((h, l) => { Collect(wins, h, macPid); return true; }, IntPtr.Zero);
                     var now = DateTime.UtcNow;
                     // 已经退出的进程忘掉
                     var gone = new List<uint>();
@@ -87,22 +94,19 @@ namespace MacGlassBridge
                     {
                         if (!firstSeen.ContainsKey(kv.Key))
                         {
-                            // 第一次扫到的（我们启动前就在的）：启动时已经整体广播过，不再单独提醒
-                            firstSeen[kv.Key] = primed ? now : DateTime.MinValue;
+                            firstSeen[kv.Key] = now;
                             continue;
                         }
-                        DateTime t0 = firstSeen[kv.Key];
-                        if (t0 == DateTime.MinValue || withIcon.Contains(kv.Key)) continue;
+                        if (withIcon.Contains(kv.Key)) continue;
                         int n;
                         nudged.TryGetValue(kv.Key, out n);
-                        double age = (now - t0).TotalSeconds;
-                        if ((n == 0 && age >= 3) || (n == 1 && age >= 10))
+                        double age = (now - firstSeen[kv.Key]).TotalSeconds;
+                        if ((n == 0 && age >= 3) || (n == 1 && age >= 10) || (n == 2 && age >= 20))
                         {
                             nudged[kv.Key] = n + 1;
                             foreach (var h in kv.Value) NpPost(h, msg, IntPtr.Zero, IntPtr.Zero);
                         }
                     }
-                    primed = true;
                 }
             }
         }

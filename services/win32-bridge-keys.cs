@@ -235,6 +235,13 @@ namespace MacGlassBridge
             }
         }
 
+        static string kSelfName;
+        static bool IsMacGlassProcName(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return false;
+            if (kSelfName == null) { try { kSelfName = keysParentPid > 0 ? (GetProcInfo((uint)keysParentPid).Name ?? "") : ""; } catch { kSelfName = ""; } }
+            return (kSelfName.Length > 0 && string.Equals(name, kSelfName, StringComparison.OrdinalIgnoreCase)) || string.Equals(name, "MacGlass Shell", StringComparison.OrdinalIgnoreCase);
+        }
         static string ForegroundProcName(out IntPtr fg, out uint pid)
         {
             fg = GetForegroundWindow();
@@ -242,6 +249,12 @@ namespace MacGlassBridge
             if (fg == IntPtr.Zero) return "";
             GetWindowThreadProcessId(fg, out pid);
             try { return GetProcInfo(pid).Name ?? ""; } catch { return ""; }
+        }
+
+        static bool IsGameFullscreenNow(IntPtr fg, string pname)
+        {
+            if (fg == IntPtr.Zero || IsMacGlassProcName(pname)) return false;
+            try { return IsForegroundFullscreen(fg, keysParentPid); } catch { return false; }
         }
 
         static IntPtr KeysHookProc(int nCode, IntPtr wParam, IntPtr lParam)
@@ -262,6 +275,8 @@ namespace MacGlassBridge
                 int msg = wParam.ToInt32();
                 bool down = msg == 0x100 || msg == 0x104;
                 bool up = msg == 0x101 || msg == 0x105;
+                // 按着 Win 时按了别的键（Shift、Ctrl、Alt 也算）：松开 Win 就不是「单按 Win」。要放在修饰键处理前面——它们处理完就直接返回了
+                if (down && vk != 0x5B && vk != 0x5C) kWinTap = false;
 
                 // 修饰键状态
                 if (vk == 0xA4 || vk == 0xA5 || vk == 0x12)
@@ -285,7 +300,6 @@ namespace MacGlassBridge
                 }
                 if (vk == 0xA2 || vk == 0xA3 || vk == 0x11) { if (down) kCtrl = true; if (up) kCtrl = false; return CallNextHookEx(keysHook, nCode, wParam, lParam); }
                 if (vk == 0xA0 || vk == 0xA1 || vk == 0x10) { if (down) kShift = true; if (up) kShift = false; return CallNextHookEx(keysHook, nCode, wParam, lParam); }
-                if (down && vk != 0x5B && vk != 0x5C) kWinTap = false;
                 if (vk == 0x5B || vk == 0x5C)
                 {
                     if (down) { if (!kWin) kWinTap = true; kWin = true; }
@@ -298,7 +312,8 @@ namespace MacGlassBridge
                         bool tap = kWinTap && !kAlt && !kCtrl && !kShift;
                         kWinTap = false;
                         IntPtr fgW; uint pidW;
-                        if (tap && !keyPassthroughApps.Contains(ForegroundProcName(out fgW, out pidW)))
+                        string fgNameW = ForegroundProcName(out fgW, out pidW);
+                        if (tap && !keyPassthroughApps.Contains(fgNameW) && !IsGameFullscreenNow(fgW, fgNameW))
                         {
                             int wvk = vk;
                             keyWork.Add(() =>
@@ -345,8 +360,11 @@ namespace MacGlassBridge
                 // 远程桌面、虚拟机在前台时原样给它们
                 if (vk == 'D' && kWin && !kAlt && !kCtrl && !kShift)
                 {
+                    // 按住不放时的自动重复：已经处理过这一下了，吞掉不再发（以前每个重复都切一次，按久了窗口一会儿收一会儿回来）
+                    if (down && kSwallowed.Contains(vk)) return new IntPtr(1);
                     IntPtr fgD; uint pidD;
-                    if (!keyPassthroughApps.Contains(ForegroundProcName(out fgD, out pidD)))
+                    string fgNameD = ForegroundProcName(out fgD, out pidD);
+                    if (!keyPassthroughApps.Contains(fgNameD) && !IsGameFullscreenNow(fgD, fgNameD))
                     {
                         kSwallowed.Add(vk);
                         keyWork.Add(() =>
@@ -364,10 +382,12 @@ namespace MacGlassBridge
                 if (vk == 0x09 && kAlt && !kCtrl && !kWin)
                 {
                     IntPtr fgT; uint pidT;
-                    if (keyPassthroughApps.Contains(ForegroundProcName(out fgT, out pidT))) return CallNextHookEx(keysHook, nCode, wParam, lParam);
-                    // 独占全屏的游戏（D3D 独占）：我们的切换器盖不上去，交给 Windows 自带的（它会正常把游戏切到后台）
-                    int qunsT = 0;
-                    try { if (SHQueryUserNotificationState(out qunsT) == 0 && qunsT == 3) return CallNextHookEx(keysHook, nCode, wParam, lParam); } catch { }
+                    string fgNameT = ForegroundProcName(out fgT, out pidT);
+                    if (keyPassthroughApps.Contains(fgNameT)) return CallNextHookEx(keysHook, nCode, wParam, lParam);
+                    // 全屏的游戏 / 应用（独占全屏、无边框全屏、把鼠标锁在自己窗口里的）：交给 Windows 自带的切换，它会正常把游戏切到后台。
+                    // 我们的切换器盖在全屏游戏上，游戏常把「松开 Alt」吃掉，切换器就卡在屏幕上（2026-12-04 凌晨日志：Steam 游戏里连着卡了 14 次）
+                    // MacGlass 自己铺满屏的界面（启动台、调度中心）不算：子进程和主进程是同一个 exe
+                    try { if (!IsMacGlassProcName(fgNameT) && IsForegroundFullscreen(fgT, keysParentPid)) return CallNextHookEx(keysHook, nCode, wParam, lParam); } catch { }
                     swActive = true;
                     swFellBack = false;
                     swAcked = false;
@@ -389,6 +409,8 @@ namespace MacGlassBridge
                         keyWork.Add(() =>
                         {
                             if (swAcked || sess != swSession || !swActive || !kAlt) return;
+                            // 二次确认物理 Alt 仍按下，避免用户在 600ms 临界点刚松手导致补发悬空 Alt DOWN 卡键
+                            if ((GetAsyncKeyState(0x12) & 0x8000) == 0) return;
                             // MacGlass 没反应：把 Alt 按回去、补一个 Tab，让 Windows 自带的切换出来，松开 Alt 照常切
                             swFellBack = true;
                             kAltSuppressed = false;
@@ -406,7 +428,8 @@ namespace MacGlassBridge
                 if (kCtrl && !kAlt && !kShift && !kWin && (vk == 0x26 || vk == 0x28))
                 {
                     IntPtr fg0; uint pid0;
-                    if (keyPassthroughApps.Contains(ForegroundProcName(out fg0, out pid0))) return CallNextHookEx(keysHook, nCode, wParam, lParam);
+                    string fgName0 = ForegroundProcName(out fg0, out pid0);
+                    if (keyPassthroughApps.Contains(fgName0) || IsGameFullscreenNow(fg0, fgName0)) return CallNextHookEx(keysHook, nCode, wParam, lParam);
                     if (!kSwallowed.Contains(vk))
                     {
                         string ev = vk == 0x26 ? "mission-control" : "app-expose";
@@ -425,7 +448,8 @@ namespace MacGlassBridge
 
                 IntPtr fg; uint pid;
                 string pname = ForegroundProcName(out fg, out pid);
-                if (keyPassthroughApps.Contains(pname)) return PassWithAlt(vk, nCode, wParam, lParam);
+                // 全屏游戏里（如英雄联盟 Alt+Q/W/E/R 自我施法）完全放行原生键位，绝不触发 Mac ⌘Q 退出 / ⌘W 关闭 / ⌘M 最小化
+                if (keyPassthroughApps.Contains(pname) || IsGameFullscreenNow(fg, pname)) return PassWithAlt(vk, nCode, wParam, lParam);
 
                 bool repeat = kSwallowed.Contains(vk);
                 kSwallowed.Add(vk);
@@ -532,7 +556,7 @@ namespace MacGlassBridge
                     LockWorkStation();
                     break;
                 case "minimize":
-                    if (!own && fg != IntPtr.Zero && !IsShellWindow(fg)) ShowWindow(GetAncestor(fg, 2 /* GA_ROOT */), 6 /* SW_MINIMIZE */);
+                    if (!own && fg != IntPtr.Zero && !IsShellWindow(fg)) KeysShowWindowAsync(GetAncestor(fg, 2 /* GA_ROOT */), 6 /* SW_MINIMIZE */);
                     break;
                 case "hide":
                     // 先告诉 MacGlass 这些窗口是「隐藏」（不播最小化动画、不进程序坞右边的缩略图），再收起来
@@ -542,7 +566,7 @@ namespace MacGlassBridge
                         var ids = new System.Text.StringBuilder();
                         foreach (var w in hw) { if (ids.Length > 0) ids.Append(','); ids.Append(w.ToInt64()); }
                         KeysEmit("{\"event\":\"key\",\"action\":\"hiding:" + ids + "\"}");
-                        foreach (var w in hw) ShowWindow(w, w == GetAncestor(fg, 2) ? 6 : 7 /* SW_SHOWMINNOACTIVE */);
+                        foreach (var w in hw) KeysShowWindowAsync(w, w == GetAncestor(fg, 2) ? 6 : 7 /* SW_SHOWMINNOACTIVE */);
                     }
                     break;
                 case "quit":
@@ -552,6 +576,9 @@ namespace MacGlassBridge
                     break;
             }
         }
+
+        [DllImport("user32.dll", EntryPoint = "ShowWindowAsync")]
+        static extern bool KeysShowWindowAsync(IntPtr hWnd, int nCmdShow);
 
         static bool IsShellWindow(IntPtr hWnd)
         {

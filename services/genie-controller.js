@@ -16,6 +16,10 @@ function createGenieController({ getWindows, screen, win32, store, getScale, ref
   const handledAt = new Map(); // hwnd -> ts，防止 Dock 点的最小化又被系统最小化事件再播一遍
   let animGuard = null;
   let clearTimer = null;
+  let parkTimer = null;
+  let prewarmParkTimer = null;
+  let parkedState = true;
+  let unparkedAt = 0;
 
   const win = (name) => {
     const w = getWindows()[name];
@@ -107,9 +111,24 @@ function createGenieController({ getWindows, screen, win32, store, getScale, ref
     if (!g || g.isDestroyed()) return;
     g.setBounds(parkRectFor(d));
     if (!g.isVisible()) g.showInactive();
+    parkedState = true;
   }
   function parkAll() {
     for (const { g, d } of genieWins()) parkOne(g, d);
+  }
+  function unparkWin(g, d) {
+    if (!g || g.isDestroyed()) return false;
+    const wasParked = parkedState;
+    if (wasParked) {
+      g.setBounds({ x: d.bounds.x, y: d.bounds.y, width: d.bounds.width, height: d.bounds.height });
+      if (!g.isVisible()) g.showInactive();
+      parkedState = false;
+      unparkedAt = Date.now();
+    } else if (!g.isVisible()) {
+      g.showInactive();
+      unparkedAt = Date.now();
+    }
+    return wasParked;
   }
 
   // DIP ↔ 物理像素（按点所在那块屏的缩放）
@@ -151,7 +170,25 @@ function createGenieController({ getWindows, screen, win32, store, getScale, ref
     if (dock) dock.webContents.send(channel, payload);
   }
 
+  function clampRectToDisplay(r) {
+    if (!r) return null;
+    const w = r.right - r.left;
+    const h = r.bottom - r.top;
+    // 过滤 Windows 最小化假坐标 (-32000, -32000) 或非法零尺寸，防止神奇效果飞到屏外
+    if (!Number.isFinite(w) || !Number.isFinite(h) || w < 40 || h < 40 || r.left < -16000 || r.top < -16000) return null;
+    return r;
+  }
+
+  function preemptWaiters() {
+    if (!waiters.size) return;
+    for (const entry of [...waiters.values()]) {
+      try { entry.done(true); } catch { }
+    }
+    waiters.clear();
+  }
+
   function play(payload) {
+    preemptWaiters();
     const id = ++seq;
     let readyResolve;
     let doneResolve;
@@ -172,12 +209,28 @@ function createGenieController({ getWindows, screen, win32, store, getScale, ref
     if (!wins.length) {
       readyResolve();
       doneResolve();
-      return { id, ready, done };
+      return { id, ready, done, start: () => { } };
     }
     if (clearTimer) {
       clearTimeout(clearTimer);
       clearTimer = null;
     }
+    if (parkTimer) {
+      clearTimeout(parkTimer);
+      parkTimer = null;
+    }
+    if (prewarmParkTimer) {
+      clearTimeout(prewarmParkTimer);
+      prewarmParkTimer = null;
+    }
+    const waitGo = Boolean(payload.waitGo);
+    let goSent = false;
+    const sendStart = () => {
+      if (goSent) return;
+      goSent = true;
+      const t0 = Date.now();
+      for (const { g } of wins) if (!g.isDestroyed()) g.webContents.send('genie-start', { id, t0 });
+    };
     // 几个窗口都画好第一帧才算 ready，都放完才算 done
     const entry = {
       r: wins.length,
@@ -187,11 +240,8 @@ function createGenieController({ getWindows, screen, win32, store, getScale, ref
         if (entry.started) return;
         entry.started = true;
         clearTimeout(entry.readyTimer);
-        // 几块屏一起播：都画好第一帧后发同一个起点时间，各自按它算进度，交界处才对得上
-        if (wins.length > 1) {
-          const t0 = Date.now();
-          for (const { g } of wins) if (!g.isDestroyed()) g.webContents.send('genie-start', { id, t0 });
-        }
+        // 几块屏一起播且不需要等主进程隐藏原窗（waitGo）：都画好第一帧后立刻同步起点
+        if (wins.length > 1 && !waitGo) sendStart();
         readyResolve();
       },
       done: (force) => { if (force !== true && --entry.d > 0) return; clearTimeout(entry.doneTimer); waiters.delete(id); readyResolve(); doneResolve(); },
@@ -201,16 +251,20 @@ function createGenieController({ getWindows, screen, win32, store, getScale, ref
     entry.doneTimer = setTimeout(() => entry.done(true), 1600);
     waiters.set(id, entry);
 
+    let anyJustUnparked = false;
+    for (const { g, d } of wins) {
+      if (unparkWin(g, d)) anyJustUnparked = true;
+      else g.setBounds({ x: d.bounds.x, y: d.bounds.y, width: d.bounds.width, height: d.bounds.height });
+    }
+    const justUnparked = anyJustUnparked || (Date.now() - unparkedAt < 70);
     for (const { g, d } of wins) {
       const L = localFor(d);
-      g.setBounds({ x: d.bounds.x, y: d.bounds.y, width: d.bounds.width, height: d.bounds.height });
-      if (!g.isVisible()) g.showInactive();
-      const out = { id, radius: windowRadius, ...payload, sync: wins.length > 1 };
+      const out = { id, radius: windowRadius, ...payload, sync: wins.length > 1, waitGo, justUnparked };
       if (pr) out.rect = { left: (pr.left - L.o.x) / L.sf, top: (pr.top - L.o.y) / L.sf, right: (pr.right - L.o.x) / L.sf, bottom: (pr.bottom - L.o.y) / L.sf };
       if (pt) out.target = { ...pt, x: (pt.x - L.o.x) / L.sf, y: (pt.y - L.o.y) / L.sf, w: pt.w / L.sf, h: pt.h / L.sf };
       g.webContents.send('play-genie', out);
     }
-    return { id, ready, done };
+    return { id, ready, done, start: sendStart };
   }
 
   // ───── 显示桌面：所有窗口一起缩进各自应用在程序坞上的图标（不在程序坞右边留缩略图），再按一次一起飞回来 ─────
@@ -220,14 +274,25 @@ function createGenieController({ getWindows, screen, win32, store, getScale, ref
     const box = m && m.apps && proc ? m.apps[String(proc).toLowerCase()] : null;
     return box ? dockToDisplay(box) : targetFor('');
   }
-  function playMulti(direction, items, fx) {
+  function playMulti(direction, items, fx, opts = {}) {
+    preemptWaiters();
     const id = ++seq;
     let readyResolve, doneResolve;
     const ready = new Promise((r) => { readyResolve = r; });
     const done = new Promise((r) => { doneResolve = r; });
     const wins = genieWins();
-    if (!wins.length || !items.length) { readyResolve(); doneResolve(); return { id, ready, done }; }
+    if (!wins.length || !items.length) { readyResolve(); doneResolve(); return { id, ready, done, start: () => { } }; }
     if (clearTimer) { clearTimeout(clearTimer); clearTimer = null; }
+    if (parkTimer) { clearTimeout(parkTimer); parkTimer = null; }
+    if (prewarmParkTimer) { clearTimeout(prewarmParkTimer); prewarmParkTimer = null; }
+    const waitGo = Boolean(opts.waitGo);
+    let goSent = false;
+    const sendStart = () => {
+      if (goSent) return;
+      goSent = true;
+      const t0 = Date.now();
+      for (const { g } of wins) if (!g.isDestroyed()) g.webContents.send('genie-start', { id, t0 });
+    };
     const entry = {
       r: wins.length,
       d: wins.length,
@@ -236,30 +301,52 @@ function createGenieController({ getWindows, screen, win32, store, getScale, ref
         if (entry.started) return;
         entry.started = true;
         clearTimeout(entry.readyTimer);
-        if (wins.length > 1) {
-          const t0 = Date.now();
-          for (const { g } of wins) if (!g.isDestroyed()) g.webContents.send('genie-start', { id, t0 });
-        }
+        if (wins.length > 1 && !waitGo) sendStart();
         readyResolve();
       },
       done: (force) => { if (force !== true && --entry.d > 0) return; clearTimeout(entry.doneTimer); waiters.delete(id); readyResolve(); doneResolve(); },
     };
-    entry.readyTimer = setTimeout(() => entry.ready(true), 500);
-    entry.doneTimer = setTimeout(() => entry.done(true), 1800);
+    entry.readyTimer = setTimeout(() => entry.ready(true), 420);
+    entry.doneTimer = setTimeout(() => entry.done(true), 1600);
     waiters.set(id, entry);
+    let anyJustUnparked = false;
+    for (const { g, d } of wins) {
+      if (unparkWin(g, d)) anyJustUnparked = true;
+      else g.setBounds({ x: d.bounds.x, y: d.bounds.y, width: d.bounds.width, height: d.bounds.height });
+    }
+    const justUnparked = anyJustUnparked || (Date.now() - unparkedAt < 70);
     const phys = items.map((it) => ({ it, pr: rectToPhys(it.rect), pt: targetToPhys(it.target) }));
     for (const { g, d } of wins) {
       const L = localFor(d);
-      g.setBounds({ x: d.bounds.x, y: d.bounds.y, width: d.bounds.width, height: d.bounds.height });
-      if (!g.isVisible()) g.showInactive();
       const local = phys.map(({ it, pr, pt }) => ({
-        imgPath: it.imgPath, card: Boolean(it.card),
+        imgPath: it.imgPath,
+        iconPath: it.iconPath || '',
+        card: Boolean(it.card),
+        direction: it.direction || direction,
+        effect: it.effect || fx,
+        side: it.side || opts.side || 'left',
+        delay: it.delay || 0,
+        dur: it.dur || 0,
+        ver: it.ver || 0,
+        exactTarget: Boolean(it.exactTarget),
+        keepForFade: Boolean(it.keepForFade),
         rect: { left: (pr.left - L.o.x) / L.sf, top: (pr.top - L.o.y) / L.sf, right: (pr.right - L.o.x) / L.sf, bottom: (pr.bottom - L.o.y) / L.sf },
         target: { ...pt, x: (pt.x - L.o.x) / L.sf, y: (pt.y - L.o.y) / L.sf, w: pt.w / L.sf, h: pt.h / L.sf },
       }));
-      g.webContents.send('play-genie-multi', { id, direction, effect: fx, radius: windowRadius, items: local, sync: wins.length > 1 });
+      g.webContents.send('play-genie-multi', {
+        id,
+        direction,
+        effect: fx,
+        side: opts.side || 'left',
+        duration: opts.duration || 0,
+        radius: windowRadius,
+        items: local,
+        sync: wins.length > 1,
+        waitGo,
+        justUnparked,
+      });
     }
-    return { id, ready, done };
+    return { id, ready, done, start: sendStart };
   }
   // list: [{ hwnd, info }]。返回 null = 不播（减弱动态效果 / 没有显卡），调用方直接收起窗口
   async function minimizeAllToApps(list) {
@@ -302,34 +389,200 @@ function createGenieController({ getWindows, screen, win32, store, getScale, ref
     return Promise.resolve().then(fn).finally(() => resumeSysSoon());
   }
 
-  // 台前调度：窗口缩到左边那一列（in）/ 从那一列飞回原位（out），缩放效果，不碰 Dock
-  // snap: { path, rect(DIP) }，target: 左边那一格 { x(中心), y(顶), w, h }（DIP）
-  async function stageMove(hwnd, snap, target, direction) {
-    const key = String(hwnd);
-    handledAt.set(key, Date.now());
-    if (!snap || !snap.path || !snap.rect || !target || effect() === 'none') {
-      return direction === 'in' ? win32.minimizeWindow(hwnd) : win32.focusWindow(hwnd);
+  // 1:1 Apple macOS 台前调度同步交叉切换引擎：
+  // 退场工作区（0°→±16° 飞入侧栏）与入场工作区（±16°→0° 浮越上层飞回舞台）在同一 240Hz WebGL2 帧内并行滑翔，
+  // 彻底告别旧版「先等入场飞完 → 再截图 → 再逐个飞出」的 1.1s 串行卡顿！
+  async function stageSwap({ outgoing = [], incoming = [], side = 'left', fx = 'stage3d', onBeforeStart, onLanded } = {}) {
+    const outList = Array.isArray(outgoing) ? outgoing : [];
+    const inList = Array.isArray(incoming) ? incoming : [];
+    const now = Date.now();
+    for (const o of outList) if (o && o.hwnd) handledAt.set(String(o.hwnd), now);
+    for (const i of inList) if (i && i.hwnd) handledAt.set(String(i.hwnd), now);
+
+    const animDisabled = effect() === 'none';
+    const useFx = fx === 'genie' ? 'genie' : 'stage3d';
+    const items = [];
+    const outHwnds = [];
+    const inHwnds = [];
+
+    for (let idx = 0; idx < outList.length; idx++) {
+      const o = outList[idx];
+      if (!o || !o.hwnd) continue;
+      outHwnds.push(o.hwnd);
+      const vr = o.snap && clampRectToDisplay(o.snap.rect);
+      if (!animDisabled && vr && o.target) {
+        items.push({
+          direction: 'in',
+          effect: useFx,
+          side,
+          imgPath: (o.snap && o.snap.path) || '',
+          iconPath: o.iconPath || '',
+          card: !(o.snap && o.snap.path),
+          rect: vr,
+          target: o.target,
+          ver: (o.snap && o.snap.t) || now,
+          delay: Math.min(36, idx * 14),
+          exactTarget: true,
+          keepForFade: false,
+        });
+      }
     }
-    const anim = play({ direction, effect: 'scale', imgPath: snap.path, rect: snap.rect, target, duration: direction === 'in' ? 380 : 360 });
-    await anim.ready;
+    // 入场窗排在退场窗之后绘制（前景上层），形成真实 macOS 景深交错感
+    for (let idx = 0; idx < inList.length; idx++) {
+      const inc = inList[idx];
+      if (!inc || !inc.hwnd) continue;
+      inHwnds.push(inc.hwnd);
+      const vr = inc.snap && clampRectToDisplay(inc.snap.rect);
+      if (!animDisabled && vr && inc.target && inc.genie) {
+        // 从程序坞还原（不在侧栏里的最小化窗口）：照常用神奇效果从程序坞格子 / 应用图标展开
+        const gfx = inc.genie.effect === 'scale' ? 'scale' : 'genie';
+        items.push({
+          direction: 'out',
+          effect: gfx,
+          side,
+          imgPath: (inc.snap && inc.snap.path) || '',
+          iconPath: inc.iconPath || '',
+          card: Boolean(inc.genie.card),
+          rect: vr,
+          target: inc.target,
+          ver: (inc.snap && inc.snap.t) || now,
+          delay: 0,
+          dur: gfx === 'scale' ? 260 : 390,
+          exactTarget: false,
+          keepForFade: true,
+        });
+      } else if (!animDisabled && vr && inc.target) {
+        items.push({
+          direction: 'out',
+          effect: useFx,
+          side,
+          imgPath: (inc.snap && inc.snap.path) || '',
+          iconPath: inc.iconPath || '',
+          card: !(inc.snap && inc.snap.path),
+          rect: vr,
+          target: inc.target,
+          ver: (inc.snap && inc.snap.t) || now,
+          delay: Math.min(36, idx * 14),
+          exactTarget: true,
+          keepForFade: true,
+        });
+      }
+    }
+
+    if (animDisabled || !items.length) {
+      pauseSys();
+      try {
+        for (const inc of inList) if (inc && inc.genie && inc.genie.hasTile) sendDock('genie-dock', { hwnd: String(inc.hwnd), phase: 'outgoing' });
+        if (onBeforeStart) { try { onBeforeStart(); } catch { } }
+        if (outHwnds.length) await Promise.all(outHwnds.map((h) => win32.minimizeWindow(h).catch(() => null)));
+        if (inHwnds.length) {
+          for (const h of inHwnds.slice(1).reverse()) await win32.focusWindow(h).catch(() => null);
+          await win32.focusWindow(inHwnds[0]).catch(() => null);
+        }
+        if (onLanded) { try { onLanded(); } catch { } }
+      } finally { resumeSysSoon(); }
+      return;
+    }
+
+    const needHideFirst = outHwnds.length > 0;
+    const dur = useFx === 'genie' ? 350 : 320;
+    const anim = playMulti(inList.length ? 'out' : 'in', items, useFx, { side, duration: dur, waitGo: needHideFirst });
+    // 程序坞格子在动画第一帧盖上来的同一刻收起（和单独还原时一样）
+    const dockHandoff = () => {
+      for (const inc of inList) {
+        if (!inc || !inc.genie) continue;
+        const k = String(inc.hwnd);
+        handledAt.delete(k);
+        snapshots.delete(k);
+        if (inc.genie.hasTile) sendDock('genie-dock', { hwnd: k, phase: 'outgoing' });
+      }
+    };
+    anim.ready.then(dockHandoff);
     pauseSys();
-    let res;
-    try { res = direction === 'in' ? await win32.minimizeWindow(hwnd) : await win32.focusWindow(hwnd); } finally { resumeSysSoon(); }
-    await anim.done;
-    clearSoon(30);
-    return res;
+    try {
+      if (needHideFirst) {
+        await anim.ready;
+        if (onBeforeStart) { try { onBeforeStart(); } catch { } }
+        try {
+          await Promise.all(outHwnds.map((h) => win32.minimizeWindow(h).catch(() => null)));
+        } finally {
+          anim.start();
+        }
+      } else if (onBeforeStart) {
+        await anim.ready;
+        try { onBeforeStart(); } catch { }
+      }
+      await anim.done;
+      // 退场动画已落位：立刻亮出侧栏 Slot 0 真实卡片，同时开始在入场末帧遮罩后唤起真实前台窗口
+      if (onLanded) { try { onLanded(); } catch { } }
+      if (inHwnds.length) {
+        // 先还原辅助同屏窗，最后激活主窗确保焦点准确
+        if (inHwnds.length > 1) {
+          await Promise.all(inHwnds.slice(1).map((h) => win32.focusWindow(h).catch(() => null)));
+        }
+        await win32.focusWindow(inHwnds[0]).catch(() => null);
+      }
+    } finally {
+      resumeSysSoon();
+    }
+    if (inHwnds.length) clearSoon(135, 65);
+    else clearSoon(16);
   }
 
-  function clearSoon(delay = 40) {
+  // 台前调度悬停预热：提前将透明全屏 WebGL 层挂回 240Hz VSync 并将多张窗口快照写入显存 LRU 池，点击瞬间 0ms 起飞
+  function prewarmStage(items) {
+    if (!Array.isArray(items) || !items.length || effect() === 'none') return;
+    if (clearTimer) { clearTimeout(clearTimer); clearTimer = null; }
+    if (parkTimer) { clearTimeout(parkTimer); parkTimer = null; }
+    if (prewarmParkTimer) { clearTimeout(prewarmParkTimer); prewarmParkTimer = null; }
+    const at = Date.now();
+    const list = items.filter((it) => it && it.imgPath).slice(0, 8);
+    if (!list.length) return;
+    for (const { g, d } of genieWins()) {
+      if (g.isDestroyed()) continue;
+      unparkWin(g, d);
+      try { g.webContents.send('genie-prewarm', { items: list, at }); } catch { }
+    }
+    prewarmParkTimer = setTimeout(() => {
+      prewarmParkTimer = null;
+      if (waiters.size === 0 && !clearTimer) parkAll();
+    }, 3000);
+  }
+
+  // 台前调度：单窗兼容入口
+  async function stageMove(hwnd, snap, target, direction, fx) {
+    const item = { hwnd, snap, target };
+    return stageSwap({
+      outgoing: direction === 'in' ? [item] : [],
+      incoming: direction === 'out' ? [item] : [],
+      fx: fx === 'genie' ? 'genie' : 'stage3d',
+    });
+  }
+
+  function clearSoon(delay = 40, fadeMs = 0) {
     if (clearTimer) clearTimeout(clearTimer);
+    if (parkTimer) { clearTimeout(parkTimer); parkTimer = null; }
     clearTimer = setTimeout(() => {
       clearTimer = null;
       if (waiters.size > 0) return;
       const wins = genieWins();
-      for (const { g } of wins) g.webContents.send('genie-clear');
-      setTimeout(() => {
-        if (waiters.size === 0) for (const { g, d } of wins) parkOne(g, d);
-      }, 34);
+      if (fadeMs > 0) {
+        for (const { g } of wins) g.webContents.send('genie-fadeout', fadeMs);
+        parkTimer = setTimeout(() => {
+          parkTimer = null;
+          if (waiters.size === 0) {
+            for (const { g } of wins) g.webContents.send('genie-clear');
+            setTimeout(() => { if (waiters.size === 0) for (const { g, d } of wins) parkOne(g, d); }, 60);
+          }
+        }, fadeMs + 35);
+      } else {
+        for (const { g } of wins) g.webContents.send('genie-clear');
+        // 留足 80ms 让 Chromium 把清空后的透明帧提交上屏再挪到屏外，杜绝下次最小化闪出上一次残帧
+        parkTimer = setTimeout(() => {
+          parkTimer = null;
+          if (waiters.size === 0) for (const { g, d } of wins) parkOne(g, d);
+        }, 80);
+      }
     }, delay);
   }
 
@@ -342,19 +595,52 @@ function createGenieController({ getWindows, screen, win32, store, getScale, ref
     });
   }
 
-  async function animateIn(key, imgPath, rect, card) {
+  function minimizeIntoApp() {
+    return Boolean(((store && store.getState().settings) || {}).dockMinimizeIntoApp);
+  }
+  function prewarm(hwnd, imgPath) {
+    if (!imgPath || effect() === 'none') return;
+    const at = Date.now();
+    // 按下「—」瞬间就先把透明且完全穿透的动画窗口提前挪回屏幕 (0,0) 挂载到 DWM 240Hz VSync，
+    // 等 60~150ms 后松手真正开始最小化时，窗口已在屏上且纹理已在显存里，杜绝刚挪进屏幕前几帧隐形闪出壁纸；
+    // 若用户取消点击，2.5 秒后自动挪回屏外不占全屏游戏合成层
+    if (clearTimer) { clearTimeout(clearTimer); clearTimer = null; }
+    if (parkTimer) { clearTimeout(parkTimer); parkTimer = null; }
+    if (prewarmParkTimer) { clearTimeout(prewarmParkTimer); prewarmParkTimer = null; }
+    if (parkTimer) { clearTimeout(parkTimer); parkTimer = null; }
+    for (const { g, d } of genieWins()) {
+      if (g.isDestroyed()) continue;
+      unparkWin(g, d);
+      try { g.webContents.send('genie-prewarm', { hwnd: String(hwnd || ''), imgPath, at }); } catch { }
+    }
+    if (prewarmParkTimer) clearTimeout(prewarmParkTimer);
+    prewarmParkTimer = setTimeout(() => {
+      prewarmParkTimer = null;
+      if (waiters.size === 0 && !clearTimer) parkAll();
+    }, 2500);
+  }
+
+  async function animateIn(key, imgPath, rect, card, extra = {}) {
     const fx = effect();
-    // Dock 让出一个格子（自动隐藏时先冒出来）；顺便把动画用的截图给它，飞行途中先解码好，落地那一刻直接换上同一张图
-    sendDock('genie-dock', { hwnd: key, phase: 'incoming', thumb: card ? '' : (imgPath || '') });
-    const target = targetFor(key);
-    const anim = play({ direction: 'in', effect: fx, imgPath, rect, target, card: Boolean(card) });
-    inFlight.set(key, { id: anim.id, target });
+    const intoApp = minimizeIntoApp();
+    // 最小化直接缩回应用图标时：不再往程序坞右侧长重复缩略图格子，彻底消除 4 次连续 dock-render 与落地闪动
+    if (!intoApp) {
+      sendDock('genie-dock', { hwnd: key, phase: 'incoming', thumb: card ? '' : (imgPath || '') });
+    }
+    const target = intoApp ? appTarget(extra.proc) : targetFor(key);
+    const anim = play({ direction: 'in', effect: fx, imgPath, rect, target, card: Boolean(card), ...extra });
+    inFlight.set(key, { id: anim.id, target, proc: extra.proc || '', intoApp });
     anim.done.then(() => setTimeout(() => { const f = inFlight.get(key); if (f && f.id === anim.id) inFlight.delete(key); }, 1500));
     return anim;
   }
 
   async function finishIn(key, anim) {
     await anim.done;
+    if (minimizeIntoApp()) {
+      refreshWindowList();
+      clearSoon(20);
+      return;
+    }
     const shown = waitTileShown(key);
     sendDock('genie-dock', { hwnd: key, phase: 'landed' }); // Dock 把格子里的缩略图亮出来
     refreshWindowList();
@@ -386,7 +672,10 @@ function createGenieController({ getWindows, screen, win32, store, getScale, ref
     const key = String(hwnd);
     handledAt.set(key, Date.now());
     if (onMinimized) onMinimized(key);
-    if (effect() === 'none') return win32.minimizeWindow(hwnd);
+    if (effect() === 'none') {
+      if (win32.dropMinCover) win32.dropMinCover();
+      return win32.minimizeWindow(hwnd);
+    }
     let snap = pre && pre.path && pre.rect ? { path: pre.path, rect: null } : await win32.captureWindow(hwnd).catch(() => null);
     let rect = pre && pre.rect ? pre.rect : (snap && toDip(snap.rect));
     let card = false;
@@ -395,26 +684,55 @@ function createGenieController({ getWindows, screen, win32, store, getScale, ref
       let pr = null;
       try { pr = await win32.windowNormalRect(hwnd); } catch { }
       rect = pr ? toDip(pr) : null;
-      if (!rect) return win32.minimizeWindow(hwnd);
+      if (!rect) {
+        if (win32.dropMinCover) win32.dropMinCover();
+        return win32.minimizeWindow(hwnd);
+      }
       snap = { path: (info && info.iconPath) || '' };
       card = true;
     }
     snapshots.set(key, { path: snap.path, rect, card });
-    const anim = await animateIn(key, snap.path, rect, card);
-    await anim.ready; // 动画第一帧已经盖在窗口上，窗口再消失就看不出空档
-    pauseSys();
+    // waitGo: true — 神奇效果首帧完整盖住原窗后保持不动，等 win32.minimizeWindow 真正藏掉原窗再发 start 开始收缩，杜绝双影闪屏
+    const anim = await animateIn(key, snap.path, rect, card, { waitGo: true, proc: (info && info.processName) || '' });
     let res;
-    try { res = await win32.minimizeWindow(hwnd); } finally { resumeSysSoon(); }
+    try {
+      await anim.ready; // 动画第一帧已经盖在窗口上，窗口再消失就看不出空档
+      pauseSys();
+      try { res = await win32.minimizeWindow(hwnd); } finally {
+        if (win32.dropMinCover) win32.dropMinCover();
+        resumeSysSoon();
+      }
+      // 软件怎么都不肯最小化（bridge 已经补过一次）：别播「收进程序坞」——窗口明明还在，动画却假装收走了
+      if (res && res.iconic === false) {
+        cancelIn(key);
+        return res;
+      }
+      anim.start();
+    } catch (e) {
+      // 中途出错：程序坞已经为它让出了一个格子，不收回的话那里一直空着
+      if (win32.dropMinCover) win32.dropMinCover();
+      cancelIn(key);
+      throw e;
+    }
     refreshWindowList();
-    await finishIn(key, anim);
+    await finishIn(key, anim).catch(() => cancelIn(key));
     return res;
+  }
+
+  function cancelIn(key) {
+    if (win32.dropMinCover) win32.dropMinCover();
+    inFlight.delete(key);
+    sendDock('genie-dock', { hwnd: key, phase: 'outgoing' });
+    refreshWindowList();
+    clearSoon(30);
   }
 
   // 窗口自己标题栏上的「—」按钮（系统最小化事件）：窗口已经没了，用最近一次前台快照。
   // 一张快照都没有（软件不让截、窗口从没到过前台）：按窗口原来的位置播一张带应用图标的卡片，不能让窗口「直接没了」
   async function onNativeMinimize(hwnd, meta, info) {
     const key = String(hwnd);
-    if (Date.now() - (handledAt.get(key) || 0) < 1200) return;
+    // 仅屏蔽 min-click / minimize() 自身在 500ms 内回声触发的原生事件，绝不误杀还原后立刻再次最小化的正常操作
+    if (Date.now() - (handledAt.get(key) || 0) < 500) return;
     handledAt.set(key, Date.now());
     if (onMinimized) onMinimized(key);
     if (effect() === 'none') { refreshWindowList(); return; }
@@ -427,51 +745,71 @@ function createGenieController({ getWindows, screen, win32, store, getScale, ref
       snap = { path: (info && info.iconPath) || '', rect, card: true };
     }
     snapshots.set(key, snap);
-    // 系统的最小化动画一直关着（holdSys），这里窗口已经直接消失了，从最近一次的快照接着播
-    animateIn(key, snap.path, snap.rect, snap.card).then((anim) => finishIn(key, anim));
+    // 系统的最小化动画一直关着（holdSys），这里窗口已经直接消失了，alreadyHidden 立即流畅起手不平铺满屏闪回
+    animateIn(key, snap.path, snap.rect, snap.card, { alreadyHidden: true, proc: (info && info.processName) || '' }).then((anim) => finishIn(key, anim)).catch(() => cancelIn(key));
     refreshWindowList();
+  }
+
+  // 没有「最小化那一刻」的快照（MacGlass 启动前就最小化的、程序坞补截图的、别的方式最小化的）：
+  // 优先复用程序坞格子图或历史窗口快照（fallbackSnap）+ 窗口还原后的位置，照样丝滑飞出，绝不直接跳过神奇效果
+  async function restoreSnapFor(hwnd, info) {
+    const key = String(hwnd);
+    const have = snapshots.get(key);
+    if (have) return have;
+    let snap = null;
+    const fs = require('fs');
+    const path = require('path');
+    let pr = null;
+    try { pr = await win32.windowNormalRect(hwnd); } catch { }
+    const fb = info && info.fallbackSnap;
+    const rect = clampRectToDisplay(pr ? toDip(pr) : null) || clampRectToDisplay(fb && fb.rect) || null;
+    if (rect) {
+      let img = '';
+      const dir = info && info.thumbPath ? path.dirname(info.thumbPath) : '';
+      if (dir) {
+        let best = 0;
+        for (const n of [`genie-${key}.jpg`, `genie-pre-${key}.jpg`, `genie-fg-${key}.jpg`]) {
+          try { const t = fs.statSync(path.join(dir, n)).mtimeMs; if (t > best) { best = t; img = path.join(dir, n); } } catch { }
+        }
+        if (!img && fs.existsSync(info.thumbPath)) img = info.thumbPath;
+      }
+      if (!img && fb && fb.path && fs.existsSync(fb.path)) img = fb.path;
+      snap = img ? { path: img, rect, card: false } : { path: (info && info.iconPath) || '', rect, card: true };
+    }
+    return snap;
+  }
+
+  // 从程序坞还原一个窗口要播的那一段（台前调度把它和「旧舞台收进侧栏」合成一次播）：null = 不播
+  async function restorePlan(hwnd, info) {
+    if (effect() === 'none') return null;
+    const key = String(hwnd);
+    const intoApp = minimizeIntoApp();
+    const hasTile = Boolean(!intoApp && dockMetrics && dockMetrics.tiles && dockMetrics.tiles[key]);
+    const snap = await restoreSnapFor(key, info);
+    if (!snap || !snap.rect) return null;
+    const target = hasTile ? targetFor(key) : appTarget(info && info.processName);
+    if (!target) return null;
+    return { key, imgPath: snap.path || '', rect: snap.rect, card: Boolean(snap.card), target, hasTile, effect: effect() };
   }
 
   // 还原：Dock 上点最小化的格子 / 点应用图标
   // info：窗口列表里这一项（有程序坞正在显示的缩略图 thumbPath、应用图标 iconPath）
   async function restore(hwnd, isMinimized, info) {
     const key = String(hwnd);
-    // 程序坞右边没有它的格子（点关闭收到后台的、附属窗口、超出 8 个没显示的）：不从格子飞出来，直接还原。
-    // 以前没格子也照样从「下一个格子」的位置飞出来，看着像从缩略图区弹出来的
-    if (isMinimized && dockMetrics && dockMetrics.tiles && !dockMetrics.tiles[key]) {
-      snapshots.delete(key);
-      return win32.focusWindow(hwnd);
-    }
+    const intoApp = minimizeIntoApp();
+    // 传统右侧缩略图模式且右侧有格子时从格子飞出；若格子暂未同步（刚最小化/超过8个/启动前已最小化），回退从应用图标飞出，绝不丢失神奇效果
+    const hasTile = Boolean(!intoApp && dockMetrics && dockMetrics.tiles && dockMetrics.tiles[key]);
     let snap = snapshots.get(key);
-    // 没有「最小化那一刻」的快照（MacGlass 启动前就最小化的、程序坞补截图的、别的方式最小化的）：
-    // 用程序坞格子上的那张图 + 窗口还原后的位置现凑一张，照样从格子飞回去（和 macOS 一样），不让窗口直接冒出来、格子突然没了
-    if (!snap && isMinimized && effect() !== 'none') {
-      let pr = null;
-      try { pr = await win32.windowNormalRect(hwnd); } catch { }
-      const rect = pr ? toDip(pr) : null;
-      if (rect) {
-        const fs = require('fs');
-        const path = require('path');
-        let img = '';
-        const dir = info && info.thumbPath ? path.dirname(info.thumbPath) : '';
-        if (dir) {
-          let best = 0;
-          for (const n of [`genie-${key}.jpg`, `genie-pre-${key}.jpg`, `genie-fg-${key}.jpg`]) {
-            try { const t = fs.statSync(path.join(dir, n)).mtimeMs; if (t > best) { best = t; img = path.join(dir, n); } } catch { }
-          }
-          if (!img && fs.existsSync(info.thumbPath)) img = info.thumbPath;
-        }
-        snap = img ? { path: img, rect, card: false } : { path: (info && info.iconPath) || '', rect, card: true };
-      }
-    }
+    if (!snap && isMinimized && effect() !== 'none') snap = await restoreSnapFor(key, info);
     if (effect() === 'none' || !isMinimized || !snap) {
       // 没动画也要让程序坞上的格子马上平滑收起（鼠标停在程序坞上时它不重排，不说一声格子会一直留着，鼠标一离开才突然没了）
-      if (isMinimized) sendDock('genie-dock', { hwnd: key, phase: 'outgoing' });
+      if (isMinimized && hasTile) sendDock('genie-dock', { hwnd: key, phase: 'outgoing' });
       return win32.focusWindow(hwnd);
     }
-    handledAt.set(key, Date.now());
-    const target = targetFor(key);
-    sendDock('genie-dock', { hwnd: key, phase: 'outgoing' }); // Dock 里的格子隐藏并收起
+    // 还原窗口后立即清除最小化防重记录，确保用户刚点开又马上点「—」缩小时 100% 照常播放神奇效果
+    handledAt.delete(key);
+    const target = hasTile ? targetFor(key) : appTarget(info && info.processName);
+    if (hasTile) sendDock('genie-dock', { hwnd: key, phase: 'outgoing' }); // Dock 里的格子隐藏并收起
     const anim = play({ direction: 'out', effect: effect(), imgPath: snap.path, rect: snap.rect, target, card: Boolean(snap.card) });
     pauseSys();
     let res;
@@ -480,7 +818,11 @@ function createGenieController({ getWindows, screen, win32, store, getScale, ref
       res = await win32.focusWindow(hwnd); // 系统动画临时关着，窗口直接出现在动画最后一帧的位置
     } finally { resumeSysSoon(); }
     snapshots.delete(key);
-    clearSoon(50);
+    // Qt6（微信）/ 硬件视频与 Electron（抖音/网易云/Chrome 等）ShowWindow(SW_RESTORE) 返回后
+    // GPU 交换链需要 140~230ms 才提交第一帧实画，期间保持 100% 不透明末帧遮盖，实画落定后瞬时清屏零虚影
+    const procName = String((info && info.processName) || '');
+    const settleMs = /^(weixin|wechat|douyin|cloudmusic|qq|qqmusic|chrome|msedge|electron|bilibili|feishu|dingtalk|wegame|steam|discord|cursor|code|antigravity|obs64|huya)/i.test(procName) ? 230 : 140;
+    clearSoon(settleMs);
     refreshWindowList();
     return res;
   }
@@ -498,7 +840,7 @@ function createGenieController({ getWindows, screen, win32, store, getScale, ref
   function onDockMetrics(m) {
     dockMetrics = m;
     for (const [key, f] of inFlight) {
-      const t = targetFor(key);
+      const t = f.intoApp ? appTarget(f.proc) : targetFor(key);
       if (!t || !f.target) continue;
       if (Math.abs(t.x - f.target.x) < 0.5 && Math.abs(t.y - f.target.y) < 0.5 && Math.abs(t.w - f.target.w) < 0.5) continue;
       f.target = t;
@@ -544,32 +886,40 @@ function createGenieController({ getWindows, screen, win32, store, getScale, ref
   }
 
   // 快速查看：窗口截图从 from（图标位置）放大到 to（窗口位置），或者反过来。rect/target 坐标同上（主屏 DIP）
-  // 菜单栏右上角点应用图标、窗口原来收在托盘 / 最小化：窗口从图标里展开（和从 Dock 还原一样的效果，只是朝上）。
-  // 快到最后一帧时才把点击转给应用（open），应用把窗口显示在原位，正好接上动画最后一帧
-  async function expandFromTray({ imgPath, rect, key, open, iconTarget }) {
+  // 菜单栏右上角 / 程序坞点托盘应用图标：窗口从图标里展开（和从 Dock 还原一样的效果）。
+  // 必须等神奇效果 100% 展开到原窗矩形并锁住高清末帧后，再调用 open() 唤起真窗，
+  // 并在真窗完成 GPU 首帧上屏（180~240ms）后才撤掉末帧遮罩，彻底杜绝提前弹出背后的满屏闪屏与白/黑帧闪屏！
+  async function expandFromTray({ imgPath, rect, key, open, iconTarget, proc, card, dataUrl }) {
     let opened = false;
-    const fire = () => { if (opened) return; opened = true; try { open(); } catch { } };
+    let openRet = null;
+    const fire = () => {
+      if (opened) return openRet;
+      opened = true;
+      try { openRet = open(); } catch { }
+      return openRet;
+    };
     const fx = effect();
     if (fx === 'none') { fire(); return false; }
-    const dur = fx === 'scale' ? 300 : 470;
-    // 和从 Dock 还原一样从底下往上：最小化着的从它在 Dock 里的格子出来（格子跟着收起），收进托盘的从 Dock 下一个空位出来
+    // 和从 Dock 还原一样从底下往上：最小化着的从它在 Dock 里的格子出来（格子跟着收起），收进托盘的从图标拉出来
     const k = String(key || '');
     const hasTile = Boolean(k && dockMetrics && dockMetrics.tiles && dockMetrics.tiles[k]);
-    // Dock 里有它最小化的格子：从格子里出来；没有：从菜单栏右上角点的那个图标里拉下来
     const target = hasTile || !iconTarget ? targetFor(k) : iconTarget;
     if (hasTile) sendDock('genie-dock', { hwnd: k, phase: 'outgoing' });
-    if (k) { handledAt.set(k, Date.now()); snapshots.delete(k); }
+    if (k) { handledAt.delete(k); snapshots.delete(k); }
     pauseSys();
-    let t = null;
     try {
-      const anim = play({ direction: 'out', effect: fx, imgPath, rect, target });
-      await anim.ready;
-      t = setTimeout(fire, Math.max(0, dur - 170));
+      const anim = play({ direction: 'out', effect: fx, imgPath, rect, target, card: Boolean(card), dataUrl: dataUrl || '' });
       await anim.done;
+      // 动画末帧已经 100% 精准盖住目标窗矩形，此时再静默唤起真窗，真窗在遮罩背后完成重绘
+      const p = fire();
+      if (p && typeof p.then === 'function') {
+        await Promise.race([p.catch(() => null), new Promise((r) => setTimeout(r, 260))]);
+      }
     } finally {
-      clearTimeout(t);
       fire();
-      clearSoon(140);
+      const procName = String(proc || '');
+      const settleMs = /^(weixin|wechat|douyin|cloudmusic|qq|qqmusic|chrome|msedge|electron|bilibili|feishu|dingtalk|wegame|steam|discord|cursor|code|antigravity|obs64|huya)/i.test(procName) ? 240 : 170;
+      clearSoon(settleMs);
       resumeSysSoon();
       refreshWindowList();
     }
@@ -592,7 +942,7 @@ function createGenieController({ getWindows, screen, win32, store, getScale, ref
     };
   }
 
-  return { minimizeAllToApps, restoreAllFromApps, holdSysWhile, clearSoon, park: parkAll, zoom, expandFromTray, minimize, stageMove, restore, onNativeMinimize, onReady, onDone, onDockMetrics, onDockTileShown, syncSystemAnimation, shutdown, prune, toDip };
+  return { restorePlan, prewarm, prewarmStage, minimizeAllToApps, restoreAllFromApps, holdSysWhile, clearSoon, park: parkAll, zoom, expandFromTray, minimize, stageMove, stageSwap, restore, onNativeMinimize, onReady, onDone, onDockMetrics, onDockTileShown, syncSystemAnimation, shutdown, prune, toDip };
 }
 
 module.exports = { createGenieController };

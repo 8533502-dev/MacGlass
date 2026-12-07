@@ -54,10 +54,10 @@ async function loadEvents() {
   evStore.ver++;
 }
 if (window.macShell.onHubData) window.macShell.onHubData((m) => {
-  if (m && m.key === 'events') { evStore.own = Array.isArray(m.value) ? m.value : []; evStore.ver++; }
+  if (m && m.key === 'events') { evStore.own = Array.isArray(m.value) ? m.value : []; evStore.ver++; if (typeof broadcastUpdate === 'function') broadcastUpdate('calendar'); }
   if (m && m.key === 'weather') { const c = validCity(m.value && m.value.city); if (c) { hubWxCity = c; if (typeof broadcastUpdate === 'function') broadcastUpdate('weather'); } }
 });
-if (window.macShell.onHubCalsync) window.macShell.onHubCalsync((st) => { if (st && Array.isArray(st.events)) { evStore.sub = st.events; evStore.ver++; } });
+if (window.macShell.onHubCalsync) window.macShell.onHubCalsync((st) => { if (st && Array.isArray(st.events)) { evStore.sub = st.events; evStore.ver++; if (typeof broadcastUpdate === 'function') broadcastUpdate('calendar'); } });
 loadEvents();
 setInterval(loadEvents, 10 * 60 * 1000);
 // 和灵动岛同一套重复规则
@@ -286,6 +286,65 @@ const BUILDERS = {
         dateEl.textContent = `${n.getMonth() + 1}月${n.getDate()}日 ${WEEKDAYS[n.getDay()]}`;
         const l = size === 'l' ? lunarOf(n) : null;
         lunarEl.textContent = l ? `农历${l.month}${l.day}` : '';
+      },
+      open: () => call('widgetsOpen', 'clock'),
+    };
+  },
+
+  flipclock(size) {
+    const showSec = size !== 's';
+    const card = h(
+      'div',
+      'w-flip',
+      `<div class="flip-row">`
+      + `<div class="flip-card" data-part="h"><span class="flip-ampm"></span><span class="flip-num">00</span></div>`
+      + `<div class="flip-card" data-part="m"><span class="flip-num">00</span></div>`
+      + (showSec ? `<div class="flip-card sec-card" data-part="s"><span class="flip-num">00</span></div>` : '')
+      + `</div><div class="flip-meta"></div>`,
+    );
+    const hBox = card.querySelector('[data-part="h"]');
+    const mBox = card.querySelector('[data-part="m"]');
+    const sBox = card.querySelector('[data-part="s"]');
+    const hNum = hBox.querySelector('.flip-num');
+    const mNum = mBox.querySelector('.flip-num');
+    const sNum = sBox && sBox.querySelector('.flip-num');
+    const ampm = hBox.querySelector('.flip-ampm');
+    const meta = card.querySelector('.flip-meta');
+    let lastH = '', lastM = '', lastS = '', lastDay = -1;
+    const pulse = (box) => {
+      if (!box) return;
+      box.classList.remove('flipping');
+      void box.offsetWidth;
+      box.classList.add('flipping');
+    };
+    return {
+      card,
+      update() {
+        const now = nowDate();
+        const hs = pad2(now.getHours());
+        const ms = pad2(now.getMinutes());
+        const ss = pad2(now.getSeconds());
+        if (hs !== lastH) {
+          hNum.textContent = hs;
+          ampm.textContent = now.getHours() < 12 ? 'AM' : 'PM';
+          if (lastH) pulse(hBox);
+          lastH = hs;
+        }
+        if (ms !== lastM) {
+          mNum.textContent = ms;
+          if (lastM) pulse(mBox);
+          lastM = ms;
+        }
+        if (sNum && ss !== lastS) {
+          sNum.textContent = ss;
+          if (lastS) pulse(sBox);
+          lastS = ss;
+        }
+        if (now.getDate() !== lastDay) {
+          lastDay = now.getDate();
+          const lu = lunarOf(now);
+          meta.textContent = `${now.getMonth() + 1}月${now.getDate()}日 ${WEEKDAYS[now.getDay()]}${lu ? ` · ${lu.month}${lu.day}` : ''}`;
+        }
       },
       open: () => call('widgetsOpen', 'clock'),
     };
@@ -991,6 +1050,7 @@ function builtinIconUrl(name) {
 // ── 小组件目录（小组件库里的分类和说明）；config：右键菜单里有「编辑「名称」…」 ──
 const TYPES = {
   clock: { name: '时钟', cat: 'clock', sizes: ['s'], desc: '用表盘看现在的时间', config: true },
+  flipclock: { name: '机械翻页钟', cat: 'clock', sizes: ['s', 'm'], desc: '拟物金属分体翻页时钟，时间跳动自带翻页动效' },
   digital: { name: '数字时钟', cat: 'clock', sizes: ['s', 'm', 'l'], desc: '大字显示现在几点，一眼就看清' },
   worldclock: { name: '世界时钟', cat: 'clock', sizes: ['s', 'm'], desc: '同时看几个城市的时间', config: true },
   calendar: { name: '日历', cat: 'calendar', sizes: ['s', 'm', 'l'], desc: '今天的日期、农历和本月', config: true },
@@ -1120,18 +1180,25 @@ function defaultLayout() {
 }
 
 // 读进来的布局：去掉不认识的、尺寸不支持的；对齐网格；挤在一起的挪到最近的空位
+// 屏幕变小（游戏临时改分辨率）时被自动挪开 / 暂时放不下的小组件：记下存档里的原位置。
+// 之后在小屏上随手动了别的小组件也要保存，保存时这些仍按原位置写回去，不然屏幕恢复后它们就丢了 / 回不去了
+let autoPlaced = new Map(); // id → { x, y（自动放的位置）, orig（存档里的条目） }
+let parked = [];            // 放不下、暂时没显示的（存档里的条目）
 function normalize(list) {
   const src = Array.isArray(list) ? list : [];
   layout = [];
+  autoPlaced = new Map();
+  parked = [];
   src.forEach((w) => {
     if (!w || !TYPES[w.type]) return;
     const t = TYPES[w.type];
     const item = { ...w, id: w.id || newId(), size: t.sizes.includes(w.size) ? w.size : t.sizes[0] };
     const { c, r } = cellOf({ x: Number(item.x) || 0, y: Number(item.y) || 0 });
     const spot = nearestFree(c, r, item.size, null);
-    if (!spot) return;
+    if (!spot) { if (w.id) parked.push({ ...w }); return; }
     item.x = cellX(spot.c);
     item.y = cellY(spot.r);
+    if (w.id && (spot.c !== c || spot.r !== r)) autoPlaced.set(item.id, { x: item.x, y: item.y, orig: { ...w } });
     layout.push(item);
   });
   return layout;
@@ -1141,7 +1208,11 @@ let saveTimer = null;
 function saveLayout() {
   clearTimeout(saveTimer);
   saveTimer = setTimeout(() => {
-    const list = layout.map((w) => ({ ...w }));
+    // 自动挪开、用户没再动过的：按存档里的原位置存；暂时放不下的：原样留在存档里
+    const list = layout.map((w) => {
+      const a = autoPlaced.get(w.id);
+      return a && a.x === w.x && a.y === w.y && a.orig.size === w.size ? { ...w, x: a.orig.x, y: a.orig.y } : { ...w };
+    }).concat(parked.filter((p) => !layout.some((w) => w.id === p.id)).map((p) => ({ ...p })));
     lastSavedJson = JSON.stringify(list);
     call('updateSettings', { desktopWidgets: list });
   }, 250);
@@ -1923,22 +1994,33 @@ document.addEventListener('pointerup', () => {
 });
 
 // ── 时钟、进度条、歌词、定时刷新 ──
-setInterval(() => broadcastUpdate('tick'), 1000);
+let isFsHidden = false;
+let lastMusicPlaying = false;
 setInterval(() => {
-  const np = data.nowPlaying;
-  if (np && np.hasSession && data.lyrics && data.lyrics.lines && data.lyrics.lines.length) {
-    // 歌词按播放进度走（暂停时停在当前这一句）
-    const pos = npPosition() * 1000;
-    let active = '';
-    let idx = -1;
-    const ls = data.lyrics.lines;
-    for (let i = 0; i < ls.length; i++) {
-      if (ls[i].timeMs <= pos) { active = ls[i].text; idx = i; } else break;
+  if (isFsHidden && !editing) return;
+  broadcastUpdate('tick');
+}, 1000);
+setInterval(() => {
+  if (!isFsHidden || editing) {
+    const np = data.nowPlaying;
+    const playing = Boolean(np && np.hasSession && np.isPlaying);
+    if (playing || lastMusicPlaying) {
+      lastMusicPlaying = playing;
+      if (np && np.hasSession && data.lyrics && data.lyrics.lines && data.lyrics.lines.length) {
+        // 歌词按播放进度走（暂停时停在当前这一句）
+        const pos = npPosition() * 1000;
+        let active = '';
+        let idx = -1;
+        const ls = data.lyrics.lines;
+        for (let i = 0; i < ls.length; i++) {
+          if (ls[i].timeMs <= pos) { active = ls[i].text; idx = i; } else break;
+        }
+        data.lyricLine = active;
+        data.lyricIdx = idx;
+      } else { data.lyricLine = ''; data.lyricIdx = -1; }
+      allInstances().forEach((i) => { if (i.type === 'music') i.update('progress'); });
     }
-    data.lyricLine = active;
-    data.lyricIdx = idx;
-  } else { data.lyricLine = ''; data.lyricIdx = -1; }
-  allInstances().forEach((i) => { if (i.type === 'music') i.update('progress'); });
+  }
   // 刚勾掉的提醒事项：两秒后收起来
   if (recentDone.size) {
     const now = Date.now();
@@ -1951,7 +2033,10 @@ setInterval(() => {
   }
 }, 800);
 // 照片每 30 秒换一张
-setInterval(() => broadcastUpdate('photo-next'), 30 * 1000);
+setInterval(() => {
+  if (isFsHidden && !editing) return;
+  broadcastUpdate('photo-next');
+}, 30 * 1000);
 // 每分钟：天气过期就重取（30 分钟）、最近文件 / 照片 / 应用按各自的间隔刷新
 setInterval(() => {
   const used = new Set(allInstances().map((i) => i.type));
@@ -2011,17 +2096,28 @@ async function init() {
   data.npSyncedAt = Date.now();
   data.lyrics = (await call('getCurrentLyrics')) || data.lyrics;
   broadcastUpdate('media');
-  try { data.sys = await call('getSystemInfo'); broadcastUpdate('sys'); } catch { }
+  try {
+    data.sys = await call('getSystemInfo');
+    isFsHidden = Boolean(data.sys && (data.sys.isFullscreen || data.sys.barCoverFs));
+    broadcastUpdate('sys');
+  } catch { }
 
   call('onMediaUpdate', (np) => {
     data.nowPlaying = musicOnly(np);
     data.npSyncedAt = Date.now();
     mediaPendingAt = 0;
-    if (!np || !np.hasSession) data.lyricLine = '';
+    if (!np || !np.hasSession) { data.lyricLine = ''; data.lyricIdx = -1; lastMusicPlaying = false; }
+    else lastMusicPlaying = true; // 切歌 / 暂停那一下确保下一轮刷新进度与歌词
     broadcastUpdate('media');
   });
-  call('onLyricsUpdate', (l) => { data.lyrics = l || { lines: [], startedAt: 0 }; data.lyricLine = ''; });
-  call('onSystemInfo', (info) => { data.sys = info; broadcastUpdate('sys'); });
+  call('onLyricsUpdate', (l) => { data.lyrics = l || { lines: [], startedAt: 0 }; data.lyricLine = ''; lastMusicPlaying = true; });
+  call('onSystemInfo', (info) => {
+    data.sys = info;
+    const prevFs = isFsHidden;
+    isFsHidden = Boolean(info && (info.isFullscreen || info.barCoverFs));
+    if (prevFs && !isFsHidden) { broadcastUpdate('tick'); broadcastUpdate('sys'); }
+    else if (!isFsHidden || editing) broadcastUpdate('sys');
+  });
   call('onStateUpdate', (st2) => applyState(st2));
   call('onThemeUpdate', (theme) => document.body.classList.toggle('theme-light', theme === 'light'));
   call('onWidgetsEdit', () => enterEdit());

@@ -41,7 +41,7 @@ let mainApps = []; // app + system，已排序
 let utilityApps = []; // 收进「Windows」文件夹的
 // 自动整理的文件夹（app-catalog.js 的 group）：开发环境的零碎入口、硬件驱动工具
 // 自动整理的文件夹（顺序 = 启动台里的顺序）。第一页只放自己装的应用，工具类、Windows 自带的都分类收好
-const GROUP_FOLDERS = [['ai', 'AI'], ['dev', '开发工具'], ['hw', '硬件与驱动'], ['accessory', 'Windows 附件'], ['msapps', '微软应用'], ['systool', '系统工具'], ['access', '辅助功能'], ['other', '其他']];
+const GROUP_FOLDERS = [['steam', 'Steam 游戏'], ['ai', 'AI'], ['dev', '开发工具'], ['hw', '硬件与驱动'], ['accessory', 'Windows 附件'], ['msapps', '微软应用'], ['systool', '系统工具'], ['access', '辅助功能'], ['other', '其他']];
 const SYSTEM_GROUPS = new Set(['accessory', 'msapps', 'systool', 'access']);
 let groupApps = {};
 let filtered = []; // 当前网格里的条目：应用对象，或 { isFolder, name, apps }
@@ -51,6 +51,24 @@ let currentCategory = 'all';
 let kbdIdx = -1; // 键盘选中的条目（在 filtered 里的序号），-1 表示没有
 let toastTimer = null;
 const iconCache = new Map();
+let iconPackMap = {};
+
+function resolveLpPackIcon(app) {
+  if (!app || !iconPackMap) return '';
+  const keys = [];
+  const rawPath = String(app.iconFrom || app.path || app.target || '');
+  const m = rawPath.match(/([^\\/]+)\.exe$/i);
+  if (m && m[1]) {
+    const p = m[1].toLowerCase();
+    keys.push(`exe:${p}`, p);
+  }
+  const n = String(app.name || '').trim().toLowerCase().replace(/\s+/g, '');
+  if (n) keys.push(`exe:${n}`, n);
+  for (const k of keys) {
+    if (iconPackMap[k]) return iconPackMap[k];
+  }
+  return '';
+}
 
 function showToast(msg) {
   toastEl.textContent = msg;
@@ -173,6 +191,8 @@ function storeIcon(p, file) {
   try { if (file) localStorage.setItem(ICON_STORE + p, file); else localStorage.removeItem(ICON_STORE + p); } catch { }
 }
 function iconUrlFor(app, fresh = false) {
+  const packUrl = resolveLpPackIcon(app);
+  if (packUrl) return Promise.resolve(packUrl);
   if (app.iconDataUrl) return Promise.resolve(app.iconDataUrl);
   if (app.iconPath) return Promise.resolve(window.macShell.fileUrl(app.iconPath));
   if (!app.path) return Promise.resolve('');
@@ -209,8 +229,9 @@ function setBitmap(box, url, app) {
     if (!img.naturalWidth) return;
     box.classList.remove('letter', 'blank');
     box.textContent = '';
-    // Windows 的老 exe 图标小、形状不一：垫一块 macOS 式的浅色圆角方块
-    box.classList.toggle('plate', img.naturalWidth < 96);
+    // 图标包自带圆角磁贴（SVG/高清图）不加白底；Windows 的老 exe 小图标才垫浅色圆角方块
+    const isPackSvg = typeof url === 'string' && url.startsWith('data:image/svg+xml');
+    box.classList.toggle('plate', !isPackSvg && img.naturalWidth < 96);
     box.appendChild(img);
   };
   img.src = url;
@@ -335,11 +356,22 @@ function allEntries() {
 function getFilteredEntries() {
   const q = searchEl.value.trim();
   if (q) {
-    // 搜索：自己装的、系统自带、「其他」文件夹里的都搜；名字开头就对上的排前面
-    const ql = q.toLowerCase();
-    const hits = installedApps.filter((a) => window.PinyinLite.matchesQuery(a.name, q));
-    const starts = (a) => (a.name.toLowerCase().startsWith(ql) ? 0 : 1);
-    return hits.sort((a, b) => starts(a) - starts(b) || byKindThenName(a, b));
+    // 搜索：自己装的、系统自带、「其他」文件夹里的都搜；融合 PinyinLite + mgPinyin（支持 wx/dy/wg 等拼音首字母与简称秒搜）
+    const scoreOf = (a) => {
+      const name = String(a.name || '');
+      const base = window.mgPinyin ? window.mgPinyin.score(name, q) : 0;
+      const lite = window.PinyinLite && window.PinyinLite.matchesQuery(name, q) ? 40 : 0;
+      const proc = String(a.path || '').split(/[\\/]/).pop() || '';
+      const procScore = window.mgPinyin ? Math.round(window.mgPinyin.score(proc.replace(/\.(exe|lnk)$/i, ''), q) * 0.7) : 0;
+      return Math.max(base, lite, procScore);
+    };
+    const scored = [];
+    for (const a of installedApps) {
+      const s = scoreOf(a);
+      if (s > 0) scored.push({ a, s });
+    }
+    scored.sort((x, y) => y.s - x.s || byKindThenName(x.a, y.a));
+    return scored.map((x) => x.a);
   }
   if (currentCategory === 'all') {
     // 外面：自己装的应用；后面跟着自动整理的文件夹（开发工具、硬件与驱动、Windows）。
@@ -952,7 +984,7 @@ document.addEventListener('mousedown', (e) => {
 }, true);
 folderPanel.addEventListener('mousedown', (e) => { if (edit.on) onCardDown(e); });
 document.addEventListener('mousemove', (e) => {
-  if (itemDrag) { onItemDragMove(e.clientX, e.clientY); return; }
+  if (itemDrag) { if ((e.buttons & 1) === 0) { dropItemDragHere(); suppressNextClick(); return; } onItemDragMove(e.clientX, e.clientY); return; }
   if (!edit.pressCard) return;
   const moved = Math.hypot(e.clientX - edit.pressX, e.clientY - edit.pressY) > 6;
   if (!moved) return;
@@ -1182,8 +1214,20 @@ function sampleFrames(ms, done) {
   };
   requestAnimationFrame(tick);
 }
+// 拖着图标时启动台被关掉 / 失焦 / 松开那一下没收到：就地放下（不合并成文件夹）。以前拖动状态一直留着，
+// 下次打开第一次松开鼠标才「放下」，可能把图标放进文件夹、存下意外的顺序
+function dropItemDragHere() {
+  if (!itemDrag) return;
+  itemDrag.merge = null;
+  endItemDrag();
+}
+let closeTimer = null;
+let blurTimer = null;
 function closeLaunchpad() {
   if (closing) return;
+  clearTimeout(closeTimer);
+  clearTimeout(blurTimer);
+  dropItemDragHere();
   sampleFrames(200, (f) => { if (window.macShell.diagLog) window.macShell.diagLog('lp-close', f); });
   closing = true;
   if (window.__lpMenu) window.__lpMenu.hide();
@@ -1191,7 +1235,9 @@ function closeLaunchpad() {
   document.body.classList.add('closing');
   document.body.classList.remove('open');
   if (folderOpen()) closeFolder();
-  setTimeout(() => {
+  closeTimer = setTimeout(() => {
+    closeTimer = null;
+    if (!closing) return;
     window.macShell.hideLaunchpad();
     // 收起后回到未展开状态，下次打开时从放大状态缩回来，不会先闪一下旧画面
     document.body.classList.add('no-anim');
@@ -1200,11 +1246,15 @@ function closeLaunchpad() {
     closing = false;
   }, 210);
 }
-// 被别处收起（再按一次快捷键、点了别的窗口）：同样回到未展开状态
+// 被别处收起（再按一次快捷键、点了别的窗口）：同样真正隐藏窗口，绝不只清 .open 留下透明全屏挡点击
 window.addEventListener('blur', () => {
+  dropItemDragHere();
   if (closing) return;
-  setTimeout(() => {
-    if (document.hasFocus()) return;
+  clearTimeout(blurTimer);
+  blurTimer = setTimeout(() => {
+    blurTimer = null;
+    if (document.hasFocus() || closing) return;
+    window.macShell.hideLaunchpad();
     document.body.classList.add('no-anim');
     document.body.classList.remove('open', 'closing');
     closeFolder(true);
@@ -1244,6 +1294,22 @@ async function init() {
   if (window.macShell.getWallpaper) {
     window.macShell.getWallpaper().then((w) => { if (w) setWallpaper(w); else if (!wallImg) drawBackdrop(); }).catch(() => { });
   }
+  if (window.macShell.getIconPackMap) {
+    window.macShell.getIconPackMap().then((m) => { iconPackMap = m || {}; renderGrid(); }).catch(() => { });
+  }
+  if (window.macShell.onIconPackUpdate) {
+    window.macShell.onIconPackUpdate((m) => { iconPackMap = m || {}; renderGrid(); });
+  }
+  if (window.macShell.getState) {
+    window.macShell.getState().then((st) => {
+      if (window.mgI18n && st && st.settings) window.mgI18n.apply(st.settings.language || 'zh-CN');
+    }).catch(() => { });
+  }
+  if (window.macShell.onStateUpdate) {
+    window.macShell.onStateUpdate((st) => {
+      if (window.mgI18n && st && st.settings) window.mgI18n.apply(st.settings.language || 'zh-CN');
+    });
+  }
   if (window.macShell.onLaunchpadClose) window.macShell.onLaunchpadClose(() => closeLaunchpad());
   // 后台重读出新清单（刚装了软件）：马上换上；正在拖图标时等拖完再换
   if (window.macShell.onInstalledAppsUpdate) {
@@ -1253,6 +1319,9 @@ async function init() {
     });
   }
   window.macShell.onLaunchpadFocus(async () => {
+    clearTimeout(closeTimer); closeTimer = null;
+    clearTimeout(blurTimer); blurTimer = null;
+    closing = false;
     const t0 = performance.now();
     layout();
     const t1 = performance.now();

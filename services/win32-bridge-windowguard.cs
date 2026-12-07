@@ -33,6 +33,8 @@ namespace MacGlassBridge
             [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
             [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
             [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int cmd);
+            [DllImport("user32.dll")] static extern bool ShowWindowAsync(IntPtr h, int cmd);
+            [DllImport("user32.dll")] static extern bool IsHungAppWindow(IntPtr h);
             [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
             [DllImport("user32.dll")] static extern bool IsZoomed(IntPtr h);
             [DllImport("user32.dll")] static extern bool IsWindow(IntPtr h);
@@ -75,38 +77,35 @@ namespace MacGlassBridge
                 return false;
             }
 
+            static readonly HashSet<string> FastGameClasses = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                "RiotWindowClass", "UnrealWindow", "UnityWndClass", "Valve001", "SDL_app", "GLFW30",
+                "CryENGINE", "Direct3DWindowClass", "LaunchUnrealUWindowsClient", "Respawn001", "grcWindow", "LWJGL"
+            };
+
             // ---------- 前台 ----------
             public static bool ForceForeground(IntPtr h)
             {
                 if (h == IntPtr.Zero || !IsWindow(h)) return false;
-                if (IsIconic(h)) ShowWindow(h, 9 /* SW_RESTORE */);
+                bool targetHung = IsHungAppWindow(h);
+                bool isGame = FastGameClasses.Contains(ClassOf(h));
+                if (IsIconic(h))
+                {
+                    // 非阻塞还原：游戏窗口跳过同步等待与 AttachThreadInput，避免拖慢 DirectX SwapChain 恢复造成切回卡顿
+                    ShowWindowAsync(h, 9 /* SW_RESTORE */);
+                    if (!targetHung && !isGame)
+                    {
+                        for (int i = 0; i < 8 && IsIconic(h); i++) Thread.Sleep(10);
+                    }
+                }
                 else if (!IsWindowVisible(h))
                 {
                     if (ExternalShowUnsafe(h)) return false; // 交给调用方用软件自己的办法打开（点托盘图标等）
-                    ShowWindow(h, 5 /* SW_SHOW */);
+                    ShowWindowAsync(h, 5 /* SW_SHOW */);
                 }
                 if (SetForegroundWindow(h) && GetForegroundWindow() == h) return true;
-                // 系统不让后台进程抢前台：临时把输入队列挂到当前前台窗口和目标窗口上再设（不模拟任何按键）
-                uint pid;
-                IntPtr fg = GetForegroundWindow();
-                uint me = GetCurrentThreadId();
-                uint fgT = fg != IntPtr.Zero ? GetWindowThreadProcessId(fg, out pid) : 0;
-                uint tgT = GetWindowThreadProcessId(h, out pid);
-                bool a1 = fgT != 0 && fgT != me && AttachThreadInput(me, fgT, true);
-                bool a2 = tgT != 0 && tgT != me && tgT != fgT && AttachThreadInput(me, tgT, true);
-                try
-                {
-                    BringWindowToTop(h);
-                    SetForegroundWindow(h);
-                }
-                finally
-                {
-                    if (a1) AttachThreadInput(me, fgT, false);
-                    if (a2) AttachThreadInput(me, tgT, false);
-                }
-                if (GetForegroundWindow() == h) return true;
-                // 前台是商店应用（设置、计算器…）等时挂输入队列也不行：发一下「零位移」的鼠标移动，让本进程成为最近的输入来源，
-                // 系统就允许它设前台了（不按任何键、鼠标不动；带我们的标记，自己的鼠标钩子不会当成用户操作）
+
+                // 优先使用无锁切前台（零位移鼠标事件 + AllowSetForegroundWindow），避免 AttachThreadInput 锁死忙/卡顿/DirectX 游戏线程
                 try
                 {
                     mouse_event(0x0001, 0, 0, 0, new UIntPtr(0x4D474D47));
@@ -116,7 +115,36 @@ namespace MacGlassBridge
                 }
                 catch { }
                 if (GetForegroundWindow() == h) return true;
-                SwitchToThisWindow(h, true);
+                if (isGame)
+                {
+                    if (!targetHung) SwitchToThisWindow(h, true);
+                    return GetForegroundWindow() == h;
+                }
+
+                // 无锁失败时才降级 AttachThreadInput，且严格跳过已无响应（IsHungAppWindow）的窗口，绝不互相锁死输入队列
+                if (!targetHung)
+                {
+                    uint pid;
+                    IntPtr fg = GetForegroundWindow();
+                    bool fgHung = fg != IntPtr.Zero && IsHungAppWindow(fg);
+                    uint me = GetCurrentThreadId();
+                    uint fgT = (!fgHung && fg != IntPtr.Zero) ? GetWindowThreadProcessId(fg, out pid) : 0;
+                    uint tgT = GetWindowThreadProcessId(h, out pid);
+                    bool a1 = fgT != 0 && fgT != me && AttachThreadInput(me, fgT, true);
+                    bool a2 = tgT != 0 && tgT != me && tgT != fgT && AttachThreadInput(me, tgT, true);
+                    try
+                    {
+                        BringWindowToTop(h);
+                        SetForegroundWindow(h);
+                    }
+                    finally
+                    {
+                        if (a1) AttachThreadInput(me, fgT, false);
+                        if (a2) AttachThreadInput(me, tgT, false);
+                    }
+                    if (GetForegroundWindow() == h) return true;
+                }
+                if (!targetHung) SwitchToThisWindow(h, true);
                 return GetForegroundWindow() == h;
             }
             [DllImport("user32.dll")] static extern void mouse_event(uint flags, int dx, int dy, uint data, UIntPtr extra);
@@ -323,6 +351,8 @@ namespace MacGlassBridge
                     else if (ev == 0x8002 || ev == 0x0003)
                     {
                         if (hwnd == movingHwnd) return;
+                        // 过滤子控件（WS_CHILD），避免每个提示框/子控件显示都分配一个 WinForms Timer
+                        if ((GetWindowLongW(hwnd, GWL_STYLE) & WS_CHILD) != 0) return;
                         // 窗口刚出现时有的软件会马上再挪一次自己，稍后再看一眼
                         IntPtr h = hwnd;
                         var t = new System.Windows.Forms.Timer();
@@ -374,7 +404,7 @@ namespace MacGlassBridge
             static void OnLocation(IntPtr hook, uint ev, IntPtr hwnd, int idObject, int idChild, uint thread, uint time)
             {
                 if (hwnd != armedHwnd || idObject != 0 || armedHwnd == IntPtr.Zero) return;
-                if (movingHwnd != IntPtr.Zero) return; // 系统拖动已经在管
+                if (movingHwnd != IntPtr.Zero || IsZoomed(hwnd)) return; // 系统拖动或双击最大化时不锁鼠标
                 if ((GetAsyncKeyState(0x01) & 0x8000) == 0) { Disarm(); return; }
                 movingHwnd = armedHwnd;
                 grabFromTop = armedGrab;
@@ -529,8 +559,8 @@ namespace MacGlassBridge
                 IntPtr hMon = MonitorFromRect(ref v, 2);
                 RC mon;
                 if (!MonitorOf(hMon, out mon)) return;
-                // 铺满整块屏的（全屏视频、游戏、演示）不管
-                if (v.L <= mon.L && v.T <= mon.T && v.R >= mon.R && v.B >= mon.B) return;
+                // 铺满整块屏的（全屏视频、无边框游戏、演示，允许 ±2px 容差）不管
+                if (v.L <= mon.L + 2 && v.T <= mon.T + 2 && v.R >= mon.R - 2 && v.B >= mon.B - 2) return;
                 int bar = mon.T + BarPx(hMon);
                 if (v.T >= bar) return;
                 if (v.B <= mon.T) return; // 整个在这块屏上面（在另一块屏上）
