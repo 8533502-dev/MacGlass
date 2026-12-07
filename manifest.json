@@ -1,0 +1,9 @@
+{
+  "version": "1.5.0",
+  "publishedAt": "2026-12-07T17:57:53.232Z",
+  "notes": "拖窗口到程序坞会停在上沿，松手再往下拖才滑到下面；程序坞悬停预览不再叠两层；软件更新换了图标，程序坞和启动台跟着换；启动台自己设置的图标正常显示、不再垫白底；控制中心、程序坞压在白色窗口上也看得清；设置深色模式颜色更柔和；桌面按 F5 能看到刷新；换上新的 MacGlass 图标；删掉圆角磁贴图标包",
+  "downloadUrl": "https://github.com/8533502-dev/MacGlass/releases/download/v1.5.0/macglass-1.5.0.zip",
+  "sha256": "212dc448f948d0ca8c20d84a3af53f70d935f82478d0dbebf6f08eea99d74fa7",
+  "size": 2090063,
+  "signature": "8STB+iIsjbOaYLUY71F6Wr8Swup1nJ8vv+LPL8dbut6pX6RBLA+xTEDIQRA9aQBnq3nQfD4+2N5ZYabPXWIVAw=="
+}
