@@ -335,6 +335,93 @@ namespace MacGlassBridge
                 return sb.ToString();
             }
 
+            // ── 程序坞边缘阻力（1:1 macOS）：拖着窗口往下，窗口底边碰到程序坞上沿先顿住；继续往下用力推够一段才滑到程序坞下面 ──
+            // 主程序从 stdin 给程序坞玻璃底板的屏幕位置（物理像素）："dock L T R B 推过去要的距离"；程序坞藏起来时 "dock 0"。
+            // 做法：拖动中低级鼠标钩子里把「会让窗口底边越过程序坞上沿」的移动吞掉、光标停在刚好贴边的位置，
+            // 吞掉的往下的量攒起来，攒够就放行。窗口和光标一直贴在一起，不和系统的拖动循环抢窗口位置，任何软件都一样
+            static volatile bool dockOn;
+            public static volatile bool ResistInjected;
+            static int dockL, dockT, dockR, dockB, dockPushPx = 40;
+            static int dkGrabX, dkGrabBottom = -1, dkWinW; // 按下点离窗口左边、离窗口底边多远；窗口宽
+            static bool dkHeld, dkPassed;
+            static int dkHoldY, dkPush, dkLastBottom;
+            static uint dkLastPushAt, dkHeldAt;
+
+            public static void SetDock(string line)
+            {
+                var v = line.Split(' ');
+                int l, t, r, b, push;
+                if (v.Length >= 5 && int.TryParse(v[1], out l) && int.TryParse(v[2], out t) && int.TryParse(v[3], out r) && int.TryParse(v[4], out b) && r - l > 20 && b > t)
+                {
+                    dockL = l; dockT = t; dockR = r; dockB = b;
+                    if (v.Length >= 6 && int.TryParse(v[5], out push) && push > 4) dockPushPx = push;
+                    dockOn = true;
+                }
+                else { dockOn = false; dkHeld = false; }
+            }
+
+            static void DockGrab(int x, int y, RC v)
+            {
+                dkGrabX = x - v.L;
+                dkGrabBottom = v.B - y;
+                dkWinW = v.R - v.L;
+                dkHeld = false; dkPush = 0;
+                dkLastBottom = v.B;
+                // 一开始就贴着程序坞上沿（上次拖下来顿住的地方）或已经压在程序坞上：这次往下拖直接放行
+                dkPassed = v.B > dockT - dockPushPx;
+            }
+            static void DockUngrab() { dkGrabBottom = -1; dkHeld = false; dkPush = 0; dkPassed = false; }
+
+            // 低级鼠标钩子里每次鼠标移动调用（只在拖窗口时干活）。返回 true = 这次移动吞掉
+            public static bool DockResist(int x, int y, uint time)
+            {
+                if (!dockOn || dkGrabBottom < 0 || movingHwnd == IntPtr.Zero) return false;
+                if (IsZoomed(movingHwnd)) return false;
+                if (!dkHeld)
+                {
+                    // 鼠标和窗口底边差多少按「现在」量（拖动开始那一下窗口可能已经跟着挪了几像素，按当时记的会顿在程序坞下面一点）
+                    PT cp;
+                    if (GetCursorPos(out cp))
+                    {
+                        RC v = Visible(movingHwnd);
+                        if (v.B > v.T) { dkGrabBottom = v.B - cp.Y; dkGrabX = cp.X - v.L; dkWinW = v.R - v.L; }
+                    }
+                }
+                int bottom = y + dkGrabBottom;
+                int left = x - dkGrabX, right = left + dkWinW;
+                bool overDock = right > dockL && left < dockR;
+                if (!overDock || bottom <= dockT)
+                {
+                    // 横着离开程序坞那一段、或者又回到上面：重新可以顿住
+                    // 离开上沿一小段才重新算「从上面碰过来」，在边上抖一下不算
+                    if (bottom <= dockT - dockPushPx) dkPassed = false;
+                    dkHeld = false; dkPush = 0;
+                    dkLastBottom = bottom;
+                    return false;
+                }
+                if (dkPassed) { dkLastBottom = bottom; return false; }
+                if (!dkHeld)
+                {
+                    // 只在从上面碰过来的那一下顿住（上一刻底边还在程序坞上沿以上）
+                    if (dkLastBottom > dockT) { dkPassed = true; dkLastBottom = bottom; return false; }
+                    dkHeld = true;
+                    dkHoldY = dockT - dkGrabBottom;
+                    dkPush = bottom - dockT;
+                    dkLastPushAt = time;
+                    dkHeldAt = time;
+                    SetCursorPos(x, dkHoldY);
+                    return true;
+                }
+                int over = y - dkHoldY;
+                if (over <= 0) { dkHeld = false; dkPush = 0; dkLastBottom = bottom; return false; } // 往回拖：放开
+                // 这次拖动就停在程序坞上沿，再怎么推也不过去（用户要的手感：第一下贴边，松手再往下拖一下才下去。
+                // 以前推够一段 / 推 0.25 秒就放行，推着推着突然掉下去，很难受）
+                dkLastPushAt = time;
+                SetCursorPos(x, dkHoldY);
+                return true;
+            }
+            [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
+
             // 退出时一定把鼠标限制解掉
             public static void ReleaseClip()
             {
@@ -409,6 +496,8 @@ namespace MacGlassBridge
                 movingHwnd = armedHwnd;
                 grabFromTop = armedGrab;
                 customMoving = true;
+                PT cp;
+                if (GetCursorPos(out cp)) DockGrab(cp.X, cp.Y, Visible(hwnd));
                 clipTimer.Start();
                 UpdateClip();
             }
@@ -421,6 +510,7 @@ namespace MacGlassBridge
                 Disarm();
                 if (customMoving)
                 {
+                    DockUngrab();
                     customMoving = false;
                     movingHwnd = IntPtr.Zero;
                     grabFromTop = -1;
@@ -489,6 +579,7 @@ namespace MacGlassBridge
 
             static void BeginMove(IntPtr h)
             {
+                DockUngrab();
                 ReleaseClip();
                 movingHwnd = IntPtr.Zero;
                 grabFromTop = -1;
@@ -511,6 +602,7 @@ namespace MacGlassBridge
                 if (!move && !topSize) return;
                 movingHwnd = h;
                 grabFromTop = Math.Max(0, p.Y - v.T);
+                if (move) DockGrab(p.X, p.Y, v);
                 clipTimer.Start();
                 UpdateClip();
             }
@@ -544,6 +636,7 @@ namespace MacGlassBridge
 
             static void EndMove(IntPtr h)
             {
+                DockUngrab();
                 movingHwnd = IntPtr.Zero;
                 grabFromTop = -1;
                 if (clipTimer != null) clipTimer.Stop();

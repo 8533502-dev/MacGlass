@@ -55,6 +55,43 @@ namespace MacGlassBridge
 
             static HookFn hookFn;
             static IntPtr hook;
+            static HookFn kbFn;
+            static IntPtr kbHook;
+            static bool f5Down;
+            [DllImport("user32.dll", EntryPoint = "IsWindowVisible")] static extern bool IsWinVisible(IntPtr h);
+
+            // 在桌面按 F5：图标列表其实刷新了，但刷新太快，图标不闪一下，看不出刷新过（2026-12-07 用户反馈）。
+            // 和以前 Windows 一样让图标先消失一下再出来。只看按键，不吞 F5，刷新照样由资源管理器自己做
+            static IntPtr KbProc(int code, IntPtr wParam, IntPtr lParam)
+            {
+                try
+                {
+                    if (code >= 0 && Marshal.ReadInt32(lParam) == 0x74 /* VK_F5 */)
+                    {
+                        int msg = wParam.ToInt32();
+                        if (msg == 0x0100 /* WM_KEYDOWN */ && !f5Down) { f5Down = true; DesktopRefreshBlink(); }
+                        else if (msg == 0x0101 /* WM_KEYUP */) f5Down = false;
+                    }
+                }
+                catch { }
+                return CallNextHookEx(kbHook, code, wParam, lParam);
+            }
+            static void DesktopRefreshBlink()
+            {
+                string c = ClassOf(GetForegroundWindow());
+                if (c != "Progman" && c != "WorkerW") return; // 只在桌面上按才算
+                IntPtr dv = FindDesktopDefView();
+                IntPtr lv = dv == IntPtr.Zero ? IntPtr.Zero : FindWindowExW(dv, IntPtr.Zero, "SysListView32", null);
+                if (lv == IntPtr.Zero || !IsWinVisible(lv)) return; // 桌面图标本来就关着：别把它显示出来
+                var t = new Thread(() =>
+                {
+                    try { Thread.Sleep(30); ShowWindow(lv, 0 /* SW_HIDE */); Thread.Sleep(120); }
+                    catch { }
+                    finally { try { ShowWindow(lv, 8 /* SW_SHOWNA */); } catch { } }
+                });
+                t.IsBackground = false; // 进程要退出也先把图标显示回来
+                t.Start();
+            }
             static bool rSwallowing;
             static bool lArmed;
             // 标题栏「—」：按下时问窗口这里是不是最小化按钮（HTMINBUTTON），是就把这次点击接过来，交给 MacGlass 播神奇效果再最小化
@@ -643,6 +680,10 @@ namespace MacGlassBridge
                             if (line == "tap 1") tapAll = true;
                             else if (line == "tap 0") tapAll = false;
                             else if (line == "cover-drop") DropMinCoverAsync();
+                            else if (line.StartsWith("dock ")) WinFix.SetDock(line);
+                            else if (line.StartsWith("blur ")) DockBlur.Set(line);
+                            else if (line == "resist-injected 1") WinFix.ResistInjected = true; // 体检用：模拟的拖动也算
+                            else if (line == "resist-injected 0") WinFix.ResistInjected = false;
                         }
                     }
                     catch { }
@@ -652,7 +693,10 @@ namespace MacGlassBridge
 
                 hookFn = Proc;
                 InitMinCoverHost();
+                DockBlur.Init();
                 hook = SetWindowsHookExW(WH_MOUSE_LL, hookFn, GetModuleHandleW(IntPtr.Zero), 0);
+                kbFn = KbProc;
+                try { kbHook = SetWindowsHookExW(13 /* WH_KEYBOARD_LL */, kbFn, GetModuleHandleW(IntPtr.Zero), 0); } catch { }
                 Emit("{\"ok\":" + (hook != IntPtr.Zero ? "true" : "false") + "}");
                 try { WinFix.StartTopGuard(barDip, shellPid); } catch { }
                 try { WinFix.StartHideWatch(Emit); } catch { }
@@ -759,6 +803,12 @@ namespace MacGlassBridge
                     }
                     if (msg == 0x0200 /* WM_MOUSEMOVE */)
                     {
+                        {
+                            var mv = (MSLL)Marshal.PtrToStructure(lParam, typeof(MSLL));
+                            // 拖着窗口碰到程序坞上沿：先顿住（真人的移动才算，SetCursorPos 和我们自己发的不算）
+                            bool real = (mv.flags & LLMHF_INJECTED) == 0 || (WinFix.ResistInjected && mv.extra.ToInt64() != (long)MG_MARK.ToUInt64());
+                            if (real && WinFix.DockResist(mv.pt.X, mv.pt.Y, mv.time)) return new IntPtr(1);
+                        }
                         if (minIntercept)
                         {
                             try { MaybeProbeUiaMin(((MSLL)Marshal.PtrToStructure(lParam, typeof(MSLL))).pt); } catch { }

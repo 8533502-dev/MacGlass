@@ -56,11 +56,13 @@ let iconPackMap = {};
 function resolveLpPackIcon(app) {
   if (!app || !iconPackMap) return '';
   const keys = [];
-  const rawPath = String(app.iconFrom || app.path || app.target || '');
-  const m = rawPath.match(/([^\\/]+)\.exe$/i);
-  if (m && m[1]) {
+  // 快捷方式（.lnk）本身不是程序：它实际指向的程序（target）也要算——程序坞里「更换图标」是按程序名记的，
+  // 像 Link Prompt 程序叫 Niannian.exe，只看快捷方式名对不上，启动台就一直是原来的图标
+  for (const raw of [app.iconFrom, app.target, app.path]) {
+    const m = String(raw || '').match(/([^\\/]+)\.exe$/i);
+    if (!m || !m[1]) continue;
     const p = m[1].toLowerCase();
-    keys.push(`exe:${p}`, p);
+    if (!keys.includes(`exe:${p}`)) keys.push(`exe:${p}`, p);
   }
   const n = String(app.name || '').trim().toLowerCase().replace(/\s+/g, '');
   if (n) keys.push(`exe:${n}`, n);
@@ -183,15 +185,54 @@ function layout() {
 
 // ---------- 图标 ----------
 // 取到的图标文件路径记在本地（v2：商店应用快捷方式改了取法，旧记录作废），下次打开不用再找 bridge 取
+// 记下的时间超过一天：先照常用记下的图，后台再找 bridge 取一次（软件更新换了图标，图标文件名会变），变了就换上
+const packUrls = new Set(); // 图标包 / 自己设置的图标：本身就是完整的图标，不垫浅色底板
 const ICON_STORE = 'lpIcon2:';
+const ICON_STAMP = 'lpIconAt:';
+const ICON_RECHECK_MS = 24 * 3600 * 1000;
 function storedIcon(p) {
   try { return localStorage.getItem(ICON_STORE + p) || ''; } catch { return ''; }
 }
+function storedIconStale(p) {
+  try { return Date.now() - Number(localStorage.getItem(ICON_STAMP + p) || 0) > ICON_RECHECK_MS; } catch { return false; }
+}
 function storeIcon(p, file) {
-  try { if (file) localStorage.setItem(ICON_STORE + p, file); else localStorage.removeItem(ICON_STORE + p); } catch { }
+  try {
+    if (file) { localStorage.setItem(ICON_STORE + p, file); localStorage.setItem(ICON_STAMP + p, String(Date.now())); }
+    else { localStorage.removeItem(ICON_STORE + p); localStorage.removeItem(ICON_STAMP + p); }
+  } catch { }
+}
+// 后台重新核对图标：一次最多 2 个，不和翻页、打开动画抢
+const recheckQueue = [];
+const iconRecheckPending = new Set();
+let recheckRunning = 0;
+function queueIconRecheck(app, box) {
+  if (!app || !app.path || recheckQueue.some((q) => q.app.path === app.path)) return;
+  recheckQueue.push({ app, box });
+  pumpIconRecheck();
+}
+function pumpIconRecheck() {
+  while (recheckRunning < 2 && recheckQueue.length) {
+    const { app, box } = recheckQueue.shift();
+    recheckRunning++;
+    const old = storedIcon(app.path);
+    window.macShell.extractIcon(app.iconFrom || app.path)
+      .then((res) => {
+        const file = res && res.iconPath;
+        if (!file) return;
+        storeIcon(app.path, file);
+        if (file === old) return;
+        const url = window.macShell.fileUrl(file);
+        iconCache.set(app.path, url);
+        if (box && box.isConnected && !resolveLpPackIcon(app)) setBitmap(box, url, null);
+      })
+      .catch(() => { })
+      .finally(() => { recheckRunning--; setTimeout(pumpIconRecheck, 60); });
+  }
 }
 function iconUrlFor(app, fresh = false) {
   const packUrl = resolveLpPackIcon(app);
+  if (packUrl) packUrls.add(packUrl);
   if (packUrl) return Promise.resolve(packUrl);
   if (app.iconDataUrl) return Promise.resolve(app.iconDataUrl);
   if (app.iconPath) return Promise.resolve(window.macShell.fileUrl(app.iconPath));
@@ -199,6 +240,7 @@ function iconUrlFor(app, fresh = false) {
   if (!fresh && iconCache.has(app.path)) return Promise.resolve(iconCache.get(app.path));
   const saved = fresh ? '' : storedIcon(app.path);
   if (saved) {
+    if (storedIconStale(app.path)) iconRecheckPending.add(app.path);
     const url = window.macShell.fileUrl(saved);
     iconCache.set(app.path, url);
     return Promise.resolve(url);
@@ -230,8 +272,9 @@ function setBitmap(box, url, app) {
     box.classList.remove('letter', 'blank');
     box.textContent = '';
     // 图标包自带圆角磁贴（SVG/高清图）不加白底；Windows 的老 exe 小图标才垫浅色圆角方块
-    const isPackSvg = typeof url === 'string' && url.startsWith('data:image/svg+xml');
-    box.classList.toggle('plate', !isPackSvg && img.naturalWidth < 96);
+    // 自己设置的图标、图标包里的图标都是完整的图标，不管多大都不垫底板（以前小于 96 像素的 PNG 也被垫上白底）
+    const isPack = packUrls.has(url) || (typeof url === 'string' && url.startsWith('data:image/svg+xml'));
+    box.classList.toggle('plate', !isPack && img.naturalWidth < 96);
     box.appendChild(img);
   };
   img.src = url;
@@ -243,7 +286,10 @@ function setBitmap(box, url, app) {
 function hydrateIcon(app, box) {
   if (!box || box.dataset.hydrated) return;
   box.dataset.hydrated = '1';
-  iconUrlFor(app).then((url) => url && box.isConnected && setBitmap(box, url, app));
+  iconUrlFor(app).then((url) => {
+    if (url && box.isConnected) setBitmap(box, url, app);
+    if (app && iconRecheckPending.delete(app.path)) setTimeout(() => queueIconRecheck(app, box), 1200);
+  });
 }
 
 // 只给当前页和左右相邻页取图标（每个图标都要找 bridge 取一次，别一次全取）

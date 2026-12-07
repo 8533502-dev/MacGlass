@@ -901,6 +901,159 @@ $fm.Close(); $fm.Dispose()
     },
   },
   {
+    id: 'dock-edge-resist',
+    title: '拖窗口碰到程序坞上沿就停住（这次拖动推不过去），松手再往下拖才滑到程序坞下面',
+    real: true,
+    // 守：窗口拖到程序坞那里没有 macOS 那种「先顿一下」的手感、程序坞底下的窗口没模糊（2026-12-07 加）
+    async run({ main, page, ps, sleep }) {
+      await dockUp({ main, page, sleep });
+      await sleep(400);
+      await main(`
+        const cp = require('child_process');
+        const p = cp.spawn('charmap.exe', [], { detached: true, stdio: 'ignore' });
+        global.__mgResistPid = p.pid;
+        __mgDbg().win32.dockResistTest(true);
+        return 1;`);
+      try {
+        let hwnd = '';
+        for (let i = 0; i < 25 && !hwnd; i++) {
+          await sleep(300);
+          hwnd = await main(`const ws = await __mgDbg().win32.listWindows(); const w = (ws || []).find((x) => /charmap/i.test(x.processName || '') && !x.isMinimized); return w ? String(w.hwnd) : '';`);
+        }
+        if (!hwnd) throw new Error('测试窗口（字符映射表）没出来');
+        await sleep(1200); // 程序坞多了一个图标，等它长完再量
+        const slab = await main(`return global.__mgDockSlab || null`);
+        if (!slab) throw new Error('主进程没收到程序坞玻璃的位置');
+        const out = await ps(W32 + `
+Add-Type @'
+using System; using System.Runtime.InteropServices;
+public static class WFP { [StructLayout(LayoutKind.Sequential)] public struct P { public int X, Y; }
+  [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(P p);
+  [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr h, uint f);
+  public static IntPtr Root(int x, int y) { return GetAncestor(WindowFromPoint(new P { X = x, Y = y }), 2); } }
+'@
+Add-Type @'
+using System; using System.Runtime.InteropServices; using System.Text;
+public static class DR {
+  public struct R { public int L, T, Rt, B; }
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out R r);
+  [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr h, int a, out R r, int s);
+  [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr a, int x, int y, int cx, int cy, uint f);
+  public delegate bool EP(IntPtr h, IntPtr l);
+  [DllImport("user32.dll")] public static extern bool EnumWindows(EP p, IntPtr l);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr h, int i);
+  public static R Vis(IntPtr h) { R r; if (DwmGetWindowAttribute(h, 9, out r, 16) != 0) GetWindowRect(h, out r); return r; }
+  public static string Blur(int l, int t, int rr, int b) {
+    string hit = "none";
+    EnumWindows(delegate (IntPtr h, IntPtr x) {
+      if (!IsWindowVisible(h)) return true;
+      int ex = GetWindowLong(h, -20);
+      if ((ex & 0x80) == 0 || (ex & 0x20) == 0 || (ex & 0x08000000) == 0) return true;
+      R r; GetWindowRect(h, out r);
+      if (Math.Abs(r.L - l) <= 8 && Math.Abs(r.T - t) <= 8 && Math.Abs(r.Rt - rr) <= 8 && Math.Abs(r.B - b) <= 8) { hit = "ok"; return false; }
+      return true; }, IntPtr.Zero);
+    return hit;
+  }
+}
+'@
+$h = [IntPtr]${hwnd}
+"BLUR " + [DR]::Blur(${slab.l}, ${slab.t}, ${slab.r}, ${slab.b})
+$w = [DR]::Vis($h); $wr = New-Object DR+R; [DR]::GetWindowRect($h, [ref]$wr) | Out-Null
+$ww = $w.Rt - $w.L; $wh = $w.B - $w.T
+$cx = [int]((${slab.l} + ${slab.r}) / 2)
+# window bottom 120px above the dock top, centred on the dock
+$nx = $cx - [int]($ww / 2) - ($w.L - $wr.L); $ny = ${slab.t} - 120 - $wh - ($w.T - $wr.T)
+[DR]::SetWindowPos($h, [IntPtr]::Zero, $nx, $ny, 0, 0, 0x0001 -bor 0x0004) | Out-Null
+# 对方开着的软件可能盖住测试窗口的标题栏（置顶的窗口，比如 Link Prompt），系统又不一定让它抢到前台：
+# 测试窗口整个测试期间都置顶（测完直接关掉），保证鼠标按得到它的标题栏
+[DR]::SetWindowPos($h, [IntPtr](-1), 0, 0, 0, 0, 0x0001 -bor 0x0002 -bor 0x0010) | Out-Null
+[RG]::SetForegroundWindow($h) | Out-Null
+Start-Sleep -Milliseconds 500
+$w = [DR]::Vis($h)
+$gy = $w.T + 12
+# 标题栏上找一个没被别的窗口挡住的点（对方开着的置顶软件可能压住标题栏中间）
+$gx = -1
+for ($xx = $w.Rt - 150; $xx -ge $w.L + 60; $xx -= 20) { if ([WFP]::Root($xx, $gy) -eq $h) { $gx = $xx; break } }
+if ($gx -lt 0) { "BLOCKED"; return }
+MoveAbs $gx $gy; Start-Sleep -Milliseconds 150
+[MG]::mouse_event(2,0,0,0,[UIntPtr]::Zero); Start-Sleep -Milliseconds 200
+# 120px to reach the dock, then 8px more (less than the push needed)
+for ($i = 1; $i -le 32; $i++) { MoveAbs $gx ($gy + $i * 4); Start-Sleep -Milliseconds 16 }
+Start-Sleep -Milliseconds 250
+$a = [DR]::Vis($h)
+# keep pushing down in the same drag: must stay on the dock edge
+$p = New-Object MG+POINT; [MG]::GetCursorPos([ref]$p) | Out-Null
+for ($i = 1; $i -le 30; $i++) { MoveAbs $gx ($p.Y + $i * 4); Start-Sleep -Milliseconds 16 }
+Start-Sleep -Milliseconds 250
+$a2 = [DR]::Vis($h)
+[MG]::mouse_event(4,0,0,0,[UIntPtr]::Zero); Start-Sleep -Milliseconds 400
+# second drag from the edge: goes under the dock
+$w = [DR]::Vis($h); $gy = $w.T + 12
+MoveAbs $gx $gy; Start-Sleep -Milliseconds 150
+[MG]::mouse_event(2,0,0,0,[UIntPtr]::Zero); Start-Sleep -Milliseconds 200
+for ($i = 1; $i -le 20; $i++) { MoveAbs $gx ($gy + $i * 4); Start-Sleep -Milliseconds 16 }
+Start-Sleep -Milliseconds 250
+$b = [DR]::Vis($h)
+[MG]::mouse_event(4,0,0,0,[UIntPtr]::Zero)
+"HELD " + $a.B + " STILL " + $a2.B + " PASSED " + $b.B
+`, 60);
+        const mb = /BLUR (\w+)/.exec(out), mh = /HELD (-?\d+) STILL (-?\d+) PASSED (-?\d+)/.exec(out);
+        if (/BLOCKED/.test(out)) throw new Error('测试窗口的标题栏整条被别的窗口挡住了，拖不了（把挡在屏幕中间的置顶窗口挪开再测）');
+        if (!mh) throw new Error('脚本没跑完：' + out.slice(-300));
+        const held = Number(mh[1]), still = Number(mh[2]), passed = Number(mh[3]);
+        if (Math.abs(held - slab.t) > 4) throw new Error(`窗口没在程序坞上沿顿住：窗口底边 ${held}，程序坞上沿 ${slab.t}`);
+        if (Math.abs(still - slab.t) > 4) throw new Error(`同一次拖动里继续往下推，窗口不该过去（要松手再拖）：窗口底边 ${still}，程序坞上沿 ${slab.t}`);
+        if (passed < slab.t + 30) throw new Error(`松手从上沿再往下拖，窗口没滑到程序坞下面：窗口底边 ${passed}，程序坞上沿 ${slab.t}`);
+      } finally {
+        await main(`__mgDbg().win32.dockResistTest(false); try { process.kill(global.__mgResistPid); } catch { } return 1;`);
+      }
+    },
+  },
+  {
+    id: 'icon-cache-follows-exe',
+    title: '软件更新换了图标，程序坞跟着换新的（不一直用第一次存下的旧图）',
+    // 守：Link Shot、Link Prompt 换了图标，程序坞还是旧的，要手动删 %TEMP%\\mac-glass-icons 才换（2026-12-07）
+    async run({ main }) {
+      const r = await main(`
+        const fs = require('fs'), path = require('path'), os = require('os');
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mg-ico-'));
+        const exe = path.join(dir, 'mgicotest.exe');
+        fs.copyFileSync(path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'notepad.exe'), exe);
+        try {
+          fs.utimesSync(exe, new Date(Date.now() - 86400000), new Date(Date.now() - 86400000));
+          const a = await __mgDbg().win32.extractIcon(exe);
+          fs.utimesSync(exe, new Date(), new Date());
+          const b = await __mgDbg().win32.extractIcon(exe);
+          return { a: a && a.iconPath, b: b && b.iconPath, bOk: Boolean(b && b.iconPath && fs.existsSync(b.iconPath)) };
+        } finally { try { fs.rmSync(dir, { recursive: true, force: true }); } catch { } }`);
+      if (!r.a || !r.b) throw new Error('取不到测试程序的图标：' + JSON.stringify(r));
+      if (r.a === r.b) throw new Error('程序文件更新了，图标还是用的旧缓存：' + r.a);
+      if (!r.bOk) throw new Error('程序更新后新图标没存出来');
+    },
+  },
+  {
+    id: 'dock-preview-one-layer',
+    title: '程序坞悬停预览：偏方 / 偏竖的窗口不叠出两层（底下截图和实时缩略图一样按窗口比例居中）',
+    // 守：Link Shot、Link Duo 这类偏方的窗口，预览里大截图从实时缩略图四周露出来，像叠了两个窗口（2026-12-07）
+    async run({ page }) {
+      const r = await page('dock', `
+        const box = document.createElement('div');
+        box.className = 'win-pop-thumb-box';
+        box.dataset.liveHwnd = '1';
+        box.style.cssText = 'position:fixed;left:-9999px;top:0;width:240px;height:150px';
+        const img = document.createElement('img');
+        img.className = 'win-pop-thumb';
+        box.appendChild(img);
+        document.body.appendChild(box);
+        const cs = getComputedStyle(img);
+        const out = { fit: cs.objectFit, pos: cs.objectPosition };
+        box.remove();
+        return out;`);
+      if (r.fit !== 'contain' || !/50%\s+50%/.test(r.pos)) throw new Error('实时预览底下的截图没按窗口比例居中，会和实时缩略图叠成两层：' + JSON.stringify(r));
+    },
+  },
+  {
     id: 'hide-app-no-thumb',
     title: '菜单栏「隐藏」：窗口直接收起，不飞进程序坞右边的缩略图；「全部显示」放回来',
     // 守：左上角「隐藏访达」时窗口飞到右下角缩略图那里卡一下（2026-12-05）

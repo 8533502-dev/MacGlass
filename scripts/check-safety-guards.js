@@ -189,7 +189,10 @@ const checks = [
   // 11. 六大旗舰体验升级防退化（圆角磁贴图标包+右键换图标、macOS 指针自动备份还原、Tahoe 环境取色、拼音秒搜+多场景 Dock、任务栏急救脚本、i18n）
   ['flagship-six-upgrades',
     read('services/icon-pack-service.js').includes('class IconPackService') &&
-    fs.existsSync(path.join(ROOT, 'renderer/assets/icon-packs/tahoe-squircle/pack.json')) &&
+    // 圆角磁贴图标包已按用户要求删掉（2026-12-07），只留右键单应用自定义图标，别再加回来
+    !fs.existsSync(path.join(ROOT, 'renderer/assets/icon-packs/tahoe-squircle')) &&
+    !read('renderer/settings.html').includes('pop-iconpack') &&
+    read('services/icon-pack-service.js').includes('saveCustomIconFile(') &&
     read('services/win32-bridge-cursors.cs').includes('cursors-apply') &&
     read('services/win32-bridge-cursors.cs').includes('cursors-restore') &&
     fs.existsSync(path.join(ROOT, 'services/cursors/macos/m/Arrow.cur')) &&
@@ -353,6 +356,46 @@ const checks = [
   // 31. 设置侧栏：不重复列「关于本机」（账户卡片就是它），「软件更新」只在有新版本时出现；选中底色用 macOS 的 --sel，不用亮蓝
   ['settings-sidebar-plan',
     (() => { const h = read('renderer/settings.html'); return (h.match(/data-pane="about"/g) || []).length === 1 && h.includes('id="nav-upd" data-pane="update"') && h.includes('.st-nav-item.active { background: var(--sel)'); })()],
+
+  // 32. 程序坞悬停预览：底下的截图和上面盖的系统实时缩略图同样按窗口比例居中放（contain），不然偏方/偏竖的窗口会叠出两层
+  ['dock-preview-one-layer',
+    /\.win-pop-thumb-box\[data-live-hwnd\] \.win-pop-thumb \{\s*object-fit: contain;/.test(read('renderer/dock.html')) &&
+    read('services/win32-bridge-livethumb.cs').includes('if (fitAspect && srcW > 0 && srcH > 0)')],
+
+  // 33. 程序坞玻璃（1:1 macOS）：底下垫系统实时模糊、跟着玻璃动；拖窗口碰到上沿先顿住，只吞真人的移动，不和系统拖动循环抢窗口
+  ['dock-glass-blur-resist',
+    read('renderer/dock.js').includes('function slabFollowTick()') &&
+    mainJs.includes("ipcMain.on('dock-slab'") &&
+    read('services/win32-bridge-dockblur.cs').includes('AccentState = 3') &&
+    // 模糊层的圆角交给系统（SetWindowRgn 对模糊无效，四个角会露出直角），往里收一点
+    read('services/win32-bridge-dockblur.cs').includes('DWMWA_WINDOW_CORNER_PREFERENCE */, ref round') &&
+    !read('services/win32-bridge-dockblur.cs').includes('SetWindowRgn(h,') &&
+    read('services/win32-bridge-dockblur.cs').includes('cp.ExStyle |= 0x80 | 0x08000000 | 0x20 | 0x8;') &&
+    read('services/win32-bridge-desktopmouse.cs').includes('WinFix.DockResist(mv.pt.X, mv.pt.Y, mv.time)') &&
+    // 阻力只是顿一下：推够 16 逻辑像素或一直推 0.25 秒就放下去（40 像素真鼠标推不动，2026-12-07 用户反馈）
+    // 程序坞底下的系统模糊关掉了（圆角对不齐，用户两次指出）：别再打开；桌面 F5 图标闪一下
+    read('services/win32-service.js').includes("dockBlurLine = 'blur 0';") &&
+    read('services/win32-bridge-desktopmouse.cs').includes('static void DesktopRefreshBlink()') &&
+    // 手感（2026-12-07 用户定的）：这次拖动停在程序坞上沿推不过去；松手从上沿再往下拖才下去
+    read('services/win32-bridge-windowguard.cs').includes('dkPassed = v.B > dockT - dockPushPx;') &&
+    !read('services/win32-bridge-windowguard.cs').includes('time - dkHeldAt >= 250') &&
+    mainJs.includes('push: Math.round(16 * sf)') &&
+    // 深色程序坞的底色要压得住底下白色窗口的模糊
+    /--dock-tint: rgba\(28, 28, 32, 0\.(5[5-9]|6\d)\)/.test(read('renderer/dock.html'))],
+
+  // 35. 控制中心的毛玻璃底色要压得住白色窗口（白字要看得清）；启动台自定义图标按快捷方式指向的程序找、不垫白底
+  ['cc-legible-on-white',
+    /body\.has-bd \{ --cc-panel: rgba\(36, 36, 40, 0\.(6[5-9]|[7-9]\d)\)/.test(read('renderer/control-center.html')) &&
+    read('renderer/control-center.html').includes(".cc-bd::after { content: ''; position: absolute; inset: 0; background: var(--cc-panel); pointer-events: none; }")],
+  ['launchpad-custom-icon',
+    read('renderer/launchpad.js').includes('for (const raw of [app.iconFrom, app.target, app.path])') &&
+    read('renderer/launchpad.js').includes('packUrls.has(url)') &&
+    read('renderer/launchpad.js').includes('function queueIconRecheck(')],
+
+  // 34. 图标缓存认程序文件的修改时间：软件更新换了图标，程序坞跟着换（文件名带修改时间，浏览器缓存也换掉）
+  ['icon-cache-follows-exe',
+    bridgeCs.includes('File.GetLastWriteTimeUtc(exePath).Ticks') &&
+    bridgeCs.includes('safeName + stamp + (isShell')],
 ];
 
 const failed = checks.filter(([, ok]) => !ok).map(([name]) => name);

@@ -565,7 +565,6 @@ function renderState() {
   const stAnimOpt = STAGE_ANIM_OPTIONS.find((o) => o.value === (s.stageManagerAnim || 'scale')) || STAGE_ANIM_OPTIONS[0];
   if (popStageAnim) popStageAnim.querySelector('.pop-text').textContent = stAnimOpt.label;
 
-  renderIconPackUi();
   renderDockSceneUi();
 
   markMinfx(MINFX_VALUES.includes(s.minimizeEffect) ? s.minimizeEffect : 'genie');
@@ -736,69 +735,6 @@ bindPopupOpt(popStageHide, STAGE_HIDE_OPTIONS, 'stageManagerHideMode', 'auto');
 bindPopupOpt(popStageAnim, STAGE_ANIM_OPTIONS, 'stageManagerAnim', 'scale');
 
 // ── 插件化 macOS 圆角磁贴图标包 ──
-let iconPacksList = [{ id: 'none', name: '系统原版图标', count: 0 }];
-const popIconPack = document.getElementById('pop-iconpack');
-const btnIconPackImport = document.getElementById('btn-iconpack-import');
-const btnIconPackDir = document.getElementById('btn-iconpack-dir');
-const iconPackDesc = document.getElementById('iconpack-desc');
-
-function renderIconPackUi() {
-  if (!popIconPack) return;
-  const curId = (state && state.settings && state.settings.iconPack) || 'none';
-  const cur = iconPacksList.find((p) => p.id === curId) || iconPacksList[0];
-  popIconPack.querySelector('.pop-text').textContent = cur ? cur.name : '系统原版图标';
-  if (iconPackDesc && cur && cur.id !== 'none') {
-    iconPackDesc.textContent = `${cur.description || '已启用圆角磁贴图标包'}（覆盖 ${cur.count || 0} 项应用映射，支持右键单独替换）`;
-  } else if (iconPackDesc) {
-    iconPackDesc.textContent = '统一程序坞与启动台应用图标风格；也可在程序坞图标上右键「选项 → 更换图标…」单独替换';
-  }
-}
-async function refreshIconPacks() {
-  if (!window.macShell.listIconPacks) return;
-  try {
-    const list = await window.macShell.listIconPacks();
-    if (Array.isArray(list) && list.length) iconPacksList = list;
-  } catch { }
-  renderIconPackUi();
-}
-if (popIconPack) {
-  popIconPack.addEventListener('mousedown', async (e) => {
-    e.preventDefault();
-    if (openMenu && openMenu.btn === popIconPack) { closeMenu(); return; }
-    await refreshIconPacks();
-    const cur = (state && state.settings && state.settings.iconPack) || 'none';
-    const opts = iconPacksList.map((p) => ({ value: p.id, label: p.count ? `${p.name} (${p.count})` : p.name }));
-    showPopupMenu(popIconPack, opts, cur, (v) => {
-      if (state && state.settings) state.settings.iconPack = v;
-      renderIconPackUi();
-      window.macShell.updateSettings({ iconPack: v });
-    });
-  });
-}
-if (btnIconPackImport) {
-  btnIconPackImport.addEventListener('click', async () => {
-    if (!window.macShell.importIconPack) return;
-    btnIconPackImport.disabled = true;
-    try {
-      const r = await window.macShell.importIconPack();
-      if (r && r.ok) {
-        if (Array.isArray(r.packs)) iconPacksList = r.packs;
-        if (state && state.settings) state.settings.iconPack = r.id;
-        renderIconPackUi();
-      } else if (r && !r.canceled && r.error && iconPackDesc) {
-        iconPackDesc.textContent = `导入失败：${r.error}`;
-      }
-    } finally {
-      btnIconPackImport.disabled = false;
-    }
-  });
-}
-if (btnIconPackDir) {
-  btnIconPackDir.addEventListener('click', () => {
-    if (window.macShell.openIconPacksDir) window.macShell.openIconPacksDir();
-  });
-}
-refreshIconPacks();
 
 // ── 多场景程序坞预设（日常 / 工作 / 游戏）──
 const popDockScene = document.getElementById('pop-dockscene');

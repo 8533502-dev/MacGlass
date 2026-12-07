@@ -2705,7 +2705,7 @@ function stageIconFor(w) {
   let packUrl = '';
   try {
     if (iconPacks) {
-      const m = iconPacks.getResolvedMap();
+      const m = iconPacks.buildResolvedPackPayload(); // 自定义图标（以前调的 getResolvedMap 根本不存在）
       const proc = String((w && w.processName) || '').toLowerCase();
       if (proc && m[`exe:${proc}`]) packUrl = m[`exe:${proc}`];
       else if (proc && m[proc]) packUrl = m[proc];
@@ -4743,10 +4743,6 @@ function registerIpc() {
     ) {
       perfSvc.sync().catch(() => { });
     }
-    if (typeof patch.iconPack === 'string' && iconPacks) {
-      iconPacks.setActivePack(patch.iconPack, store.getState().customIcons || {});
-      broadcastIconPackMap();
-    }
     if (typeof patch.macCursorEnabled === 'boolean' || typeof patch.macCursorSize === 'string') {
       syncMacCursors().catch(() => { });
     }
@@ -4795,36 +4791,7 @@ function registerIpc() {
     return store.getState().pinnedApps;
   });
   // ── 图标包 & 单应用右键自定义图标 ──
-  ipcMain.handle('list-icon-packs', () => {
-    if (!iconPacks) return [];
-    iconPacks.refreshPacks();
-    return iconPacks.listPacks();
-  });
   ipcMain.handle('get-icon-pack-map', () => (iconPacks ? iconPacks.buildResolvedPackPayload() : {}));
-  ipcMain.handle('import-icon-pack', async (e) => {
-    if (!iconPacks) return { ok: false, error: '图标包服务未就绪' };
-    const win = BrowserWindow.fromWebContents(e.sender);
-    const r = await require('electron').dialog.showOpenDialog(win || undefined, {
-      title: '选择包含 pack.json 的图标包文件夹',
-      properties: ['openDirectory'],
-    });
-    if (r.canceled || !r.filePaths || !r.filePaths[0]) return { ok: false, canceled: true };
-    const res = iconPacks.importPackFromDir(r.filePaths[0]);
-    if (res.ok) {
-      store.updateSettings({ iconPack: res.id });
-      iconPacks.setActivePack(res.id, store.getState().customIcons || {});
-      broadcastIconPackMap();
-      broadcast('state-update', store.getState());
-      return { ...res, packs: iconPacks.listPacks() };
-    }
-    return res;
-  });
-  ipcMain.handle('open-icon-packs-dir', () => {
-    if (!iconPacks) return { ok: false };
-    iconPacks.ensureDirs();
-    shell.openPath(iconPacks.userPacksDir);
-    return { ok: true, dir: iconPacks.userPacksDir };
-  });
   ipcMain.handle('pick-custom-icon', async (e, key) => {
     if (!iconPacks || !key) return { ok: false };
     const win = BrowserWindow.fromWebContents(e.sender);
@@ -5502,6 +5469,26 @@ function registerIpc() {
   ipcMain.on('genie-ready', (_, id) => genie && genie.onReady(id));
   ipcMain.on('genie-done', (_, id) => genie && genie.onDone(id));
   ipcMain.on('dock-metrics', (_, m) => genie && genie.onDockMetrics(m));
+  // 程序坞玻璃底板（1:1 macOS）：底下垫系统实时模糊；拖窗口碰到上沿先顿住。换成屏幕物理像素交给桌面鼠标进程
+  ipcMain.on('dock-slab', (e, r) => {
+    try {
+      const d = windows.dock;
+      if (!d || d.isDestroyed() || e.sender !== d.webContents) return;
+      if (!r || !d.isVisible()) { global.__mgDockSlab = null; win32.setDockSlab(null); return; }
+      const b = d.getBounds();
+      const dip = { x: b.x + r.x, y: b.y + r.y, width: r.w, height: r.h };
+      const sf = screen.getDisplayMatching({ x: Math.round(dip.x), y: Math.round(dip.y), width: Math.max(1, Math.round(dip.width)), height: Math.max(1, Math.round(dip.height)) }).scaleFactor || 1;
+      let phys;
+      if (typeof screen.dipToScreenPoint === 'function') {
+        const p0 = screen.dipToScreenPoint({ x: Math.round(b.x), y: Math.round(b.y) });
+        phys = { l: Math.round(p0.x + r.x * sf), t: Math.round(p0.y + r.y * sf), r: Math.round(p0.x + (r.x + r.w) * sf), b: Math.round(p0.y + (r.y + r.h) * sf) };
+      } else {
+        phys = { l: Math.round(dip.x), t: Math.round(dip.y), r: Math.round(dip.x + dip.width), b: Math.round(dip.y + dip.height) };
+      }
+      global.__mgDockSlab = phys; // 体检用
+      win32.setDockSlab({ ...phys, push: Math.round(16 * sf), rad: Math.round((r.rad || 0) * sf), hwnd: getWinHwnd(d) || '0' });
+    } catch { }
+  });
   ipcMain.on('dock-live-thumbs-show', (_, items) => dockLiveShow(items));
   ipcMain.on('dock-live-thumbs-hide', () => dockLiveHide());
   ipcMain.on('dock-tile-shown', (_, hwnd) => genie && genie.onDockTileShown(hwnd));
@@ -8278,7 +8265,8 @@ app.whenReady().then(async () => {
   store = new LocalStore();
   store.ensureDockScenes();
   iconPacks = new IconPackService(app.getPath('userData'), __dirname);
-  iconPacks.setActivePack((store.getState().settings || {}).iconPack || 'none', store.getState().customIcons || {});
+  // 圆角磁贴图标包功能已删掉（2026-12-07 用户要求）：只留程序坞右键「更换图标…」的单应用自定义图标
+  iconPacks.setCustomMap(store.getState().customIcons || {});
   ensureTaskbarRecoveryCmd();
   setTimeout(() => { syncMacCursors().catch(() => { }); }, 1600);
   updater.cleanupOldFiles();

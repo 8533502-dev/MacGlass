@@ -80,16 +80,21 @@
     .cc-bd {
       position: absolute; inset: -40px; z-index: 0; pointer-events: none;
       background-repeat: no-repeat;
-      filter: blur(26px) saturate(1.9) brightness(0.92);
+      filter: blur(26px) saturate(1.9) brightness(0.85);
       opacity: 0; transition: opacity 0.12s linear;
     }
     body.has-bd .cc-bd { opacity: 1; }
+    /* 面板底色盖在模糊背景图上面：以前底色画在面板最底层，被不透明的模糊截图整个盖住，等于没有底色，
+       后面是白色窗口时整块发白、白字看不清。底色是纯色，跟着滤镜一起也还是均匀的 */
+    .cc-bd::after { content: ''; position: absolute; inset: 0; background: var(--cc-panel); pointer-events: none; }
     body.theme-light .cc-bd { filter: blur(26px) saturate(1.7) brightness(1.08); }
     /* 主网格叠在模糊底图上面；详情页是盖在主网格上的一层（absolute），别被这里改成 relative——那样详情会排到面板外面，点开是空的 */
     .cc-root > .cc-main { position: relative; z-index: 1; }
     .cc-root > .cc-detail { z-index: 1; }
-    body.has-bd { --cc-panel: rgba(36, 36, 40, 0.5); --cc-mod: rgba(255, 255, 255, 0.1); }
-    body.has-bd.theme-light { --cc-panel: rgba(246, 246, 249, 0.55); --cc-mod: rgba(255, 255, 255, 0.55); }
+    /* 底色要够浓：后面是白色窗口时模糊出来很亮，0.5 的深色压不住，白字看不清（2026-12-07 用户反馈）；
+       深色壁纸上加浓几乎看不出差别（和程序坞一样的道理） */
+    body.has-bd { --cc-panel: rgba(36, 36, 40, 0.68); --cc-mod: rgba(255, 255, 255, 0.09); }
+    body.has-bd.theme-light { --cc-panel: rgba(246, 246, 249, 0.68); --cc-mod: rgba(255, 255, 255, 0.55); }
     /* Liquid Glass：边缘一圈左上亮、右下淡的高光，像玻璃边缘折射的光 */
     .cc-root::after {
       content: ''; position: absolute; inset: 0; border-radius: inherit; pointer-events: none; z-index: 2;

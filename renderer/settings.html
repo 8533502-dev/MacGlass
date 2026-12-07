@@ -22,8 +22,8 @@
       --sep: rgba(255, 255, 255, 0.08);
       --hover: rgba(255, 255, 255, 0.07);
       /* 深色：开关、滑块、按钮用的蓝比 #0a84ff 压暗一档（原来太亮）；侧栏 / 菜单选中用 macOS 深色的选中底色 #0058D0 */
-      --accent: #0a74e6;
-      --sel: #0058d0;
+      --accent: #0a6bd6;
+      --sel: #0b4fae;
       --ctl-bg: rgba(255, 255, 255, 0.14);
       --ctl-bg-hover: rgba(255, 255, 255, 0.2);
       --ctl-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.18), 0 0.5px 1.5px rgba(0, 0, 0, 0.35);
@@ -186,6 +186,15 @@
     .ico-orange { --c1: #ffb340; --c2: #f08c00; }
     .ico-green { --c1: #34c759; --c2: #248a3d; }
     .ico-winblue { --c1: #3aa0ff; --c2: #0067c0; }
+    /* 深色：图标底色压暗一档（2026-12-07 用户反馈「通知、性能加速这些颜色太亮，不好看」）；
+       浅色下维持原样 */
+    body:not(.theme-light) .ico-blue { --c1: #3a86dc; --c2: #0a56b8; }
+    body:not(.theme-light) .ico-purple { --c1: #9372d8; --c2: #5f3cae; }
+    body:not(.theme-light) .ico-red { --c1: #e0544f; --c2: #b42a2c; }
+    body:not(.theme-light) .ico-orange { --c1: #e59a33; --c2: #bd7100; }
+    body:not(.theme-light) .ico-green { --c1: #2ea64d; --c2: #1c6e31; }
+    body:not(.theme-light) .ico-winblue { --c1: #3586d8; --c2: #0a54a3; }
+    body:not(.theme-light) .nav-ico { box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.2), 0 0.5px 1px rgba(0, 0, 0, 0.3); }
     .nav-ext { width: 9px; height: 9px; flex-shrink: 0; stroke: var(--label-3); stroke-width: 1.5; fill: none; stroke-linecap: round; stroke-linejoin: round; }
     .st-nav-item.active .nav-ext { stroke: rgba(255, 255, 255, 0.8); }
     .nav-lbl { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -861,19 +870,8 @@
           </div>
 
           <div class="st-section">
-            <div class="st-section-title" data-i18n="settings.appear.craft">图标包、指针与玻璃质感</div>
+            <div class="st-section-title" data-i18n="settings.appear.craft">指针与玻璃质感</div>
             <div class="st-group">
-              <div class="st-row" data-search="图标包 圆角 磁贴 squircle 替换 pack.json 自定义 图标">
-                <div>
-                  <div class="st-row-label" data-i18n="settings.appear.iconPack">圆角磁贴图标包</div>
-                  <div id="iconpack-desc" class="st-row-desc">程序坞和启动台的图标风格</div>
-                </div>
-                <div style="display:flex;align-items:center;gap:6px;flex-shrink:0">
-                  <button id="pop-iconpack" class="mac-popup"><span class="pop-text">系统原版图标</span><svg><use href="#i-updown"/></svg></button>
-                  <button id="btn-iconpack-import" class="mac-btn">导入…</button>
-                  <button id="btn-iconpack-dir" class="mac-btn" title="打开图标包目录">目录</button>
-                </div>
-              </div>
               <div class="st-row" data-search="鼠标 指针 光标 cursor macOS 黑色 箭头 恢复">
                 <div>
                   <div class="st-row-label" data-i18n="settings.appear.macCursor">黑底白边高分鼠标指针</div>

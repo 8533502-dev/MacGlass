@@ -59,10 +59,7 @@ contextBridge.exposeInMainWorld('macShell', {
   unpinApp: (id) => ipcRenderer.invoke('unpin-app', id),
   reorderPinnedApps: (fromIdx, toIdx) => ipcRenderer.invoke('reorder-pinned-apps', fromIdx, toIdx),
   // 图标包 & 单应用自定义图标 & 多场景程序坞预设
-  listIconPacks: () => ipcRenderer.invoke('list-icon-packs'),
   getIconPackMap: () => ipcRenderer.invoke('get-icon-pack-map'),
-  importIconPack: () => ipcRenderer.invoke('import-icon-pack'),
-  openIconPacksDir: () => ipcRenderer.invoke('open-icon-packs-dir'),
   pickCustomIcon: (key) => ipcRenderer.invoke('pick-custom-icon', String(key || '')),
   clearCustomIcon: (key) => ipcRenderer.invoke('clear-custom-icon', String(key || '')),
   onIconPackUpdate: (cb) => ipcRenderer.on('icon-pack-update', (_, map) => cb(map)),
@@ -141,6 +138,7 @@ contextBridge.exposeInMainWorld('macShell', {
   onGeniePrewarm: (cb) => ipcRenderer.on('genie-prewarm', (_, m) => cb(m)),
   // Dock 和神奇效果的配合
   reportDockMetrics: (m) => ipcRenderer.send('dock-metrics', m),
+  dockSlab: (r) => ipcRenderer.send('dock-slab', r || null),
   dockLiveThumbsShow: (items) => ipcRenderer.send('dock-live-thumbs-show', items),
   dockLiveThumbsHide: () => ipcRenderer.send('dock-live-thumbs-hide'),
   dockTileShown: (hwnd) => ipcRenderer.send('dock-tile-shown', hwnd),

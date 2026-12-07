@@ -542,6 +542,7 @@ function startDesktopMouse(onEvent, opts = {}, isHeal = false) {
     const proc = boost(spawn(BRIDGE_PATH, args, { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true }));
     desktopMouseProc = proc;
     if (desktopMouseTapOn) { try { proc.stdin.write('tap 1\n'); } catch { } }
+    try { proc.stdin.write(dockResistLine + '\n' + dockBlurLine + '\n'); } catch { }
     let buf = '';
     proc.stdout.setEncoding('utf8');
     proc.stdout.on('data', (chunk) => {
@@ -575,6 +576,20 @@ function desktopMouseTap(on) {
   if (on === desktopMouseTapOn) return;
   desktopMouseTapOn = on;
   if (desktopMouseProc) { try { desktopMouseProc.stdin.write(on ? 'tap 1\n' : 'tap 0\n'); } catch { } }
+}
+// 程序坞玻璃底板的屏幕位置（物理像素）：底下垫实时模糊、拖窗口碰到它的上沿先顿住。null = 程序坞收起来了
+let dockResistLine = 'dock 0';
+let dockBlurLine = 'blur 0';
+function setDockSlab(r) {
+  dockResistLine = r ? `dock ${r.l} ${r.t} ${r.r} ${r.b} ${Math.round(r.push || 40)}` : 'dock 0';
+  // 程序坞底下的实时模糊已关掉（2026-12-07）：系统模糊只能是 8 像素小圆角，和程序坞约 20 像素的圆角对不齐，
+  // 不是角上露一块就是里面多一圈（用户两次截图），做不到 1:1 就不要
+  dockBlurLine = 'blur 0';
+  if (desktopMouseProc) { try { desktopMouseProc.stdin.write(dockResistLine + '\n' + dockBlurLine + '\n'); } catch { } }
+}
+// 体检用：让模拟出来的鼠标拖动也吃程序坞阻力（平时只认真人的鼠标）
+function dockResistTest(on) {
+  if (desktopMouseProc) { try { desktopMouseProc.stdin.write(on ? 'resist-injected 1\n' : 'resist-injected 0\n'); } catch { } }
 }
 function dropMinCover() {
   if (desktopMouseProc) { try { desktopMouseProc.stdin.write('cover-drop\n'); } catch { } }
@@ -1281,6 +1296,8 @@ module.exports = {
   quitAppFull,
   desktopMouseTap,
   dropMinCover,
+  setDockSlab,
+  dockResistTest,
   recoverTaskbar,
   applyMacCursors,
   restoreMacCursors,

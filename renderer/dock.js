@@ -292,11 +292,13 @@ function applyLayout() {
     if (g.shellW >= 420) {
       if (dockSlab.style.left) { dockSlab.style.left = ''; dockSlab.style.right = ''; }
       dockSlab.style.transform = E ? `scale3d(${((g.shellW + E) / g.shellW).toFixed(5)},1,1)` : '';
+      reportDockSlab();
     } else {
       if (dockSlab.style.transform) dockSlab.style.transform = '';
       const v = E ? `${(-E / 2).toFixed(2)}px` : '';
       dockSlab.style.left = v;
       dockSlab.style.right = v;
+      reportDockSlab();
     }
     lay.extra = E;
   }
@@ -423,6 +425,7 @@ function updateAutoHideState() {
   const shouldHide = locked || ((autoHideOn || ((fsHide || maxHide) && fgHere)) && Date.now() > genieHoldUntil && !isHoveringDock && !isHoveringPopover && !isEdgeRevealed && !ctxOpen && !winPopoverOpen && !dlPopoverOpen && !drag);
   if (shouldHide !== dockShell.classList.contains('auto-hidden') && typeof sampleSlide === 'function') sampleSlide(shouldHide ? 'dock-down' : 'dock-up');
   dockShell.classList.toggle('auto-hidden', shouldHide);
+  reportDockSlab();
   if (shouldHide) hideTooltip();
   // 鼠标停在程序坞上时进了真全屏：程序坞从鼠标底下收走，鼠标没动就收不到「离开」，图标一直停在放大的样子（日志里 dock:hover-stuck）。
   // 收走的同时当成鼠标离开
@@ -2740,8 +2743,41 @@ function reportStartAnchor() {
   window.macShell.setStartAnchor(a);
 }
 
+// 程序坞玻璃底板的实时位置（窗口内 CSS 像素）交给主进程：
+//   ① 底下垫一层系统实时模糊，跟玻璃一样大（窗口滑到程序坞底下时透出来是模糊的，和 macOS 一样）
+//   ② 拖窗口碰到玻璃上沿先顿一下
+// 玻璃会动（放大、增减图标、滑出滑入）：动的那几帧每帧报一次，停下来 12 帧就不再看
+let lastSlabKey = '';
+let slabFollowRaf = 0;
+let slabStill = 0;
+function slabRectNow() {
+  if (document.body.classList.contains('exiting')) return null;
+  const r = dockSlab.getBoundingClientRect();
+  if (r.width < 20 || r.height < 8 || r.top >= window.innerHeight - 2) return null;
+  return { x: r.left, y: r.top, w: r.width, h: r.height, rad: T * 0.35 };
+}
+function slabFollowTick() {
+  slabFollowRaf = 0;
+  if (!window.macShell.dockSlab) return;
+  const r = slabRectNow();
+  const k = r ? `${r.x.toFixed(1)},${r.y.toFixed(1)},${r.w.toFixed(1)},${r.h.toFixed(1)},${r.rad.toFixed(1)}` : 'none';
+  if (k !== lastSlabKey) {
+    lastSlabKey = k;
+    slabStill = 0;
+    window.macShell.dockSlab(r);
+  } else {
+    slabStill++;
+  }
+  if (slabStill < 12) slabFollowRaf = requestAnimationFrame(slabFollowTick);
+}
+function reportDockSlab() {
+  slabStill = 0;
+  if (!slabFollowRaf) slabFollowRaf = requestAnimationFrame(slabFollowTick);
+}
+
 function reportDockMetrics() {
   reportStartAnchor();
+  reportDockSlab();
   const g = measureGeo();
   if (!lay.geo) lay.geo = g;
   const dlSlot = g.slots.find((s) => s.el.parentElement === zoneRight && !s.el.classList.contains('dock-min-item'));

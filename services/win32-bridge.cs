@@ -2629,7 +2629,14 @@ namespace MacGlassBridge
                 string[] pkg = isShell ? null : PackagedExeInfo(exePath);
                 bool fromPkg = pkg != null && pkg[0].Length > 0;
                 // 打包安装的程序（WindowsApps 里）换了取法，用新文件名，旧缓存里错拿的资源管理器图标不再用
-                string outFile = Path.Combine(IconCacheDir, safeName + (isShell ? "-v3.png" : fromPkg ? "-pkg2.png" : "-xl.png"));
+                // 文件名里带上程序文件的修改时间：软件更新换了图标，名字就变了，重新取一次；
+                // 路径变了，程序坞页面、固定应用存的图也都跟着换（同一路径浏览器会一直用缓存的旧图）。旧文件由 7 天清理删掉
+                string stamp = "";
+                if (!isShell)
+                {
+                    try { stamp = "-" + (File.GetLastWriteTimeUtc(exePath).Ticks / TimeSpan.TicksPerSecond).ToString("x"); } catch { stamp = ""; }
+                }
+                string outFile = Path.Combine(IconCacheDir, safeName + stamp + (isShell ? "-v3.png" : fromPkg ? "-pkg2.png" : "-xl.png"));
                 if (File.Exists(outFile)) { if (!isShell && !fromPkg) EnsureMacIcon(outFile); return outFile; }
                 Bitmap best = null;
                 try

@@ -17,7 +17,8 @@
       --pad-y: calc(var(--t) * 0.13);
       --pad-x: calc(var(--t) * 0.09);
       --float: calc(var(--t) * 0.12);
-      --dock-tint: rgba(28, 28, 32, 0.40);
+      /* 玻璃底下垫了实时模糊：底下是白色窗口时模糊出来很亮，深色要够浓才压得住（深色壁纸上几乎看不出变化），图标才看得清 */
+      --dock-tint: rgba(28, 28, 32, 0.56);
       --ambient-rgb: 120, 145, 195;
       --dock-edge: rgba(255, 255, 255, 0.10);
       --dock-spec-top: rgba(255, 255, 255, 0.26);
@@ -610,6 +611,12 @@
       object-fit: cover;
       object-position: top center;
       display: block;
+    }
+    /* 没最小化的窗口上面会盖系统实时缩略图（按真实宽高比居中贴合）：底下这张截图也按同样方式放，两层完全重合；
+       用 cover 的话，窗口比例和卡片不一样时（偏方、偏竖）截图被放大，会从实时缩略图四周露出来，看着像叠了两个窗口 */
+    .win-pop-thumb-box[data-live-hwnd] .win-pop-thumb {
+      object-fit: contain;
+      object-position: center;
     }
     .win-pop-fallback-ico {
       width: 42px;
